@@ -873,6 +873,123 @@ fn only_the_find_chords_pass_an_editor_with_no_rows() {
     assert_eq!(app.focus, Focus::Editor);
 }
 
+/// The default keymap with `[editor] "enter" = "find.open"` on top, as a user file gives it.
+fn bind_enter_to_find(app: &mut App) {
+    let dir = tempfile::tempdir().unwrap();
+    let km = dir.path().join("keymap.toml");
+    std::fs::write(&km, "[editor]\n\"enter\" = \"find.open\"\n").unwrap();
+    let (keymap, warnings) = vr_config::Keymap::load(Some(&km));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    app.keymap = keymap;
+}
+
+/// D-UX4-34, EASE-4: an editor-strip terminal whose rows the panel took is not drawn. The find
+/// chords typed for it go to the drawn panel: its program gets no byte and no box opens.
+#[test]
+fn a_find_chord_reaches_no_strip_terminal_under_the_panel() {
+    use crate::commands::terminal::{self as term, TermTab};
+    use crate::terminal_tests::{fake_tab, printed_term};
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    let conn = crate::ssh_conn::model::ConnId([7; 16]);
+    let mut strip = TermTab::fake_editor(conn, "web", vr_core::place::PlaceId::LOCAL);
+    // A tty in its default mode echoes a control byte it is sent as `^R` / `^F`.
+    strip.set_term(printed_term("ready\\n", "ready"));
+    app.terminal.editor.push(strip);
+    term::show_editor_tab(&mut app, 0);
+    app.terminal
+        .tabs
+        .push(fake_tab("sh", vr_term::TermStatus::Running));
+    app.terminal.visible = true;
+    draw(&mut app, 40, 6);
+    assert!(app.layout.editor.is_empty(), "{:?}", app.layout);
+    assert!(term::editor_has_keys(&app));
+
+    app.handle_key(ctrl('r'));
+    // The second chord comes while the panel already holds the strip's keys.
+    app.handle_key(ctrl('f'));
+    app.terminal.editor[0].write(b"Z").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let screen = loop {
+        let s = app.terminal.editor[0].screen_text();
+        if s.contains('Z') {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "no echo: {s}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !screen.contains('^'),
+        "the hidden program got a key: {screen}"
+    );
+    assert_eq!(app.focus, Focus::Terminal);
+    assert_eq!(app.unseen_focus, Some((Focus::Editor, Focus::Terminal)));
+    assert!(!app.find.open && !app.search.visible);
+}
+
+/// D-UX4-34: a key the user binds to the find box runs that command in an editor with no
+/// rows; it never does what the editor does with the key itself (Enter: a new line).
+#[test]
+fn a_key_rebound_to_the_find_box_edits_no_hidden_file() {
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    bind_enter_to_find(&mut app);
+    app.terminal.visible = true;
+    draw(&mut app, 40, 4);
+    assert!(app.layout.editor.is_empty(), "{:?}", app.layout);
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(text(&app), "foo bar\nfoo\n", "no line added unseen");
+    assert!(app.find.open);
+    assert_eq!(app.focus, Focus::FindBar);
+    assert_eq!(app.ran.last().map(String::as_str), Some("find.open"));
+
+    // 40x3: the box would get no row, so the key opens nothing and still edits nothing.
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    bind_enter_to_find(&mut app);
+    app.terminal.visible = true;
+    draw(&mut app, 40, 3);
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(text(&app), "foo bar\nfoo\n");
+    assert!(!app.find.open, "{:?}", app.layout);
+}
+
+/// A dialog and a terminal tab's rename field own the keys before the editor does: a find
+/// chord typed for an editor with no rows is theirs and opens no box behind them.
+#[test]
+fn the_find_chords_leave_a_dialog_and_a_rename_field_their_keys() {
+    use crate::commands::terminal as term;
+    let (_d, _p, mut app, _) = app_with_file("foo\n");
+    typ(&mut app, "x");
+    app.run_command("app.quit", crate::commands::CmdArgs::None);
+    assert!(app.dialog.is_some(), "unsaved text: quit asks");
+    app.terminal.visible = true;
+    draw(&mut app, 40, 4);
+    assert!(app.layout.editor.is_empty(), "{:?}", app.layout);
+    app.handle_key(ctrl('f'));
+    app.handle_key(ctrl('r'));
+    assert!(!app.find.open && !app.search.visible);
+    assert!(app.dialog.is_some() && !app.quit);
+
+    // Enter bound to the find box: the rename field saves on it, as with the editor drawn.
+    let (_d, _p, mut app, _) = app_with_file("foo\n");
+    bind_enter_to_find(&mut app);
+    app.terminal.tabs.push(crate::terminal_tests::fake_tab(
+        "sh",
+        vr_term::TermStatus::Running,
+    ));
+    app.terminal.visible = true;
+    let id = app.terminal.tabs[0].id();
+    term::start_rename(&mut app, id);
+    draw(&mut app, 40, 4);
+    assert!(app.layout.editor.is_empty(), "{:?}", app.layout);
+    assert_eq!(app.focus, Focus::Editor);
+    app.handle_key(key(KeyCode::Enter));
+    assert!(
+        app.terminal.rename_field(id).is_none(),
+        "Enter saved the name"
+    );
+    assert!(!app.find.open);
+    assert_eq!(text(&app), "foo\n");
+}
+
 /// AC-22b: with several workspace roots the results are grouped by root, then file.
 #[test]
 fn project_results_are_grouped_by_root() {

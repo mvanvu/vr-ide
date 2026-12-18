@@ -1674,11 +1674,16 @@ impl App {
 
     /// Keys and pastes never act on a part the window gives no cells: a drawn part takes them
     /// ([`App::stand_in`]), else they are dropped (dialogs and the palette are not drawn then
-    /// either). False when the input is dropped.
+    /// either). False when the input goes no further: dropped, or run as the find box's command.
     fn input_to_drawn_part(&mut self, key: Option<&KeyEvent>) -> bool {
         self.restore_unseen_focus();
-        if self.part_drawn(self.focus) || key.is_some_and(|k| self.opens_drawn_find_box(k)) {
+        if self.part_drawn(self.focus) {
             return true;
+        }
+        // Run here, the key meets nothing that reads keys for the editor area it has no cells in.
+        if let Some(cmd) = key.and_then(|k| self.find_box_command(k)) {
+            self.run_command(cmd, CmdArgs::None);
+            return false;
         }
         let Some(to) = self.stand_in() else {
             return false;
@@ -1689,18 +1694,29 @@ impl App {
         true
     }
 
-    /// The editor has the keys but no cells, and `key` is its chord for the find box, which the
-    /// window draws (its row comes before the terminal panel's): the key opens that box and
-    /// changes nothing in the editor.
-    fn opens_drawn_find_box(&self, key: &KeyEvent) -> bool {
-        self.focus == Focus::Editor
-            && self.part_drawn(Focus::FindBar)
-            && chord_from_key(key, self.keyboard_enhanced).is_some_and(|c| {
-                matches!(
-                    self.keymap.command_for_in(Context::Editor, &c),
-                    Some("find.open" | "find.replace_open")
-                )
-            })
+    /// The find box command `key` is the editor's chord for, while a file editor has the keys
+    /// but no cells and the window draws the box (its row comes before the terminal panel's).
+    /// `None` while something else reads the keys first: a modal, a rename field, a terminal.
+    fn find_box_command(&self, key: &KeyEvent) -> Option<&'static str> {
+        let t = &self.terminal;
+        let renaming = t
+            .tabs
+            .iter()
+            .chain(&t.editor)
+            .any(|tab| t.rename_field(tab.id()).is_some());
+        if self.focus != Focus::Editor
+            || self.modal_open()
+            || renaming
+            || commands::terminal::shown_editor(self).is_some()
+            || !self.part_drawn(Focus::FindBar)
+        {
+            return None;
+        }
+        let chord = chord_from_key(key, self.keyboard_enhanced)?;
+        let bound = self.keymap.command_for_in(Context::Editor, &chord)?;
+        ["find.open", "find.replace_open"]
+            .into_iter()
+            .find(|c| *c == bound)
     }
 
     /// The drawn part that takes the keys of a part with no cells: the editor area, else the
