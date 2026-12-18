@@ -8,6 +8,7 @@ use crate::theme::Theme;
 
 /// Draws the form over the window when one is open; while its Discard question is open only the
 /// question is drawn, alone (S3-f), so no fragment of the form is left at its sides.
+#[cfg(test)]
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     draw(frame, area, app, theme);
 }

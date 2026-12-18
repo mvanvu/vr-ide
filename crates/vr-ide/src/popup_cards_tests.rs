@@ -4,17 +4,19 @@
 use std::fs;
 use std::sync::Arc;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
-use crate::app::App;
+use crate::app::{App, Focus};
 use crate::app_tests::test_app;
 use crate::commands::dialog::DialogAction;
 use crate::commands::ssh_form::{self, Mode};
 use crate::folder_picker::{FolderPicker, PickFor};
 use crate::ssh_conn::model::StoreKind;
 use crate::ssh_conn::secret_store::MemoryStore;
+use crate::terminal_tests::fake_tab;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 
 const W: u16 = 120;
@@ -103,4 +105,63 @@ fn each_popup_kind_is_recorded_while_open_and_dropped_when_closed() {
     the_popup(&mut app, "dialog");
     app.dialog = None;
     closed(&mut app, "dialog");
+}
+
+/// An app whose one terminal tab holds the whole window (f11), drawn once.
+fn full_screen_app() -> (tempfile::TempDir, App) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(dir.path());
+    app.terminal
+        .tabs
+        .push(fake_tab("sh", vr_term::TermStatus::Running));
+    app.keyboard_enhanced = true;
+    app.terminal.visible = true;
+    app.focus = Focus::Terminal;
+    app.handle_key(KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE));
+    assert!(crate::commands::terminal::full_screen(&app));
+    draw(&mut app);
+    (dir, app)
+}
+
+#[test]
+fn full_screen_records_the_tab_menu_palette_and_picker() {
+    let (dir, mut app) = full_screen_app();
+    assert!(app.popups.is_empty());
+    assert!(app.cards.is_empty(), "full screen has no window cards");
+
+    let id = app.terminal.tabs[0].id();
+    crate::commands::explorer_menu::open_terminal(&mut app, id, 2, 0);
+    the_popup(&mut app, "full-screen tab menu");
+    crate::commands::explorer_menu::close(&mut app);
+    draw(&mut app);
+    assert!(app.popups.is_empty(), "the closed tab menu leaves none");
+
+    crate::commands::palette::open(&mut app);
+    the_popup(&mut app, "full-screen palette");
+    app.palette = None;
+    draw(&mut app);
+    assert!(app.popups.is_empty(), "the closed palette leaves none");
+
+    let p = FolderPicker::new(dir.path(), dir.path());
+    app.folder_picker = Some((p, PickFor::AddWorkspace));
+    the_popup(&mut app, "full-screen folder picker");
+    app.folder_picker = None;
+    draw(&mut app);
+    assert!(app.popups.is_empty(), "the closed picker leaves none");
+}
+
+#[test]
+fn the_tab_menu_in_the_main_window_is_recorded() {
+    let (_dir, mut app) = project();
+    app.terminal
+        .tabs
+        .push(fake_tab("sh", vr_term::TermStatus::Running));
+    app.terminal.visible = true;
+    draw(&mut app);
+    let id = app.terminal.tabs[0].id();
+    let row = app.layout.terminal.y;
+    crate::commands::explorer_menu::open_terminal(&mut app, id, app.layout.terminal.x + 2, row);
+    the_popup(&mut app, "tab menu");
+    crate::commands::explorer_menu::close(&mut app);
+    closed(&mut app, "tab menu");
 }
