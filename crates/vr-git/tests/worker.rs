@@ -165,6 +165,45 @@ fn queued_requests_for_the_same_target_are_superseded() {
     let _ = busy;
 }
 
+/// Known behaviour, kept on purpose: superseding is decided per batch. A request taken in the
+/// same batch as a slow head still runs after it, even when a newer one for its key arrived
+/// meanwhile (one stale diff is computed; its answer is never the newest one).
+#[test]
+fn a_request_batched_with_a_slow_head_runs_even_when_a_newer_one_follows() {
+    let f = repo_with_file();
+    let (w, wake) = start(slow_for(&f, "symbolic-ref", 5));
+    let p = f.path("a.txt");
+    let changes = |t: &str| Request::LineChanges {
+        path: p.clone(),
+        text: Arc::from(t),
+    };
+    let first = w.request(Request::Head);
+    wait_started(&f, 1);
+    // Queued behind the first head, so the worker takes all three in one batch; the
+    // invalidation keeps the second head from being answered out of the cache.
+    w.invalidate();
+    let second = w.request(Request::Head);
+    let stale = w.request(changes("one\nX\n"));
+    wait_started(&f, 2);
+    let newest = w.request(changes("one\nTWO\nthree\n"));
+    let (last, earlier) = wait(&w, &wake, newest);
+    assert!(
+        matches!(last.result.as_deref(), Ok(Reply::LineChanges(Some(_)))),
+        "{:?}",
+        last.result
+    );
+    let stale = earlier.iter().find(|r| r.id == stale).expect("answered");
+    assert!(
+        matches!(stale.result.as_deref(), Ok(Reply::LineChanges(Some(_)))),
+        "the batched request was computed, not superseded: {:?}",
+        stale.result
+    );
+    for id in [first, second] {
+        let head = earlier.iter().find(|r| r.id == id).expect("answered");
+        assert!(head.result.is_ok(), "{:?}", head.result);
+    }
+}
+
 #[test]
 fn cache_is_reused_and_invalidated_by_head_index_and_file_changes() {
     let f = repo_with_file();

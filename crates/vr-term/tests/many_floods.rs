@@ -16,7 +16,7 @@ use vr_term::Terminal;
 const T: Duration = Duration::from_secs(30);
 const SCROLLBACK: usize = 2_000;
 /// The default test's bound for an echo or a snapshot: far below a frozen terminal, loose enough
-/// for a loaded runner; the figures are printed and the ignored test keeps the strict 100 ms.
+/// for a loaded runner; the figures are printed and the ignored tests keep the strict bounds.
 const LOOSE: Duration = Duration::from_secs(2);
 
 struct Stats {
@@ -109,6 +109,22 @@ fn a_quiet_terminal_stays_responsive_beside_many_floods_and_memory_stays_bounded
         stats.rss_growth_kb < cap_kb,
         "memory grew by {} kB",
         stats.rss_growth_kb
+    );
+}
+
+#[test]
+#[ignore = "strict frame budget: run alone on a quiet host (QC / bench)"]
+fn a_quiet_terminal_meets_the_strict_budget_beside_many_floods() {
+    let stats = flood(6);
+    let echo_max = *stats.echo.last().unwrap();
+    assert!(
+        echo_max < Duration::from_millis(500),
+        "echo took {echo_max:?}"
+    );
+    assert!(
+        stats.snapshot_max < Duration::from_millis(100),
+        "snapshot took {:?}",
+        stats.snapshot_max
     );
 }
 

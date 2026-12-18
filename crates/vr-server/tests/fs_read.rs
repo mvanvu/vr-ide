@@ -654,14 +654,16 @@ fn fs_read_read_refuses_fifos_devices_dirs_and_large_files_fast() {
         Err(RpcError::NotRegular),
         "allow_outside still refuses devices"
     );
+    let r = c.read(root, "sparse", false, u64::MAX);
     assert_eq!(
-        c.read(root, "sparse", false, u64::MAX).res,
+        r.res,
         Err(RpcError::TooLarge {
             size: 3 * 1024 * 1024 * 1024,
             max: MAX_FILE
         }),
         "the client's max is capped at 16 MiB"
     );
+    assert!(r.got.data.is_empty(), "nothing sent before the size check");
     let r = c.read(root, "small", false, 4);
     assert_eq!(r.res, Err(RpcError::TooLarge { size: 10, max: 4 }));
     assert!(r.got.data.is_empty(), "nothing sent before the size check");

@@ -312,7 +312,7 @@ fn remote_terminal_start_waits_off_the_ui_thread_and_keeps_typing_for_the_shell(
     let t0 = Instant::now();
     new_terminal(&mut app);
     assert!(
-        t0.elapsed() < crate::git_tests::NO_WAIT,
+        t0.elapsed() < crate::git_tests::REMOTE_NO_WAIT,
         "the UI thread never waits for the server: {:?}",
         t0.elapsed()
     );

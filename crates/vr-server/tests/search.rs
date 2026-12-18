@@ -200,7 +200,7 @@ fn search_stops_at_the_deadline() {
 }
 
 #[test]
-fn search_cancel_returns_within_a_second() {
+fn search_cancel_stops_the_batches_and_answers_cancelled() {
     let t = tempfile::tempdir().expect("tmp");
     let body = "needle\n".repeat(200);
     for d in 0..40 {
@@ -212,6 +212,7 @@ fn search_cancel_returns_within_a_second() {
     }
     let cancel = AtomicBool::new(false);
     let mut first: Option<Instant> = None;
+    let mut sent = 0usize;
     let caps = Caps {
         max_hits: usize::MAX,
         max_bytes: usize::MAX,
@@ -223,13 +224,19 @@ fn search_cancel_returns_within_a_second() {
         &QueryWire::literal("needle"),
         &caps,
         &cancel,
-        &mut |_| {
+        &mut |e| {
+            if let Event::SearchBatch(m) = e {
+                sent += m.len();
+            }
             first.get_or_insert_with(Instant::now);
             cancel.store(true, Ordering::Release);
             Ok(())
         },
     );
     assert_eq!(res, Err(RpcError::Cancelled));
+    // The first event cancels: only the engine batch in hand goes out (at most 200 matches);
+    // a walk that ignored the cancel would send its 100 000 match cap.
+    assert!(sent < 1_000, "{sent} matches sent after the cancel");
     let took = first.expect("a batch came").elapsed();
     // The answer may wait up to the 1 s wind-down of the walk threads; the rest is room for a
     // loaded machine.

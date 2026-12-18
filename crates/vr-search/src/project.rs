@@ -765,6 +765,7 @@ mod tests {
         assert_eq!((*files, *matches), (2000, 2000));
         // The search measures itself: from after the call to before the last message.
         assert!(*elapsed <= around, "{elapsed:?} > {around:?}");
+        assert!(*elapsed > Duration::ZERO, "the search measured nothing");
         let m = matches_of(&msgs)
             .into_iter()
             .find(|m| m.path.ends_with("d7/f7.txt"))

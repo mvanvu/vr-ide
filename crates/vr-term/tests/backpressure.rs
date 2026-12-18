@@ -18,9 +18,26 @@ use common::*;
 use vr_term::{SelectionKind, TermStatus, Terminal};
 
 const T: Duration = Duration::from_secs(30);
+/// Bounds of one run: `frame` for a snapshot, a key reaching the program, a resize or a
+/// selection call; `write` for `Terminal::write`.
+struct Budget {
+    frame: Duration,
+    write: Duration,
+}
+
 /// Far above what a quiet host measures (a few ms, printed for the notes), far below a frozen
 /// UI: loose enough for a loaded CI runner.
-const STALL: Duration = Duration::from_secs(2);
+const LOOSE: Budget = Budget {
+    frame: Duration::from_secs(2),
+    write: Duration::from_secs(2),
+};
+
+/// The product budget (a frame a person does not notice), checked by the `#[ignore]` tests on
+/// a quiet host: `cargo test -p vr-term --test backpressure -- --ignored`.
+const STRICT: Budget = Budget {
+    frame: Duration::from_millis(250),
+    write: Duration::from_millis(5),
+};
 /// A frame's interval while the test plays the UI.
 const FRAME: Duration = Duration::from_millis(2);
 
@@ -71,6 +88,16 @@ fn flood_until_typed(file: &Path) -> String {
 
 #[test]
 fn typed_keys_reach_a_flooding_program_within_a_frame_budget() {
+    typed_keys_under_flood(&LOOSE);
+}
+
+#[test]
+#[ignore = "strict frame budget: run on a quiet host (QC / bench)"]
+fn typed_keys_reach_a_flooding_program_within_the_strict_frame_budget() {
+    typed_keys_under_flood(&STRICT);
+}
+
+fn typed_keys_under_flood(budget: &Budget) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("typed");
     let mut o = opts(&flood_until_typed(&file), 120, 40);
@@ -97,13 +124,13 @@ fn typed_keys_reach_a_flooding_program_within_a_frame_budget() {
         "keys under flood: write() {write_took:?}, program had the line after {reached:?}; \
          longest snapshot before {flooding:?}, while typing {during:?}, to the end {tail:?}"
     );
-    assert!(write_took < STALL, "write() took {write_took:?}");
+    assert!(write_took < budget.write, "write() took {write_took:?}");
     assert!(
-        reached < STALL,
+        reached < budget.frame,
         "the program read the line after {reached:?}"
     );
     assert!(
-        flooding.max(during) < STALL,
+        flooding.max(during) < budget.frame,
         "a snapshot took {:?}",
         flooding.max(during)
     );
@@ -111,6 +138,16 @@ fn typed_keys_reach_a_flooding_program_within_a_frame_budget() {
 
 #[test]
 fn resizing_during_a_flood_returns_promptly_and_reaches_the_program() {
+    resizes_under_flood(&LOOSE);
+}
+
+#[test]
+#[ignore = "strict frame budget: run on a quiet host (QC / bench)"]
+fn resizing_during_a_flood_stays_within_the_strict_frame_budget() {
+    resizes_under_flood(&STRICT);
+}
+
+fn resizes_under_flood(budget: &Budget) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("typed");
     let mut o = opts(&flood_until_typed(&file), 120, 40);
@@ -136,11 +173,21 @@ fn resizing_during_a_flood_returns_promptly_and_reaches_the_program() {
         has_text(g, "END 30 90")
     });
     eprintln!("resize under flood: longest {longest:?}");
-    assert!(longest < STALL, "a resize took {longest:?}");
+    assert!(longest < budget.frame, "a resize took {longest:?}");
 }
 
 #[test]
 fn selection_and_scrolling_keep_working_while_output_floods_in() {
+    selection_under_flood(&LOOSE);
+}
+
+#[test]
+#[ignore = "strict frame budget: run on a quiet host (QC / bench)"]
+fn selection_and_scrolling_stay_within_the_strict_frame_budget_during_a_flood() {
+    selection_under_flood(&STRICT);
+}
+
+fn selection_under_flood(budget: &Budget) {
     // Output without newlines (each line ends in a carriage return) floods one row: the bytes
     // keep coming while the selected row stays where it is.
     let script = "printf 'KEEP-ME\\n'; read go; yes abcdefghijklmnop | tr '\\n' '\\r'";
@@ -179,7 +226,7 @@ fn selection_and_scrolling_keep_working_while_output_floods_in() {
     eprintln!("selection under flood: {rounds} rounds, longest call {longest:?}");
     assert_eq!(term.status(), TermStatus::Running, "the flood ended early");
     assert_eq!(term.snapshot().row_text(0), "KEEP-ME");
-    assert!(longest < STALL, "a call took {longest:?}");
+    assert!(longest < budget.frame, "a call took {longest:?}");
 }
 
 #[test]

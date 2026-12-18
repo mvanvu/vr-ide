@@ -29,10 +29,23 @@ const DAY: i64 = 86_400;
 /// (discovery, HEAD, ahead/behind, marks, blame).
 pub(crate) const WAIT: Duration = Duration::from_secs(60);
 
-/// Upper bound for a call that must not wait for a hung git, link, FIFO or worker: loose for a
-/// loaded host, still far below the hang it guards against (a 60 s child, a link held until
-/// the test heals it, a worker that never returns).
+/// Upper bound for a call that must not wait for a hung git, FIFO or worker: loose for a loaded
+/// host, still far below the hang it guards against (a 60 s child, a gate the test holds, a
+/// worker held for 120 s). Not for a held SSH link: see [`REMOTE_NO_WAIT`].
 pub(crate) const NO_WAIT: Duration = Duration::from_secs(20);
+
+/// Upper bound for a UI call that must not wait on a held SSH link. A remote call made on the
+/// UI thread gives up at its own deadline (10 s), so the bound stays below the shortest one.
+pub(crate) const REMOTE_NO_WAIT: Duration = {
+    let call = vr_remote::fs::CALL_DEADLINE;
+    let start = vr_remote::pty::START_DEADLINE;
+    let shortest = if call.as_millis() < start.as_millis() {
+        call
+    } else {
+        start
+    };
+    Duration::from_millis((shortest.as_millis() / 2) as u64)
+};
 
 pub(crate) struct Fixture {
     _tmp: tempfile::TempDir,

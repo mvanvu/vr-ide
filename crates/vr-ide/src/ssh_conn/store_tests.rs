@@ -1039,7 +1039,11 @@ fn a_held_lock_ends_in_busy() {
     let started = Instant::now();
     let r = store.save(None, &draft("host.example"), &env.home);
     assert!(matches!(r, Err(SaveError::Busy)), "{r:?}");
-    assert!(started.elapsed() < crate::git_tests::NO_WAIT);
+    assert!(
+        started.elapsed() < LOCK_WAIT,
+        "waited {:?}: the 50 ms wait was not used",
+        started.elapsed()
+    );
     assert!(!env.file().exists());
     drop(held);
     store.save(None, &draft("host.example"), &env.home).unwrap();

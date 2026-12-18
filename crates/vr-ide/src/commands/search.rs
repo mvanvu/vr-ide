@@ -2584,9 +2584,8 @@ pub(crate) mod tests {
         });
     }
 
-    /// A worker blocked inside a file (an open, read or write that never returns, as on a
-    /// hung network mount): an apply worker reports a, then hangs on b, ignoring `cancel`.
-    /// It is released 3 s later, so a caller that waits for it shows up as slow, not hung.
+    /// A worker blocked in a file as on a hung mount (an apply reports a, then hangs on b),
+    /// ignoring `cancel`; it ends after STUCK_FOR, so a caller that waits fails its bound.
     pub(crate) fn stuck_job(app: &mut App, kind: JobKind) {
         let (tx, rx) = mpsc::channel();
         install_job(app, kind, rx);
@@ -2598,13 +2597,13 @@ pub(crate) mod tests {
             if kind == JobKind::Apply {
                 tx.send(JobMsg::Applied(vec![(0, Ok(()))])).unwrap();
             }
-            // Never returns: keeps the job open for as long as the test runs.
             let _hold = tx;
-            loop {
-                std::thread::park();
-            }
+            std::thread::sleep(STUCK_FOR);
         });
     }
+
+    /// How long [`stuck_job`] holds its job: far above every bound of the tests using it.
+    pub(crate) const STUCK_FOR: Duration = Duration::from_secs(120);
 
     /// Exit with an apply worker that never returns: `shutdown` gives up after the bound,
     /// names the file that may be mid-write and the files whose state is unknown, and still

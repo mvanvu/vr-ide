@@ -48,7 +48,7 @@ fn fresh_id() -> ConnId {
 #[derive(Default)]
 struct World {
     connect: VecDeque<Result<(), SsError>>,
-    /// Per `connect`, in order: a gate it blocks on until its sender is dropped (a hung service).
+    /// Per `connect`, in order: a gate it blocks on until its sender drops (at most HOLD_CAP).
     connect_hold: VecDeque<mpsc::Receiver<()>>,
     unlock_delay: Duration,
     /// What `unlock` fails with; `None`: it unlocks.
@@ -80,7 +80,7 @@ impl Service for Fake {
             )
         };
         if let Some(gate) = hold {
-            let _ = gate.recv();
+            let _ = gate.recv_timeout(HOLD_CAP);
         }
         result
     }
@@ -148,6 +148,10 @@ fn ss_store(world: &Shared, limits: Limits) -> SecretServiceStore {
 fn calls(world: &Shared) -> Vec<&'static str> {
     world.lock().unwrap().calls.iter().map(|c| c.0).collect()
 }
+
+/// The longest a held `connect` hangs: far above every bound here, so a store call that waits
+/// for it fails its assertion instead of hanging the test.
+const HOLD_CAP: Duration = Duration::from_secs(120);
 
 /// Makes the next `connect` hang until the returned sender is dropped.
 fn hold_connect(world: &Shared) -> mpsc::Sender<()> {

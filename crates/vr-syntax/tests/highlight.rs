@@ -1072,13 +1072,19 @@ fn edits_after_a_parse_shift_old_spans_until_the_reparse_lands() {
 
 #[test]
 fn dropping_the_highlighter_stops_its_worker() {
-    let text = rust_source(5_000_000);
+    // A full parse of 20 MB takes several seconds even on a quiet host: a drop that joined it
+    // would be far above the 1 s bound. The parse is cancelled in the normal path.
+    let text = rust_source(20_000_000);
     let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let h = Highlighter::new(
         registry(),
         "rust",
         Rope::from_str(&text),
-        HighlightOptions::default(),
+        HighlightOptions {
+            max_bytes: u64::MAX,
+            parse_timeout: Duration::from_secs(600),
+            ..HighlightOptions::default()
+        },
         Some(notify.clone()),
     );
     assert_eq!(h.status(), HighlightStatus::Parsing);

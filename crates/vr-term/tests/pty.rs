@@ -325,7 +325,12 @@ fn hang_up_and_force_kill_signal_the_group_without_waiting() {
     let (term, wake) = spawn(&tie_to_test(IGNORES_HUP));
     wait_for(&term, &wake, T, |g| has_text(g, "ignoring"));
     let pid = term.pid().unwrap();
+    let t0 = Instant::now();
     assert!(term.hang_up(), "running: signalled");
+    // A hang_up that waited for the child would take the whole grace (the child ignores
+    // SIGHUP), so this bound is exact.
+    let took = t0.elapsed();
+    assert!(took < KILL_GRACE, "hang_up waited {took:?}");
     // No grace-and-kill inside hang_up: the child that ignores SIGHUP still runs.
     assert_eq!(term.status(), TermStatus::Running, "no SIGKILL in hang_up");
     assert_eq!(
