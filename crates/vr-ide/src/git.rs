@@ -1921,6 +1921,19 @@ pub enum RowGit {
 }
 
 impl RowGit {
+    /// The decoration of a file with git status `s`.
+    pub fn of(s: &FileStatus) -> Self {
+        match s {
+            FileStatus::Modified | FileStatus::SubmoduleChanged => RowGit::Modified,
+            FileStatus::Added => RowGit::Added,
+            FileStatus::Untracked => RowGit::Untracked,
+            FileStatus::Deleted => RowGit::Deleted,
+            FileStatus::Renamed { .. } => RowGit::Renamed,
+            FileStatus::Conflict => RowGit::Conflict,
+            FileStatus::Ignored => RowGit::Ignored,
+        }
+    }
+
     /// The badge letter at the right edge of a file row; `None` for ignored files and folders.
     pub fn letter(self) -> Option<char> {
         match self {
@@ -1944,15 +1957,7 @@ impl GitState {
         if is_dir {
             return status.folder_changed(rel).then_some(RowGit::FolderChanged);
         }
-        Some(match status.get(rel)? {
-            FileStatus::Modified | FileStatus::SubmoduleChanged => RowGit::Modified,
-            FileStatus::Added => RowGit::Added,
-            FileStatus::Untracked => RowGit::Untracked,
-            FileStatus::Deleted => RowGit::Deleted,
-            FileStatus::Renamed { .. } => RowGit::Renamed,
-            FileStatus::Conflict => RowGit::Conflict,
-            FileStatus::Ignored => RowGit::Ignored,
-        })
+        status.get(rel).map(RowGit::of)
     }
 
     /// Status requests sent so far (tests).

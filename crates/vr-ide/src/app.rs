@@ -25,6 +25,15 @@ use crate::ui::dialog::{DialogWidget, Outcome};
 use crate::ui::layout::AppLayout;
 use crate::workspace::{Root, Workspace};
 
+/// Where the keys go at one moment: the focused part, the active tab and the count of inputs
+/// handled so far. Equal at two moments: the user did nothing in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeysAt {
+    focus: Focus,
+    active: usize,
+    inputs: u64,
+}
+
 /// Which part of the screen receives keys. A dialog is modal and takes every key while
 /// open, whatever the focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +273,9 @@ pub struct App {
     /// Keys, pastes and mouse presses handled so far: tells whether the user did anything
     /// between two moments.
     pub(crate) input_count: u64,
+    /// An input method holds a composition (window frontend): the keys typed for it reach the
+    /// app only once it is committed.
+    pub(crate) composing: bool,
     /// Syntax highlighting of the open documents (M4).
     pub syntax: crate::syntax::Syntax,
     /// Resource monitor of the welcome screen; samples only while that screen is shown.
@@ -427,6 +439,7 @@ impl App {
             search: Default::default(),
             explorer_space_pending: false,
             input_count: 0,
+            composing: false,
             syntax: crate::syntax::Syntax::new(crate::syntax::builtin_registry()),
             monitor: Default::default(),
             recent: Vec::new(),
@@ -1128,7 +1141,13 @@ impl App {
             return;
         };
         if let Some(title) = self.views.get(self.active).and_then(|v| v.title) {
-            self.warn(self.tf("app.read_only_generated", &[("title", &title)]));
+            // The name the tab strip shows for the tab.
+            let shown = if title == crate::changes::DIFF_TITLE {
+                crate::changes::diff_tab_name(self).unwrap_or_else(|| title.to_string())
+            } else {
+                title.to_string()
+            };
+            self.warn(self.tf("app.read_only_generated", &[("title", &shown)]));
             return;
         }
         let what = not_utf8_reason(doc);
@@ -1467,7 +1486,9 @@ impl App {
     /// [`App::handle_key`] at time `now`.
     pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) {
         self.event_time = Some(now);
+        crate::changes::before_input(self);
         self.route_key(key, now);
+        crate::changes::after_input(self);
         self.event_time = None;
         self.sync_place();
         self.sync_explorer_watches();
@@ -1494,12 +1515,7 @@ impl App {
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
         }
-        let modal = self.dialog.is_some()
-            || self.folder_picker.is_some()
-            || self.focus == Focus::Palette
-            || self.explorer.menu.is_some()
-            || commands::ssh_form::is_open(self);
-        if modal && enter_ignored {
+        if self.modal_open() && enter_ignored {
             return;
         }
         if self.dialog.is_some() {
@@ -1553,7 +1569,11 @@ impl App {
             self.dismiss_notice();
             return;
         }
-        if self.focus == Focus::Changes && crate::changes::handle_key(self, &key) {
+        // Keys never go to a CHANGES list that is not drawn: its Keep and Revert act unseen.
+        if self.focus == Focus::Changes
+            && self.changes.shown
+            && crate::changes::handle_key(self, &key)
+        {
             return;
         }
         // The explorer's navigation keys are built in like the editor's cursor keys, but a
@@ -1597,6 +1617,16 @@ impl App {
         }
     }
 
+    /// A dialog, the folder picker, the palette, a right-click menu or the SSH form is open and
+    /// takes the keys before the part that has the focus.
+    pub(crate) fn modal_open(&self) -> bool {
+        self.dialog.is_some()
+            || self.folder_picker.is_some()
+            || self.focus == Focus::Palette
+            || self.explorer.menu.is_some()
+            || commands::ssh_form::is_open(self)
+    }
+
     /// An Enter that a dialog or the palette must not take: a labelled repeat, one within
     /// [`ENTER_SETTLE`] of the dialog opening (typed for what was there before), or one within
     /// [`ENTER_REPEAT_GAP`] of the previous Enter (legacy auto-repeat of a held key).
@@ -1607,6 +1637,29 @@ impl App {
         key.kind == KeyEventKind::Repeat
             || within(self.modal_since, self.enter_settle)
             || within(self.last_enter, self.enter_repeat_gap)
+    }
+
+    /// An input method composed or committed text (window frontend); `composing`: a
+    /// composition is open now.
+    pub fn ime_input(&mut self, composing: bool) {
+        self.input_count += 1;
+        self.composing = composing;
+        self.dirty = true;
+    }
+
+    /// Where the keys go now; see [`KeysAt`].
+    pub(crate) fn keys_at(&self) -> KeysAt {
+        KeysAt {
+            focus: self.focus,
+            active: self.active,
+            inputs: self.input_count,
+        }
+    }
+
+    /// The keys are still where they were at `then`: nothing typed, composed or clicked since,
+    /// and no composition open.
+    pub(crate) fn keys_unmoved(&self, then: KeysAt) -> bool {
+        !self.composing && self.keys_at() == then
     }
 
     /// Time of the event being handled.
@@ -1661,7 +1714,9 @@ impl App {
             return;
         }
         self.event_time = Some(now);
+        crate::changes::before_input(self);
         self.route_mouse(ev);
+        crate::changes::after_input(self);
         self.update_divider_hover(&ev);
         self.event_time = None;
         self.sync_place();

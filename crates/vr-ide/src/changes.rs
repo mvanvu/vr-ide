@@ -19,7 +19,7 @@ use vr_core::{DocError, Document};
 use vr_fs::{FsOpError, NodeKind, PlaceFs, PlaceSave, Seen};
 use vr_git::{DiffKind, FileStatus, HeadKind, Repo, StatusEntry};
 
-use crate::app::{App, Focus};
+use crate::app::{App, Focus, KeysAt};
 use crate::commands::dialog::DialogAction;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::ui::safe_text::sanitize;
@@ -72,6 +72,15 @@ impl Change {
             FileStatus::Conflict => 'C',
             FileStatus::SubmoduleChanged => 'S',
             FileStatus::Ignored => 'I',
+        }
+    }
+
+    /// The status as the explorer decorates it (a changed file that is gone reads deleted, as
+    /// its letter does).
+    pub fn row_git(&self) -> crate::git::RowGit {
+        match &self.status {
+            FileStatus::Modified if self.missing => crate::git::RowGit::Deleted,
+            s => crate::git::RowGit::of(s),
         }
     }
 
@@ -139,6 +148,10 @@ pub enum Line {
 pub struct DiffShown {
     pub change: Change,
     pub kinds: Vec<Option<DiffKind>>,
+    /// This diff came under the keys while the user was not waiting for it: it replaced another
+    /// file's in the tab, or the tab got the keys when the part that had them went away. The
+    /// next Keep or Revert may be meant for what was there before, so it only names this file.
+    swapped: bool,
 }
 
 /// A path the user kept: hidden from the list while git reports the same status for it and
@@ -250,6 +263,11 @@ pub struct ChangesView {
     /// The git change counter of each place as last seen.
     counters: HashMap<PlaceId, u64>,
     diff_asked: u64,
+    /// Where the keys were when the newest diff was asked.
+    diff_from: Option<KeysAt>,
+    /// The diff tab had the keys when the user's last key or click was handled, or an answer
+    /// they waited for brought it forward since.
+    diff_had_keys: bool,
     diff_rx: Option<Receiver<DiffAnswer>>,
     keep_rx: Vec<Receiver<(Key, Result<Seen, String>)>>,
     reverts: Vec<(Key, Receiver<RevertAnswer>)>,
@@ -510,6 +528,7 @@ pub fn review(app: &mut App) {
 
 /// Called from `App::tick`: applies answers and refreshes after file and `.git` events.
 pub fn tick(app: &mut App, now: Instant) {
+    note_unasked_keys(app);
     poll_list(app);
     poll_diff(app);
     poll_keeps(app);
@@ -565,22 +584,78 @@ fn poll_list(app: &mut App) {
     app.dirty = true;
 }
 
-/// The change the keep and revert commands act on: the diff tab's file while that tab is
-/// active and has the keys, else the list's cursor row.
-fn target(app: &App) -> Option<Change> {
-    if diff_active(app) {
-        return app.changes.diff.as_ref().map(|d| d.change.clone());
+/// The file Keep and Revert act on; `None` after a notice says why there is none. The one
+/// place that picks it, for every way in (the list's and the diff tab's `k` and `r`, the
+/// palette, a keymap chord in any part): the diff tab's file while that tab is drawn with the
+/// keys, named first when it came under them unasked ([`DiffShown::swapped`]); else the cursor
+/// row of the list while the list is drawn.
+fn target(app: &mut App) -> Option<Change> {
+    note_unasked_keys(app);
+    let found = if diff_active(app) {
+        if app.changes.diff.as_ref().is_some_and(|d| d.swapped) {
+            name_swapped_file(app);
+            return None;
+        }
+        app.changes.diff.as_ref().map(|d| d.change.clone())
+    } else if list_drawn(app) {
+        app.changes.selected().cloned()
+    } else {
+        None
+    };
+    if found.is_none() {
+        app.info(app.t("changes.nothing"));
     }
-    app.changes.selected().cloned()
+    found
 }
 
-/// The diff tab is the active tab and the editor has the keys.
+/// The list is drawn in the side column: shown, and no full-screen terminal has the window.
+fn list_drawn(app: &App) -> bool {
+    app.changes.shown && !crate::commands::terminal::full_screen(app)
+}
+
+/// The diff tab is drawn in the editor area (no editor-strip terminal over it) and the editor
+/// has the keys.
 pub fn diff_active(app: &App) -> bool {
-    app.focus == Focus::Editor
+    app.focus == Focus::Editor && diff_drawn(app)
+}
+
+fn diff_drawn(app: &App) -> bool {
+    crate::commands::terminal::shown_editor(app).is_none()
         && app
             .views
             .get(app.active)
             .is_some_and(|v| v.title == Some(DIFF_TITLE))
+}
+
+/// A key typed now reaches the diff tab: at once, or when the open palette closes.
+fn diff_gets_keys(app: &App) -> bool {
+    let focus = app.palette.as_ref().map_or(app.focus, |p| p.prev_focus);
+    focus == Focus::Editor && diff_drawn(app)
+}
+
+/// The diff tab got the keys with no key or click of the user's and no answer they waited for
+/// (the tab or terminal that had them closed, the panel that had them went away): its file is
+/// marked [`DiffShown::swapped`]. Runs before each key and click is handled, on every tick and
+/// before Keep or Revert pick their file.
+fn note_unasked_keys(app: &mut App) {
+    let has = diff_gets_keys(app);
+    if has
+        && !app.changes.diff_had_keys
+        && let Some(d) = app.changes.diff.as_mut()
+    {
+        d.swapped = true;
+    }
+    app.changes.diff_had_keys = has;
+}
+
+/// Before a key or a click is handled.
+pub(crate) fn before_input(app: &mut App) {
+    note_unasked_keys(app);
+}
+
+/// After a key or a click was handled: where it left the keys is the user's doing.
+pub(crate) fn after_input(app: &mut App) {
+    app.changes.diff_had_keys = diff_gets_keys(app);
 }
 
 /// Opens the diff of the cursor row.
@@ -604,7 +679,9 @@ fn open_diff(app: &mut App, change: Change) {
     let buffer = find_tab(app, change.place, &change.abs())
         .filter(|&i| app.docs[i].is_modified())
         .and_then(|i| app.docs[i].to_bytes().ok());
+    let from = app.keys_at();
     let view = &mut app.changes;
+    view.diff_from = Some(from);
     view.diff_asked += 1;
     let id = view.diff_asked;
     let (tx, rx) = mpsc::channel();
@@ -754,8 +831,47 @@ fn poll_diff(app: &mut App) {
     show_diff(app, answer.change, answer.body);
 }
 
-/// Writes the diff into the diff tab (made when there is none) and shows it.
+/// The answer of the diff asked may bring its tab forward with the keys: nothing modal is
+/// open, and the keys are in the diff tab, or still where they were when the diff was asked
+/// with no input since and no composition open. Anywhere else (the terminal, the palette, a
+/// dialog, another tab, the list with its cursor moved off the asked row, an input method
+/// composing a word) a key meant for that place would reach the diff tab's Keep or Revert.
+fn may_take_keys(app: &App) -> bool {
+    if app.modal_open() {
+        return false;
+    }
+    diff_active(app)
+        || app
+            .changes
+            .diff_from
+            .is_some_and(|from| app.keys_unmoved(from))
+}
+
+/// The diff tab's name as the tab strip shows it: `± <file name>`.
+pub fn diff_tab_name(app: &App) -> Option<String> {
+    let name = app.changes.diff.as_ref()?.change.rel.file_name()?;
+    Some(format!("± {}", sanitize(&name.to_string_lossy())))
+}
+
+/// Writes the diff into the diff tab (made when there is none). The tab comes forward with the
+/// keys when [`may_take_keys`]; otherwise it is filled in the background and the keys and the
+/// active tab stay where they are. Another file's diff replaced in the tab, unless the answer
+/// comes forward on keys unmoved since the request, is marked [`DiffShown::swapped`].
 fn show_diff(app: &mut App, change: Change, body: DiffBody) {
+    let take = may_take_keys(app);
+    let waited = take
+        && app
+            .changes
+            .diff_from
+            .is_some_and(|from| app.keys_unmoved(from));
+    let tab = app.views.iter().position(|v| v.title == Some(DIFF_TITLE));
+    let swapped = !waited
+        && tab.is_some()
+        && app
+            .changes
+            .diff
+            .as_ref()
+            .is_some_and(|d| d.swapped || d.change.key() != change.key());
     let mut text = format!(
         "{}  {}    k {} · r {}",
         change.letter(),
@@ -793,12 +909,18 @@ fn show_diff(app: &mut App, change: Change, body: DiffBody) {
     let mut doc = Document::untitled();
     doc.buffer = vr_core::Buffer::from_str(&text);
     doc.read_only = true;
-    app.changes.diff = Some(DiffShown { change, kinds });
-    match app.views.iter().position(|v| v.title == Some(DIFF_TITLE)) {
+    app.changes.diff = Some(DiffShown {
+        change,
+        kinds,
+        swapped,
+    });
+    match tab {
         Some(i) => {
             app.docs[i] = doc;
             app.views[i].top = 0;
-            app.set_active(i);
+            if take {
+                app.set_active(i);
+            }
         }
         None => {
             app.docs.push(doc);
@@ -806,10 +928,17 @@ fn show_diff(app: &mut App, change: Change, body: DiffBody) {
                 title: Some(DIFF_TITLE),
                 ..Default::default()
             });
-            app.set_active(app.docs.len() - 1);
+            if take {
+                app.set_active(app.docs.len() - 1);
+            }
         }
     }
-    app.focus = Focus::Editor;
+    if take {
+        app.focus = Focus::Editor;
+    }
+    if waited {
+        app.changes.diff_had_keys = true;
+    }
     app.dirty = true;
 }
 
@@ -827,10 +956,9 @@ fn find_tab(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
 
 /// Hides the target from the list until git reports it otherwise or its content changes.
 pub fn keep(app: &mut App) {
-    let Some(change) = target(app) else {
-        return app.info(app.t("changes.nothing"));
-    };
-    keep_change(app, change);
+    if let Some(change) = target(app) {
+        keep_change(app, change);
+    }
 }
 
 fn keep_change(app: &mut App, change: Change) {
@@ -922,10 +1050,9 @@ fn poll_keeps(app: &mut App) {
 
 /// Asks before reverting the target.
 pub fn revert(app: &mut App) {
-    let Some(change) = target(app) else {
-        return app.info(app.t("changes.nothing"));
-    };
-    ask_revert(app, change);
+    if let Some(change) = target(app) {
+        ask_revert(app, change);
+    }
 }
 
 fn ask_revert(app: &mut App, change: Change) {
@@ -1699,6 +1826,17 @@ pub fn handle_diff_key(app: &mut App, key: &crossterm::event::KeyEvent) -> bool 
     }
     app.dirty = true;
     true
+}
+
+/// The first Keep or Revert on a diff that came under the keys unasked: names the file shown
+/// now and acts on nothing; the next one acts on that file.
+fn name_swapped_file(app: &mut App) {
+    let Some(d) = app.changes.diff.as_mut() else {
+        return;
+    };
+    d.swapped = false;
+    let path = sanitize(&d.change.label());
+    app.info(app.tf("changes.swapped", &[("path", &path)]));
 }
 
 /// A click on a file row selects it and opens its diff; the wheel scrolls.

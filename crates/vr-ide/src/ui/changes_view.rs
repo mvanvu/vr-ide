@@ -1,5 +1,5 @@
 //! The CHANGES list in the side column: a title row, then per folder its changed files as
-//! `<letter> <name>  <folder>` (letter and folder dimmed).
+//! `<letter> <name>  <folder>` (letter and folder dimmed, the name in its git status colour).
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -38,10 +38,12 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     for (row, i) in (view.top..view.lines.len()).take(height).enumerate() {
         let y = area.y + 1 + row as u16;
         let on_cursor = view.cursor == i;
+        // The explorer's selection by focus (X3): the accent while the list has the keys, the
+        // neutral grey otherwise.
         let base = if on_cursor && focused {
             theme.list_selected
         } else if on_cursor {
-            theme.selection
+            theme.list_idle
         } else {
             theme.text
         };
@@ -87,7 +89,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 buf.set_stringn(x, y, c.letter().to_string(), width, dim);
                 let nx = x + 2;
                 let room = width.saturating_sub(2);
-                let (end, _) = buf.set_stringn(nx, y, &name, room, base);
+                // The name in the explorer's git status colour (X1); the focused cursor row
+                // keeps the selected-row foreground.
+                let tint = crate::ui::explorer::git_tint(theme, c.row_git()).and_then(|s| s.fg);
+                let name_style = match tint {
+                    Some(fg) if !(on_cursor && focused) => base.fg(fg),
+                    _ => base,
+                };
+                let (end, _) = buf.set_stringn(nx, y, &name, room, name_style);
                 let used = usize::from(end - nx);
                 if !folder.is_empty() && used + 2 < room {
                     buf.set_stringn(end + 2, y, &folder, room - used - 2, dim);

@@ -17,7 +17,7 @@ use vr_fs::{LocalFs, Node, NodeKind, PlaceFs, PlaceKind, Tree, WorkspaceFs};
 use super::dialog::{DialogAction, reopen_with_error};
 use super::explorer_ssh::{SshRequest, SshRowKind, SshView};
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
-use crate::app::{App, Focus};
+use crate::app::{App, Focus, KeysAt};
 use crate::places::PlaceId;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget, PromptDialog};
 
@@ -1817,10 +1817,27 @@ fn focus(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 fn show_and_focus(app: &mut App) {
+    take_side_column(app);
+    app.focus = Focus::Explorer;
+}
+
+/// Shows the explorer in the side column, in place of the CHANGES list (D-UX4-16). Keys that
+/// were in the list, or that the open palette gives back to it on close, go to the explorer:
+/// a list that is not drawn never has the keys.
+fn take_side_column(app: &mut App) {
     app.explorer.visible = true;
     app.changes.shown = false;
+    if app.focus == Focus::Changes {
+        app.focus = Focus::Explorer;
+    }
+    if let Some(p) = app
+        .palette
+        .as_mut()
+        .filter(|p| p.prev_focus == Focus::Changes)
+    {
+        p.prev_focus = Focus::Explorer;
+    }
     ensure_loaded(app);
-    app.focus = Focus::Explorer;
     app.dirty = true;
 }
 
@@ -3044,6 +3061,7 @@ pub fn answer_new_at(
     // On a place job (D93).
     let p = path.clone();
     let what = op_job(app, place);
+    let from = app.keys_at();
     crate::place_jobs::run_paths(
         app,
         place,
@@ -3061,7 +3079,7 @@ pub fn answer_new_at(
                 let msg = describe(app, &e);
                 reopen_with_error(app, widget, action, msg);
             }
-            Ok(()) => created(app, place, &dir, &path, folder),
+            Ok(()) => created(app, place, &dir, &path, folder, from),
         },
     );
 }
@@ -3078,13 +3096,21 @@ fn op_job(app: &App, place: PlaceId) -> String {
 }
 
 /// After a new entry was made on `place`: shown and selected; a new file opens (through its
-/// place).
-fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool) {
+/// place). A new folder brings the explorer back in the side column (D-UX4-16) and gives it
+/// the keys only while they are still where they were at `from`, when the name was answered;
+/// keys in the list it replaces move to it with the column ([`take_side_column`]).
+fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool, from: KeysAt) {
     let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
+    let unmoved = app.keys_unmoved(from);
+    if folder {
+        take_side_column(app);
+    }
     expand_in(app, place, &dir);
     select_path(app, place, &path);
     if folder {
-        app.focus = Focus::Explorer;
+        if unmoved {
+            app.focus = Focus::Explorer;
+        }
     } else if place.is_local() {
         match app.open_path(&path) {
             Ok(()) => app.focus = Focus::Editor,
@@ -4534,18 +4560,21 @@ fn toggle_hidden(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// Editor → explorer (when shown) → terminal (when shown with a terminal in it) → editor
-/// (D266). The find box (either scope) is not in the cycle: it keeps Tab for its own fields
-/// and is reached with ctrl+f. A focused terminal keeps Tab for its program; ctrl+` gives
-/// the keys back.
+/// Editor → side column (when shown: the explorer or the CHANGES list in its place) →
+/// terminal (when shown with a terminal in it) → editor (D266). The find box (either scope)
+/// is not in the cycle: it keeps Tab for its own fields and is reached with ctrl+f. A focused
+/// terminal keeps Tab for its program; ctrl+` gives the keys back.
 fn focus_cycle(app: &mut App, _: CmdArgs) -> CmdResult {
     let terminal = app.terminal.visible && !app.terminal.tabs.is_empty();
     app.focus = match app.focus {
+        Focus::Editor | Focus::FindBar if app.changes.shown => Focus::Changes,
         Focus::Editor | Focus::FindBar if app.explorer.visible => {
             ensure_loaded(app);
             Focus::Explorer
         }
-        Focus::Editor | Focus::FindBar | Focus::Search | Focus::Explorer if terminal => {
+        Focus::Editor | Focus::FindBar | Focus::Search | Focus::Explorer | Focus::Changes
+            if terminal =>
+        {
             Focus::Terminal
         }
         _ => {

@@ -90,6 +90,13 @@ pub(crate) struct Server {
     remote: Remote,
 }
 
+impl Server {
+    /// The link to the helper: `cut` holds it (calls answer late), `heal` lets it go.
+    pub(crate) fn link(&self) -> &vr_remote::testkit::ServerHandle {
+        &self._handle
+    }
+}
+
 /// A local window on `ws` (not started) and a connected helper with `ws`'s roots open.
 fn window(ws: Workspace) -> (App, Server) {
     let (mut app, _) = test_app(ws.primary().unwrap().local_path().unwrap());

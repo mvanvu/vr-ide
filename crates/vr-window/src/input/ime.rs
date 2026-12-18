@@ -61,6 +61,9 @@ pub struct ImeInput {
     /// The preedit an empty preedit just hid. winit clears the preedit right before the commit
     /// of the same `done`, so at a commit this is the text the commit replaces.
     cleared: Option<String>,
+    /// Set by an event that is typing through the input method: whether a composition is open
+    /// after it. See [`Self::take_activity`].
+    activity: Option<bool>,
 }
 
 /// A commit, kept while the compositor can still send the old preedit again.
@@ -119,12 +122,25 @@ impl ImeInput {
         std::mem::take(&mut self.cancel_requested)
     }
 
+    /// Once after an event that is typing through the input method, which the app gets as no
+    /// key, or only later as committed text: a preedit (an empty one too), a commit, the input
+    /// method turned off, a key a composition holds (Esc there included) and a composition
+    /// dropped by focus loss. `Some` holds whether a composition is open now; the window hands
+    /// it on to the app. Turning the input method on and keys sent as keys are not reported.
+    pub fn take_activity(&mut self) -> Option<bool> {
+        self.activity.take()
+    }
+
     /// The window lost focus: a composition in progress is dropped (its underline would stay
     /// while the IME no longer composes). `true` when there was one: the window resets the IME
     /// as for Esc, so it does not commit the dropped text later.
     pub fn focus_lost(&mut self) -> bool {
         self.cleared = None;
-        self.preedit.take().is_some()
+        let dropped = self.preedit.take().is_some();
+        if dropped {
+            self.activity = Some(false);
+        }
+        dropped
     }
 
     /// A `WindowEvent::Ime`. Returns the key events to send: one press per committed
@@ -135,6 +151,14 @@ impl ImeInput {
 
     /// [`Self::ime`] with the arrival time given, so tests control the clock.
     pub fn ime_at(&mut self, event: &Ime, now: Instant) -> Vec<KeyEvent> {
+        let keys = self.apply(event, now);
+        if !matches!(event, Ime::Enabled) {
+            self.activity = Some(self.is_composing());
+        }
+        keys
+    }
+
+    fn apply(&mut self, event: &Ime, now: Instant) -> Vec<KeyEvent> {
         match event {
             Ime::Enabled => {
                 self.enabled = true;
@@ -193,6 +217,7 @@ impl ImeInput {
                 self.preedit = None;
                 self.cancel_requested = true;
             }
+            self.activity = Some(self.is_composing());
             return Vec::new();
         }
         key_events(input, mods)

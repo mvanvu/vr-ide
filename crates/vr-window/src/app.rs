@@ -128,6 +128,12 @@ pub trait WindowHandler {
     /// Presenting failed or the display went away after the start; the runner stops after this
     /// call and [`run`] returns `Ok`, so the app ends the session itself.
     fn failed(&mut self, error: String);
+    /// The input method composed, committed or dropped text, before the next [`step`]
+    /// (`composing`: a composition is open now). The keys typed for a composition reach the
+    /// app only once committed, so this is how it learns the user is typing meanwhile.
+    ///
+    /// [`step`]: WindowHandler::step
+    fn ime_input(&mut self, _composing: bool) {}
 }
 
 /// Opens the window and runs until a step quits (or presenting or the display fails). Returns
@@ -488,6 +494,10 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                 live.events.extend(wheel.into_iter().map(Event::Mouse));
             }
             _ => {}
+        }
+        // Typing through the input method reaches the app as no key until it is committed.
+        if let Some(composing) = live.ime.take_activity() {
+            self.handler.ime_input(composing);
         }
     }
 

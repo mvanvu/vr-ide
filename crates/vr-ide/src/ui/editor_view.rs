@@ -337,8 +337,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .then(|| marks::word_at(rope, head))
         .flatten()
         .map(|(s, e)| ((s, e), rope.slice(s..e).chars().collect()));
-    let bracket = caret.then(|| marks::matching_bracket(rope, head)).flatten();
-    let block = marks::current_block(rope, head_line, tw);
+    // The diff tab (`crate::changes`) leads each line with its `+`/`-`/space column: indent
+    // guides and the bracket box would sit one cell off its code, so it has neither.
+    let on_diff = app
+        .views
+        .get(active)
+        .is_some_and(|v| v.title == Some(crate::changes::DIFF_TITLE));
+    let bracket = (caret && !on_diff)
+        .then(|| marks::matching_bracket(rope, head))
+        .flatten();
+    let block = if on_diff {
+        None
+    } else {
+        marks::current_block(rope, head_line, tw)
+    };
     let mut blank_next = marks::NextIndent::default();
     // Find bar matches (sorted, non-overlapping): a binary search per drawn cell.
     let matches: &[(usize, usize)] = if app.find.open {
@@ -366,10 +378,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     };
     // The kind of each line of the diff tab (`crate::changes`), for its line backgrounds.
     let diff_kinds = app
-        .views
-        .get(active)
-        .filter(|v| v.title == Some(crate::changes::DIFF_TITLE))
-        .and(app.changes.diff.as_ref())
+        .changes
+        .diff
+        .as_ref()
+        .filter(|_| on_diff)
         .map(|d| d.kinds.as_slice());
     for row in 0..rows {
         let ln = top + row;
@@ -419,7 +431,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             None => Vec::new(),
         };
         // Guides sit on the indent stops inside the leading whitespace of a code line.
-        let indent = if is_long(line) {
+        let indent = if is_long(line) || on_diff {
             None
         } else {
             marks::indent_cols(line, tw)
@@ -534,7 +546,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             true
         });
         // A blank line carries the guides of the next code line so a block reads as one run.
-        if indent.is_none() && !is_long(line) {
+        if indent.is_none() && !is_long(line) && !on_diff {
             let next = blank_next.at(rope, ln, tw);
             for col in (tw..next).step_by(tw) {
                 if col < skip
