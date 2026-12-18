@@ -1233,6 +1233,26 @@ mod tests {
             self.w = None;
             self.end.take().expect("end").join().expect("join")
         }
+
+        /// Opens and cancels a stream, again while it is answered `Busy` (a slot is given back
+        /// on the loop thread after the handler returns); a Cancel of a refused stream is
+        /// ignored, so each round gets one answer. Returns the stream and its answer.
+        fn open_once_room(&mut self, make: impl Fn() -> Request) -> (u32, ServerMsg) {
+            let until = Instant::now() + WAIT;
+            loop {
+                let id = self.req(make());
+                self.send(ClientMsg::Cancel { stream: id });
+                let m = self.recv();
+                let busy = matches!(
+                    &m,
+                    ServerMsg::Res { stream, res: Err(RpcError::Busy(_)) } if *stream == id
+                );
+                if !busy || Instant::now() >= until {
+                    return (id, m);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     fn stat() -> Request {
@@ -1310,11 +1330,9 @@ mod tests {
         assert!(matches!(t.recv(), ServerMsg::Res { stream, .. } if stream == first));
         assert_eq!(seen.recv_timeout(WAIT), Ok(first));
         // The handler returned, so its slot is free again.
-        thread::sleep(Duration::from_millis(50));
-        let again = t.req(stat());
-        t.send(ClientMsg::Cancel { stream: again });
+        let (again, answer) = t.open_once_room(stat);
         assert_eq!(
-            t.recv(),
+            answer,
             ServerMsg::Res {
                 stream: again,
                 res: Err(RpcError::Cancelled)
@@ -1661,11 +1679,9 @@ mod tests {
         t.send(ClientMsg::Cancel { stream: a });
         assert!(matches!(t.recv(), ServerMsg::Res { stream, .. } if stream == a));
         assert_eq!(seen.recv_timeout(WAIT), Ok(a));
-        thread::sleep(Duration::from_millis(50));
-        let d = t.req(write_of(2048));
-        t.send(ClientMsg::Cancel { stream: d });
+        let (d, answer) = t.open_once_room(|| write_of(2048));
         assert_eq!(
-            t.recv(),
+            answer,
             ServerMsg::Res {
                 stream: d,
                 res: Err(RpcError::Cancelled)
@@ -1932,41 +1948,32 @@ mod tests {
 
     #[test]
     fn conn_grace_waits_while_children_live_and_ends_early_when_they_exit() {
+        // Bounds sit far below the 60 s grace, so a loaded machine cannot pass them off as a wait.
+        let long = Duration::from_secs(60);
         let t = Instant::now();
-        wait_grace(|| 0, Duration::from_secs(30));
-        assert!(
-            t.elapsed() < Duration::from_millis(100),
-            "no children, no wait"
-        );
+        wait_grace(|| 0, long);
+        assert!(t.elapsed() < long / 4, "no children, no wait");
         let t = Instant::now();
         wait_grace(|| 1, Duration::from_millis(300));
         let e = t.elapsed();
-        assert!(
-            e >= Duration::from_millis(300) && e < Duration::from_secs(2),
-            "{e:?}"
-        );
+        assert!(e >= Duration::from_millis(300) && e < long / 4, "{e:?}");
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let t = Instant::now();
         wait_grace(
             || usize::from(calls.fetch_add(1, Ordering::SeqCst) < 2),
-            Duration::from_secs(30),
+            long,
         );
-        assert!(
-            t.elapsed() < Duration::from_secs(5),
-            "children gone: grace ends early"
-        );
+        assert!(t.elapsed() < long / 2, "children gone: grace ends early");
     }
 
     #[test]
     fn conn_saves_wait_idle_returns_when_the_last_save_ends_or_at_the_bound() {
+        let long = Duration::from_secs(60);
         let saves = Arc::new(Saves::default());
         let log = Log::default();
         let t0 = Instant::now();
-        saves.wait_idle(WAIT, &log);
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "no save: no wait"
-        );
+        saves.wait_idle(long, &log);
+        assert!(t0.elapsed() < long / 4, "no save: no wait");
 
         let (a, b) = (saves.begin(), saves.begin());
         let t0 = Instant::now();
@@ -1978,11 +1985,8 @@ mod tests {
             drop(b);
         });
         let t0 = Instant::now();
-        saves.wait_idle(WAIT, &log);
-        assert!(
-            t0.elapsed() < Duration::from_secs(5),
-            "woken by the last save"
-        );
+        saves.wait_idle(long, &log);
+        assert!(t0.elapsed() < long / 2, "woken by the last save");
         assert_eq!(*saves.lock(), 0);
         ender.join().expect("ender");
     }
@@ -1993,14 +1997,15 @@ mod tests {
     fn conn_save_wait_and_grace_share_one_deadline() {
         let log = Log::default();
         let ms = Duration::from_millis;
-        for (write_wait, grace) in [(ms(600), ms(400)), (ms(400), ms(600))] {
+        // Waits that add up take at least their sum, so `took < sum` holds under any load.
+        for (write_wait, grace) in [(ms(2000), ms(1500)), (ms(1500), ms(2000))] {
             let saves = Arc::new(Saves::default());
             let _stuck = saves.begin();
             let t0 = Instant::now();
             wait_saves_then_grace(&saves, write_wait, || 1, grace, &log);
             let took = t0.elapsed();
-            assert!(took >= ms(600), "returned early: {took:?}");
-            assert!(took < ms(900), "waits added up: {took:?}");
+            assert!(took >= ms(2000), "returned early: {took:?}");
+            assert!(took < write_wait + grace, "waits added up: {took:?}");
         }
     }
 
@@ -2009,7 +2014,8 @@ mod tests {
     /// count as client silence: the client can only answer once it has the reply.
     #[test]
     fn conn_slow_frame_handling_is_not_client_silence() {
-        let silence = Duration::from_millis(500);
+        // The window is the margin this test thread has between Pong(1) and its hang-up.
+        let silence = Duration::from_millis(1500);
         let out = Out::new(Caps::default(), None);
         let log = Log::default();
         let mut conn = Conn {

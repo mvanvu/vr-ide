@@ -530,13 +530,14 @@ fn conn_ping_gets_pong_before_and_after_hello() {
 fn conn_silence_drops_and_pings_keep_alive() {
     let dir = install_dir();
     let mut o = opts(dir.path());
-    // Pings every 100 ms for 2.5 silence windows prove they reset the deadline; the 900 ms
+    // Pings every 100 ms for 1.5 silence windows prove they reset the deadline; the 2.9 s
     // margin per ping absorbs scheduler stalls on a loaded runner.
-    o.silence = Duration::from_millis(1000);
+    let silence = Duration::from_secs(3);
+    o.silence = silence;
     let mut c = Client::launch(o);
     c.hello();
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(2500) {
+    while t.elapsed() < silence * 3 / 2 {
         c.send(ClientMsg::Ping(2));
         assert_eq!(c.recv(), ServerMsg::Pong(2));
         thread::sleep(Duration::from_millis(100));
@@ -545,11 +546,11 @@ fn conn_silence_drops_and_pings_keep_alive() {
     c.expect_closed();
     // Last ping was at most ~100 ms before `quiet`; load only delays the drop, never advances it.
     assert!(
-        quiet.elapsed() >= Duration::from_millis(850),
+        quiet.elapsed() >= silence - Duration::from_millis(150),
         "no drop before the silence window has run out"
     );
     assert!(
-        quiet.elapsed() < Duration::from_secs(3),
+        quiet.elapsed() < silence + WAIT / 2,
         "drop soon after the silence"
     );
     assert_eq!(c.end(), End::Dropped(DropReason::Silence));
@@ -579,7 +580,7 @@ fn conn_stdin_eof_drops_at_once_without_children() {
     c.expect_closed();
     assert_eq!(c.end(), End::Dropped(DropReason::Eof));
     assert!(
-        t.elapsed() < Duration::from_secs(5),
+        t.elapsed() < vr_server::limits::GRACE / 2,
         "no grace wait without children"
     );
 }

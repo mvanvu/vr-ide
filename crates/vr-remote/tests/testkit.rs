@@ -15,7 +15,7 @@ mod testkit {
     use vr_remote::testkit::{self, ServerHandle};
     use vr_server::End;
 
-    const T: Duration = Duration::from_secs(5);
+    const T: Duration = Duration::from_secs(30);
 
     /// One request answered by the server (whatever the answer), or the error that stopped it.
     fn ask(r: &Remote, deadline: Duration) -> Result<(), RemoteError> {

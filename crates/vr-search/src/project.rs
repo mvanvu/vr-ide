@@ -733,9 +733,9 @@ mod tests {
             );
         }
         let (tx, rx) = mpsc::channel();
+        let asked = Instant::now();
         let handle = search_project(root, &q("find me"), Arc::new(AtomicBool::new(false)), tx);
         let first = rx.recv().unwrap();
-        let first_at = Instant::now();
         assert!(
             matches!(first, SearchMsg::Batch(_)),
             "first message: {first:?}"
@@ -743,6 +743,7 @@ mod tests {
         let mut msgs = vec![first];
         msgs.extend(rx.iter());
         handle.join().unwrap();
+        let around = asked.elapsed();
         let batches: Vec<usize> = msgs
             .iter()
             .filter_map(|m| match m {
@@ -762,7 +763,8 @@ mod tests {
             panic!("last message is not Done: {:?}", msgs.last());
         };
         assert_eq!((*files, *matches), (2000, 2000));
-        assert!(first_at.elapsed() <= *elapsed);
+        // The search measures itself: from after the call to before the last message.
+        assert!(*elapsed <= around, "{elapsed:?} > {around:?}");
         let m = matches_of(&msgs)
             .into_iter()
             .find(|m| m.path.ends_with("d7/f7.txt"))
@@ -781,7 +783,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let producer = thread::spawn(move || {
             mtx.send(vec![pm("a", 1)]).unwrap();
-            let got = rx.recv_timeout(Duration::from_secs(2));
+            let got = rx.recv_timeout(Duration::from_secs(30));
             mtx.send(vec![pm("b", 1)]).unwrap();
             (got, rx)
         });

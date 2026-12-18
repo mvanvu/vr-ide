@@ -5825,7 +5825,7 @@ fn remote_guard_askpass_carry_check_takes_an_empty_environment_as_none() {
         Ok(false),
         "an empty environment carries no variable"
     );
-    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert!(took < ANSWER, "took {took:?}");
 }
 
 /// A live process whose environment this one may not read (pid 1, another user's) is never

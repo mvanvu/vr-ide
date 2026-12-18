@@ -824,7 +824,7 @@ fn opening_a_fifo_as_a_workspace_file_is_refused() {
         roots: Vec::new(),
     };
     let e = crate::commands::welcome_ws::open_entry(&mut app, &entry).unwrap_err();
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(t0.elapsed() < crate::git_tests::NO_WAIT);
     assert!(e.contains("not a regular file"), "{e}");
     assert_eq!(app.workspace.paths(), roots);
 }

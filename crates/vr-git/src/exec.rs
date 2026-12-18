@@ -390,7 +390,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(read_head(&fifo));
         });
-        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        let got = rx.recv_timeout(std::time::Duration::from_secs(30));
         assert_eq!(got, Ok(None), "the HEAD read blocked on a FIFO");
     }
 

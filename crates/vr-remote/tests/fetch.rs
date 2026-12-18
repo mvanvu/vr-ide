@@ -314,7 +314,12 @@ fn fetch_cancel_stops_curl_and_keeps_nothing() {
         &cancel,
     );
     assert_eq!(r, Err(ConnectError::Cancelled));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    // The fake curl sleeps 30 s after its first bytes.
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(gone(fx.pid()), "curl still running");
     assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
 }
@@ -338,7 +343,12 @@ fn fetch_hung_curl_is_stopped_at_the_time_limit() {
         Err(ConnectError::DownloadFailed { why }) => assert!(why.contains("timed out"), "{why}"),
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(8));
+    // The fake curl sleeps 30 s; the limit is 1 s plus its 1 s grace.
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(gone(fx.pid()), "curl still running");
     assert!(fx.leftovers().is_empty());
     assert!(fx.argv().unwrap().contains(&"1".to_string()));

@@ -261,7 +261,7 @@ fn remote_file_open_never_waits_on_a_hung_link() {
     let asked = Instant::now();
     open(&mut app, &fx.local.join("a.txt"));
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < crate::git_tests::NO_WAIT,
         "the UI waited {:?}",
         asked.elapsed()
     );
@@ -343,8 +343,8 @@ fn remote_file_fifo_is_refused_with_a_message() {
     assert!(ok);
     let asked = Instant::now();
     open(&mut app, &fx.local.join("pipe"));
-    assert!(settle(&mut app, 5, |a| !a.notices.is_empty()));
-    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert!(settle(&mut app, 30, |a| !a.notices.is_empty()));
+    assert!(asked.elapsed() < crate::git_tests::NO_WAIT);
     assert!(app.docs.is_empty());
     let n = notices(&app);
     assert!(
@@ -431,7 +431,7 @@ fn remote_file_typing_during_a_late_save_stays_modified() {
     fx.handle.cut();
     let asked = Instant::now();
     run(&mut app, "file.save");
-    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert!(asked.elapsed() < crate::git_tests::NO_WAIT);
     append(&mut app, "c\n");
     fx.handle.heal();
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
@@ -729,13 +729,13 @@ fn remote_file_explorer_operations_never_wait_on_a_hung_link() {
         "made",
     );
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < crate::git_tests::NO_WAIT,
         "the UI waited {:?}",
         asked.elapsed()
     );
     let asked = Instant::now();
     crate::commands::explorer::answer_trash(&mut app, &[fx.local.join("a.txt")]);
-    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert!(asked.elapsed() < crate::git_tests::NO_WAIT);
     fx.handle.heal();
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert!(fx.remote.join("made").is_dir());

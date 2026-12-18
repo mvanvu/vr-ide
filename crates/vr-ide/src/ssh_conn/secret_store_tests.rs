@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::thread::ThreadId;
 
 use linux_keyutils::KeyType;
@@ -48,7 +48,8 @@ fn fresh_id() -> ConnId {
 #[derive(Default)]
 struct World {
     connect: VecDeque<Result<(), SsError>>,
-    connect_delay: VecDeque<Duration>,
+    /// Per `connect`, in order: a gate it blocks on until its sender is dropped (a hung service).
+    connect_hold: VecDeque<mpsc::Receiver<()>>,
     unlock_delay: Duration,
     /// What `unlock` fails with; `None`: it unlocks.
     unlock_error: Option<SsError>,
@@ -71,14 +72,16 @@ impl Fake {
 
 impl Service for Fake {
     fn connect(&mut self) -> Result<(), SsError> {
-        let (delay, result) = {
+        let (hold, result) = {
             let mut w = self.note("connect");
             (
-                w.connect_delay.pop_front().unwrap_or_default(),
+                w.connect_hold.pop_front(),
                 w.connect.pop_front().unwrap_or(Ok(())),
             )
         };
-        thread::sleep(delay);
+        if let Some(gate) = hold {
+            let _ = gate.recv();
+        }
         result
     }
 
@@ -145,6 +148,33 @@ fn ss_store(world: &Shared, limits: Limits) -> SecretServiceStore {
 fn calls(world: &Shared) -> Vec<&'static str> {
     world.lock().unwrap().calls.iter().map(|c| c.0).collect()
 }
+
+/// Makes the next `connect` hang until the returned sender is dropped.
+fn hold_connect(world: &Shared) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel();
+    world.lock().unwrap().connect_hold.push_back(rx);
+    tx
+}
+
+/// Waits (capped at 30 s) until the recorded calls satisfy `ok`.
+fn wait_calls(world: &Shared, what: &str, ok: impl Fn(&[&'static str]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let seen = calls(world);
+        if ok(&seen) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: {seen:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Bounds for a store whose hung call is held by a gate: the timeouts are certain whatever the
+/// load, and the calls after the release have room to finish.
+const HELD: Limits = Limits {
+    quick: Duration::from_secs(1),
+    prompt: Duration::from_secs(1),
+};
 
 fn never_keyutils() -> RingChoice {
     panic!("keyutils must not be consulted while the Secret Service is there");
@@ -647,7 +677,8 @@ fn assert_no_bus_opens_keyutils_at_once() {
         "{:?}",
         store.kind()
     );
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    // "At once": well before the activation wait a bus lookup would cost.
+    assert!(took < ACTIVATION_TIMEOUT, "{took:?}");
 }
 
 #[test]
@@ -876,13 +907,13 @@ fn the_unlock_prompt_gets_the_longer_bound() {
             ("l".into(), value.to_vec()),
         );
         world.locked = true;
-        world.unlock_delay = Duration::from_millis(600);
+        world.unlock_delay = Duration::from_secs(2);
     }
     let store = ss_store(
         &w,
         Limits {
-            quick: Duration::from_millis(250),
-            prompt: Duration::from_secs(5),
+            quick: Duration::from_secs(1),
+            prompt: Duration::from_secs(30),
         },
     );
     let got = store.get(&e.id, SecretKind::Password).unwrap().unwrap();
@@ -892,33 +923,27 @@ fn the_unlock_prompt_gets_the_longer_bound() {
 #[test]
 fn a_hung_service_call_times_out_and_later_calls_queue_behind_it() {
     let w = world();
-    w.lock()
-        .unwrap()
-        .connect_delay
-        .push_back(Duration::from_millis(900));
-    let store = ss_store(
-        &w,
-        Limits {
-            quick: Duration::from_millis(150),
-            prompt: Duration::from_millis(150),
-        },
-    );
+    let hung = hold_connect(&w);
+    let store = ss_store(&w, HELD);
     let e = entry();
+    // The connect stays hung until `hung` is dropped, so an answer before that never waited
+    // for the service.
     let t0 = Instant::now();
     assert_eq!(
         store.get(&e.id, SecretKind::Password).unwrap_err(),
         StoreError::Timeout
     );
     let waited = t0.elapsed();
-    assert!(waited >= Duration::from_millis(150), "{waited:?}");
-    assert!(waited < Duration::from_millis(800), "{waited:?}");
+    assert!(waited >= HELD.quick, "{waited:?}");
     // The worker hangs on: the next call waits for its own bound only.
+    let t1 = Instant::now();
     assert_eq!(
         store.get(&e.id, SecretKind::Password).unwrap_err(),
         StoreError::Timeout
     );
-    assert!(t0.elapsed() < Duration::from_millis(850));
-    thread::sleep(Duration::from_millis(900));
+    assert!(t1.elapsed() >= HELD.quick, "{:?}", t1.elapsed());
+    drop(hung);
+    wait_calls(&w, "the hung request ends", |c| c.contains(&"close"));
     assert!(store.get(&e.id, SecretKind::Password).unwrap().is_none());
     // The abandoned second request is skipped, never run late.
     assert_eq!(
@@ -930,22 +955,13 @@ fn a_hung_service_call_times_out_and_later_calls_queue_behind_it() {
 #[test]
 fn a_write_whose_caller_gave_up_is_not_done() {
     let w = world();
-    w.lock()
-        .unwrap()
-        .connect_delay
-        .push_back(Duration::from_millis(700));
-    let store = ss_store(
-        &w,
-        Limits {
-            quick: Duration::from_millis(150),
-            prompt: Duration::from_millis(150),
-        },
-    );
+    let hung = hold_connect(&w);
+    let store = ss_store(&w, HELD);
     let e = entry();
     // Sent while the worker hangs on another request.
     let (first, set) = thread::scope(|s| {
         let first = s.spawn(|| store.get(&e.id, SecretKind::Password));
-        thread::sleep(Duration::from_millis(50));
+        wait_calls(&w, "the first request hangs", |c| c == ["connect"]);
         let set = store.set(
             &e.id,
             SecretKind::Password,
@@ -955,7 +971,8 @@ fn a_write_whose_caller_gave_up_is_not_done() {
     });
     assert_eq!(first.unwrap_err(), StoreError::Timeout);
     assert_eq!(set.unwrap_err(), StoreError::Timeout);
-    thread::sleep(Duration::from_millis(800));
+    drop(hung);
+    wait_calls(&w, "the hung request ends", |c| c.contains(&"close"));
     assert!(store.get(&e.id, SecretKind::Password).unwrap().is_none());
     assert!(!calls(&w).contains(&"write"));
 }
@@ -963,17 +980,8 @@ fn a_write_whose_caller_gave_up_is_not_done() {
 #[test]
 fn a_write_abandoned_during_its_connect_is_not_done() {
     let w = world();
-    w.lock()
-        .unwrap()
-        .connect_delay
-        .push_back(Duration::from_millis(400));
-    let store = ss_store(
-        &w,
-        Limits {
-            quick: Duration::from_millis(150),
-            prompt: Duration::from_millis(150),
-        },
-    );
+    let hung = hold_connect(&w);
+    let store = ss_store(&w, HELD);
     let e = entry();
     assert_eq!(
         store
@@ -985,7 +993,8 @@ fn a_write_abandoned_during_its_connect_is_not_done() {
             .unwrap_err(),
         StoreError::Timeout
     );
-    thread::sleep(Duration::from_millis(500));
+    drop(hung);
+    wait_calls(&w, "the abandoned write ends", |c| c.contains(&"close"));
     assert!(store.get(&e.id, SecretKind::Password).unwrap().is_none());
     assert_eq!(calls(&w), ["connect", "close", "connect", "read", "close"]);
 }
@@ -1046,12 +1055,9 @@ fn errors_other_than_absent_keep_the_secret_service() {
 #[test]
 fn a_hung_probe_keeps_the_secret_service_and_never_downgrades() {
     let w = world();
-    w.lock()
-        .unwrap()
-        .connect_delay
-        .push_back(Duration::from_millis(800));
+    // Released only after the probe answered: the answer never waited for the hung connect.
+    let hung = hold_connect(&w);
     let shared = w.clone();
-    let t0 = Instant::now();
     let store = open_with(
         move || Fake(shared),
         Limits {
@@ -1060,8 +1066,8 @@ fn a_hung_probe_keeps_the_secret_service_and_never_downgrades() {
         },
         never_keyutils,
     );
-    assert!(t0.elapsed() < Duration::from_millis(700));
     assert_eq!(store.kind(), StoreKind::SecretService);
+    drop(hung);
 }
 
 #[test]

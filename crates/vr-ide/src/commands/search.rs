@@ -2595,8 +2595,11 @@ pub(crate) mod tests {
             if kind == JobKind::Apply {
                 tx.send(JobMsg::Applied(vec![(0, Ok(()))])).unwrap();
             }
-            std::thread::sleep(Duration::from_secs(3));
-            drop(tx);
+            // Never returns: keeps the job open for as long as the test runs.
+            let _hold = tx;
+            loop {
+                std::thread::park();
+            }
         });
     }
 
@@ -2611,7 +2614,10 @@ pub(crate) mod tests {
         let t = Instant::now();
         shutdown_within(&mut app, Duration::from_millis(300));
         let took = t.elapsed();
-        assert!(took < Duration::from_secs(2), "shutdown waited {took:?}");
+        assert!(
+            took < Duration::from_millis(300) + crate::git_tests::NO_WAIT,
+            "shutdown waited {took:?}"
+        );
         assert!(
             took >= Duration::from_millis(250),
             "gave up at once: {took:?}"
@@ -2634,11 +2640,7 @@ pub(crate) mod tests {
         app.focus = Focus::Search;
         let t = Instant::now();
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
-        );
+        assert!(t.elapsed() < crate::git_tests::NO_WAIT, "{:?}", t.elapsed());
         assert!(app.search.preview.is_none() && !app.search.busy());
         assert_eq!(quit_block(&app), None);
     }
@@ -2650,12 +2652,9 @@ pub(crate) mod tests {
         let (mut app, _) = crate::app_tests::test_app(dir.path());
         stuck_job(&mut app, JobKind::Preview);
         let t = Instant::now();
-        shutdown_within(&mut app, Duration::from_secs(5));
+        shutdown_within(&mut app, Duration::from_secs(60));
         let took = t.elapsed();
-        assert!(
-            took < Duration::from_millis(500),
-            "shutdown waited {took:?}"
-        );
+        assert!(took < crate::git_tests::NO_WAIT, "shutdown waited {took:?}");
         assert!(app.exit_messages.is_empty(), "{:?}", app.exit_messages);
         assert!(!app.search.busy(), "preview job still attached");
     }

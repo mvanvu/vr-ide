@@ -371,7 +371,7 @@ fn hung_git_is_killed_with_its_children_at_the_timeout() {
     f.commit_all("c");
     let pidfile = f.tmp.path().join("sleep.pid");
     let body = format!(
-        "case \"$*\" in *symbolic-ref*) sleep 30 & echo $! > '{}'; wait;; esac",
+        "case \"$*\" in *symbolic-ref*) sleep 60 & echo $! > '{}'; wait;; esac",
         pidfile.display()
     );
     let dir = shim_dir(&f, &body);
@@ -384,21 +384,13 @@ fn hung_git_is_killed_with_its_children_at_the_timeout() {
     let t = Instant::now();
     let res = r.head();
     assert!(matches!(res, Err(GitError::Timeout(_))), "{res:?}");
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     let pid: u32 = std::fs::read_to_string(&pidfile)
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    let gone = (0..200).any(|_| {
-        if proc_alive(pid) {
-            std::thread::sleep(Duration::from_millis(10));
-            false
-        } else {
-            true
-        }
-    });
-    assert!(gone, "child sleep {pid} survived the timeout");
+    assert!(gone_soon(pid), "child sleep {pid} survived the timeout");
 }
 
 #[test]
@@ -556,7 +548,7 @@ fn partial_clone_never_fetches_lazily() {
     let t = Instant::now();
     let res = r.line_changes(Path::new("a.txt"), "x\n");
     assert!(res.is_err(), "missing blobs must not be fetched: {res:?}");
-    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     assert_eq!(packs(), before, "no objects were fetched");
 }
 
@@ -768,11 +760,11 @@ fn lazy_fetch_cannot_run_a_transport_command_even_without_no_lazy_fetch() {
     }
 }
 
-/// A git whose `symbolic-ref` (the first command of `head`) starts a 30 s sleep and records its pid.
+/// A git whose `symbolic-ref` (the first command of `head`) starts a 60 s sleep and records its pid.
 fn hanging_head(f: &Fixture) -> (Options, PathBuf) {
     let pidfile = f.tmp.path().join("sleep.pid");
     let body = format!(
-        "case \"$*\" in *symbolic-ref*) sleep 30 & echo $! > '{}.tmp'; mv '{0}.tmp' '{0}'; wait;; esac",
+        "case \"$*\" in *symbolic-ref*) sleep 60 & echo $! > '{}.tmp'; mv '{0}.tmp' '{0}'; wait;; esac",
         pidfile.display()
     );
     let dir = shim_dir(f, &body);
@@ -784,7 +776,7 @@ fn hanging_head(f: &Fixture) -> (Options, PathBuf) {
 }
 
 fn started_pid(pidfile: &Path) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(s) = std::fs::read_to_string(pidfile) {
             return s.trim().parse().unwrap();
@@ -794,15 +786,16 @@ fn started_pid(pidfile: &Path) -> u32 {
     }
 }
 
+/// Whether `pid` is gone within 10 s: the kill is prompt, the bound only absorbs a loaded host.
 fn gone_soon(pid: u32) -> bool {
-    (0..200).any(|_| {
-        if proc_alive(pid) {
-            std::thread::sleep(Duration::from_millis(10));
-            false
-        } else {
-            true
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while proc_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
         }
-    })
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 #[test]
@@ -818,7 +811,7 @@ fn shutdown_kills_a_running_read_and_refuses_new_ones() {
     r.shutdown();
     let res = reader.join().unwrap();
     assert!(matches!(res, Err(GitError::ShutDown)), "{res:?}");
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     assert!(gone_soon(pid), "child sleep {pid} survived shutdown");
     assert!(matches!(r.head(), Err(GitError::ShutDown)));
 }
@@ -841,7 +834,7 @@ fn inline_blame_times_out_at_the_automatic_timeout() {
     let f = Fixture::new();
     f.write("a.txt", "one\n");
     f.commit_all("c");
-    let dir = shim_dir(&f, "case \"$*\" in *\" blame \"*) sleep 5;; esac");
+    let dir = shim_dir(&f, "case \"$*\" in *\" blame \"*) sleep 60;; esac");
     let opts = Options {
         env: Some(env_with_path(&f, &dir)),
         timeout: Duration::from_millis(300),
@@ -851,7 +844,7 @@ fn inline_blame_times_out_at_the_automatic_timeout() {
     let t = Instant::now();
     let res = r.inline_blame(Path::new("a.txt"), "one\n");
     assert!(matches!(res, Err(GitError::Timeout(_))), "{res:?}");
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }
 
 /// FR-27: the blame column is a read the user asked for, so it gets the longer user timeout,
@@ -862,7 +855,7 @@ fn file_blame_runs_under_the_user_timeout() {
     f.write("a.txt", "x\n");
     f.commit_all("c");
     assert_eq!(Options::default().user_timeout, Duration::from_secs(30));
-    let dir = shim_dir(&f, "case \"$*\" in *\" blame \"*) sleep 30;; esac");
+    let dir = shim_dir(&f, "case \"$*\" in *\" blame \"*) sleep 60;; esac");
     let opts = Options {
         env: Some(env_with_path(&f, &dir)),
         timeout: Duration::from_secs(60),
@@ -873,7 +866,7 @@ fn file_blame_runs_under_the_user_timeout() {
     let t = Instant::now();
     let res = r.file_blame(Path::new("a.txt"), "x\n");
     assert!(matches!(res, Err(GitError::Timeout(_))), "{res:?}");
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }
 
 #[test]

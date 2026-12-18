@@ -2647,15 +2647,15 @@ mod tests {
         assert_eq!(fs::read_to_string(&p).unwrap(), "agent\n");
     }
 
-    /// Runs `f` on another thread and fails when it has not returned within two seconds (a
+    /// Runs `f` on another thread and fails when it has not returned within 30 s (a
     /// blocked read or open would otherwise hang the test run).
-    fn within_2s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    fn within_cap<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f());
         });
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("blocked for more than 2 s")
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("blocked for more than 30 s")
     }
 
     fn mkfifo(p: &Path) {
@@ -2671,7 +2671,7 @@ mod tests {
 
     #[test]
     fn disk_version_of_a_device_is_an_error_without_reading_it() {
-        let r = within_2s(|| DiskVersion::of_path(Path::new("/dev/zero")));
+        let r = within_cap(|| DiskVersion::of_path(Path::new("/dev/zero")));
         assert!(
             matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput),
             "{r:?}"
@@ -2684,7 +2684,7 @@ mod tests {
         let fifo = dir.path().join("pipe");
         mkfifo(&fifo);
         let at = fifo.clone();
-        let r = within_2s(move || DiskVersion::of_path(&at));
+        let r = within_cap(move || DiskVersion::of_path(&at));
         assert!(
             matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput),
             "{r:?}"
@@ -2700,7 +2700,7 @@ mod tests {
         let seen = DiskVersion::of_path(&target).unwrap();
         fs::remove_file(&target).unwrap();
         mkfifo(&target);
-        let (r, doc) = within_2s(move || {
+        let (r, doc) = within_cap(move || {
             let r = doc.save_as_seen_path(&target, &seen);
             (r, doc)
         });

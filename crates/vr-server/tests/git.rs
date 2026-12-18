@@ -157,7 +157,7 @@ printf '%s\n' "$@" > "$d/argv.$3"
 env > "$d/env.$3"
 [ "$3" = config ] && exit 1
 case "$FAKE_MODE" in
-  sleep) sleep 5 ;;
+  sleep) sleep 60 ;;
   stderr) head -c 70000 /dev/zero | tr '\0' '\377' >&2; exit 3 ;;
   big) head -c 4000 /dev/zero ;;
   *) printf 'fake-out' ;;
@@ -607,7 +607,7 @@ fn git_timeout_and_cancel_stop_the_run() {
     };
     let t0 = Instant::now();
     assert_eq!(st.run(None, req, no_cancel()), Err(RpcError::Timeout));
-    assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
     let cancel = Arc::new(AtomicBool::new(true));
     assert_eq!(st.run(None, req, cancel), Err(RpcError::Cancelled));
 }

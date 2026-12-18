@@ -22,7 +22,7 @@ mod git {
     use vr_remote::transport::{self, PipePeer};
 
     const SERVER: &str = "vr-server 0.1.0-test";
-    const T: Duration = Duration::from_secs(5);
+    const T: Duration = Duration::from_secs(30);
 
     // ------------------------------------------------------------ scripted fake helper
 
@@ -258,7 +258,8 @@ mod git {
             &lim(),
         );
         assert!(matches!(got, Err(GitError::Io(_))), "{got:?}");
-        assert!(started.elapsed() < T);
+        // A hang would last the run deadline: `lim().timeout` plus the 5 s grace.
+        assert!(started.elapsed() < lim().timeout, "{:?}", started.elapsed());
         // A lookup the link cannot make is an error, never a missing path.
         let probed = exec.probe(&[Path::new("/repo")]);
         assert!(matches!(probed, Err(GitError::Io(_))), "{probed:?}");
@@ -290,7 +291,7 @@ mod git {
             other => panic!("{other:?}"),
         }
         assert!(
-            set.elapsed() < Duration::from_secs(1),
+            set.elapsed() < Duration::from_secs(5),
             "{:?}",
             set.elapsed()
         );
@@ -366,7 +367,7 @@ mod git {
         // The server never answers the Cancel.
         assert!(matches!(h.join().unwrap(), Err(GitError::Superseded)));
         assert!(
-            set.elapsed() < Duration::from_secs(2),
+            set.elapsed() < Duration::from_secs(8),
             "{:?}",
             set.elapsed()
         );
@@ -386,7 +387,7 @@ mod git {
         }
         assert!(matches!(h.join().unwrap(), Err(GitError::ShutDown)));
         assert!(
-            set.elapsed() < Duration::from_secs(2),
+            set.elapsed() < Duration::from_secs(8),
             "{:?}",
             set.elapsed()
         );

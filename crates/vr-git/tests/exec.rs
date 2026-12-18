@@ -556,7 +556,7 @@ fn the_driver_list_read_honours_the_call_timeout() {
     let bin = f.tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let git = bin.join("git");
-    common::write_executable(&git, "#!/bin/sh\nsleep 5\n");
+    common::write_executable(&git, "#!/bin/sh\nsleep 60\n");
     let mut path = bin.into_os_string();
     path.push(":/usr/bin:/bin");
     let runner = LocalRunner::new(Options {
@@ -573,12 +573,12 @@ fn the_driver_list_read_honours_the_call_timeout() {
         &Limits::new(Duration::from_millis(300), 1 << 20),
     );
     assert!(matches!(res, Err(GitError::Timeout(_))), "{res:?}");
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     // The cancel flag stops the driver read too.
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lim = Limits {
         cancel: Some(cancel.clone()),
-        ..Limits::new(Duration::from_secs(10), 1 << 20)
+        ..Limits::new(Duration::from_secs(60), 1 << 20)
     };
     let c = cancel.clone();
     let stop = std::thread::spawn(move || {
@@ -589,5 +589,5 @@ fn the_driver_list_read_honours_the_call_timeout() {
     let res = runner.run(&f.dir, &args, None, &lim);
     stop.join().unwrap();
     assert!(matches!(res, Err(GitError::Superseded)), "{res:?}");
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }

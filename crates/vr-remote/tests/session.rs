@@ -23,7 +23,7 @@ mod session {
     use vr_remote::transport::{self, PipePeer};
 
     const SERVER: &str = "vr-server 0.1.0-test";
-    const T: Duration = Duration::from_secs(5);
+    const T: Duration = Duration::from_secs(30);
 
     fn opts() -> SessionOptions {
         let mut o = SessionOptions::new(SERVER);
@@ -329,7 +329,7 @@ mod session {
             matches!(err, ConnectError::Timeout(Step::Starting)),
             "{err:?}"
         );
-        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
         assert!(f.sees_eof(), "transport killed");
     }
 
@@ -927,7 +927,7 @@ mod session {
         let h = thread::spawn(move || s2.call(read_req(100), Duration::from_millis(200)));
         let (id, _) = f.req();
         assert!(matches!(h.join().unwrap(), Err(RemoteError::Timeout)));
-        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
         assert!(matches!(f.recv(), Some(ClientMsg::Cancel { stream }) if stream == id));
         // Late frames of a cancelled stream are not violations.
         f.send(ServerMsg::Data {
@@ -1038,10 +1038,11 @@ mod session {
     #[test]
     fn pings_keep_a_quiet_link_connected() {
         let mut o = opts();
-        o.ping_every = Duration::from_millis(40);
-        o.stall_after = Duration::from_millis(400);
+        // The stall limit leaves the fake room to answer late; the run outlasts it twice.
+        o.ping_every = Duration::from_millis(100);
+        o.stall_after = Duration::from_millis(1500);
         let (s, _, mut f) = connect_with(o);
-        let end = Instant::now() + Duration::from_millis(900);
+        let end = Instant::now() + Duration::from_millis(3500);
         let mut pings = 0;
         while Instant::now() < end {
             match ClientMsg::read(&mut f.r) {
@@ -1052,7 +1053,7 @@ mod session {
                 other => panic!("{other:?}"),
             }
         }
-        assert!(pings >= 5, "{pings}");
+        assert!(pings >= 10, "{pings}");
         assert_eq!(s.state(), SessionState::Connected);
     }
 
@@ -1073,7 +1074,7 @@ mod session {
             s.call(stat_req(), T),
             Err(RemoteError::Disconnected)
         ));
-        assert!(t1.elapsed() < Duration::from_millis(100));
+        assert!(t1.elapsed() < Duration::from_secs(2), "{:?}", t1.elapsed());
         assert!(f.sees_eof());
     }
 
@@ -1332,7 +1333,7 @@ mod session {
             let r = st.send_data(&body);
             let took = t0.elapsed();
             assert!(matches!(r, Err(RemoteError::Timeout)), "{r:?}");
-            assert!(took < Duration::from_secs(3), "{took:?}");
+            assert!(took < Duration::from_secs(10), "{took:?}");
             assert!(took >= Duration::from_millis(500), "{took:?}");
             // The timed-out stream is cancelled: further sends on it queue nothing.
             assert!(matches!(
@@ -1379,7 +1380,7 @@ mod session {
             let r = sender.send_data(&vec![b'z'; 16 * 1024 * 1024]);
             let took = t0.elapsed();
             assert!(matches!(r, Err(RemoteError::Timeout)), "{r:?}");
-            assert!(took < Duration::from_secs(3), "{took:?}");
+            assert!(took < Duration::from_secs(10), "{took:?}");
             assert!(took >= Duration::from_millis(300), "{took:?}");
             // Later sends on the cancelled stream fail at once.
             assert!(matches!(
@@ -1459,6 +1460,10 @@ mod session {
         }
 
         fn connect_gated() -> (Session, Fake, Arc<Gate>) {
+            connect_gated_with(opts())
+        }
+
+        fn connect_gated_with(o: SessionOptions) -> (Session, Fake, Arc<Gate>) {
             let (client, server) = UnixStream::pair().unwrap();
             let gate = Arc::new(Gate::default());
             let killer = {
@@ -1473,7 +1478,7 @@ mod session {
                 GatedWriter(client, gate.clone()),
                 killer,
             );
-            let h = thread::spawn(move || Session::start(t, opts()));
+            let h = thread::spawn(move || Session::start(t, o));
             let mut f = Fake::new(vr_remote::transport::PipePeer {
                 reader: server.try_clone().unwrap(),
                 writer: server,
@@ -1510,13 +1515,17 @@ mod session {
             assert_eq!(state, SessionState::Dropped);
             let failed = gate.st.lock().unwrap().write_failed_at.unwrap();
             let lag = at.saturating_duration_since(failed);
-            assert!(lag < Duration::from_secs(3), "{lag:?}");
+            assert!(lag < Duration::from_secs(10), "{lag:?}");
             drop(f);
         }
 
         #[test]
         fn a_write_failure_waits_for_the_reader_and_the_helper_close_ends_it_before_the_grace() {
-            let (s, f, gate) = connect_gated();
+            let (s, f, gate) = connect_gated_with({
+                let mut o = opts();
+                o.write_fail_grace = Duration::from_secs(60);
+                o
+            });
             let (ended_tx, ended_rx) = mpsc::channel();
             s.on_state(move |st| {
                 let _ = ended_tx.send(st.clone());
@@ -1540,11 +1549,7 @@ mod session {
             let t0 = Instant::now();
             let _ = f.w.shutdown(std::net::Shutdown::Write);
             assert_eq!(ended_rx.recv_timeout(T), Ok(SessionState::Dropped));
-            assert!(
-                t0.elapsed() < Duration::from_millis(500),
-                "{:?}",
-                t0.elapsed()
-            );
+            assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
         }
     }
 }

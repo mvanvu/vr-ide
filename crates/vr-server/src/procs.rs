@@ -761,7 +761,7 @@ mod tests {
         assert!(track_in(&state, pid));
         exited_in(&state, pid);
         child.wait().expect("wait");
-        let until = Instant::now() + TRACK_EVERY * 3;
+        let until = Instant::now() + TRACK_EVERY * 15;
         while lock(&state.inner).sessions.contains_key(&pid) {
             assert!(Instant::now() < until, "ended session still tracked");
             thread::sleep(STEP);

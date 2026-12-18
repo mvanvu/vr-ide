@@ -53,6 +53,16 @@ const T: Duration = Duration::from_secs(20);
 
 // ------------------------------------------------------------------------------ test parts
 
+/// Real waits made 60 times longer, so a wait cut short by `stop` is told apart from one that ran
+/// out, however slow the machine.
+struct StretchedClock;
+
+impl Clock for StretchedClock {
+    fn wait(&mut self, d: Duration, stop: &Stop) {
+        stop.wait(d * 60);
+    }
+}
+
 /// A clock that never waits and records every wait asked of it.
 #[derive(Clone, Default)]
 struct FakeClock {
@@ -1175,7 +1185,7 @@ fn reconnect_does_not_start_while_connected_and_stops_with_the_window() {
     let (mut conn, log) = TestConnector::new(&w.server_dir());
     conn.always = Some(ConnectError::Timeout(vr_remote::error::Step::Starting));
     let events = w.remote.events();
-    let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(SystemClock));
+    let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(StretchedClock));
     thread::sleep(Duration::from_millis(50));
     assert!(
         log.lock().unwrap().may_install.is_empty(),
@@ -1185,11 +1195,16 @@ fn reconnect_does_not_start_while_connected_and_stops_with_the_window() {
     until(&events, |e| {
         *e == RemoteEvent::StateChanged(LinkState::Reconnecting { n: 1 })
     });
-    // The window closes during the first backoff wait (1 s): the supervisor ends at once.
+    // The window closes during the first backoff wait (1 s, stretched to 60 s): the supervisor
+    // ends without waiting it out.
     let started = Instant::now();
     w.remote.shutdown(false);
     sup.stop();
-    assert!(started.elapsed() < Duration::from_millis(900));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(
         log.lock().unwrap().may_install.is_empty(),
         "no launch after the close"

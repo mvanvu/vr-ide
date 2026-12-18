@@ -164,17 +164,23 @@ fn a_full_history_still_shows_what_came_after_leaving() {
 /// long its shutdown takes and whatever keys arrive meanwhile.
 #[test]
 fn a_slow_exit_after_keys_keeps_the_screen() {
-    let (term, wake) = spawn(
-        "trap 'trap \"\" INT; stty echo; printf \"\\033[?1049l\"; sleep 2; exit 0' INT; \
+    // The shutdown lasts until the test has sent every key: it waits for `done`, not a clock.
+    let dir = tempfile::tempdir().unwrap();
+    let done = dir.path().join("done");
+    let (term, wake) = spawn(&format!(
+        "trap 'trap \"\" INT; stty echo; printf \"\\033[?1049l\"; \
+         while [ ! -e \"{}\" ]; do sleep 0.05; done; exit 0' INT; \
          printf '\\033[?1049h\\033[2J\\033[HAPP SCREEN\\r\\n> prompt line'; \
          stty -echo; while :; do read x; done",
-    );
+        done.display()
+    ));
     wait_for(&term, &wake, T, |g| has_text(g, "> prompt line"));
     term.write(b"\x03").unwrap();
     wait_for(&term, &wake, T, |g| !g.modes.alt_screen);
     term.write(b"\x03").unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     term.write(b"\x03").unwrap();
+    std::fs::write(&done, "").unwrap();
     assert_eq!(term.wait_exit(T), TermStatus::Exited(0));
     let grid = wait_for(&term, &wake, T, |g| has_text(g, "APP SCREEN"));
     assert!(has_text(&grid, "> prompt line"), "{}", screen(&grid));

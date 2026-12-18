@@ -12,6 +12,9 @@ use vr_core::testutil::procfs::settled_listing;
 use vr_term::{SpawnOptions, TermStatus};
 
 const T: Duration = Duration::from_secs(10);
+/// "Drop returns promptly" on a loaded host: far below the 30 s grandchild (or the endless
+/// flood) a drop that waited for the slave to close would take.
+const LOOSE: Duration = Duration::from_secs(10);
 
 /// This process's threads named `vr-term-*`, from a listing read until two reads agree
 /// (`settled_listing`: a one-shot walk can skip a live thread while another ends).
@@ -33,7 +36,7 @@ fn open_fds() -> usize {
 }
 
 /// Runs a program that leaves a grandchild (printed as `gc:<pid>`) holding the PTY slave after
-/// the session leader exits, drops the terminal and returns what was still left 2 s later.
+/// the session leader exits, drops the terminal and returns what was still left after waiting up to `T` (below the grandchild's 30 s).
 fn left_after_drop(o: SpawnOptions) -> (Duration, usize, usize) {
     let (threads_before, fds_before) = (vr_term_threads(), open_fds());
     let (term, wake) = spawn_opts(o);
@@ -46,7 +49,7 @@ fn left_after_drop(o: SpawnOptions) -> (Duration, usize, usize) {
     drop(term);
     let took = t0.elapsed();
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + T;
     let (mut threads, mut fds) = (vr_term_threads(), open_fds());
     while (threads, fds) != (threads_before, fds_before) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -63,10 +66,7 @@ fn left_after_drop(o: SpawnOptions) -> (Duration, usize, usize) {
 fn drop_releases_threads_and_the_pty_while_a_detached_grandchild_holds_the_slave() {
     // A shell job moved to its own session: the shell's exit hangs the PTY up.
     let (took, threads, fds) = left_after_drop(opts(r#"setsid sleep 30 & echo "gc:$!""#, 80, 24));
-    assert!(
-        took < Duration::from_secs(1),
-        "setsid job: drop took {took:?}"
-    );
+    assert!(took < LOOSE, "setsid job: drop took {took:?}");
     assert_eq!((threads, fds), (0, 0), "setsid job: threads / fds left");
 
     // A daemon-style leader that gives up its controlling tty (TIOCNOTTY) before exiting, so
@@ -91,7 +91,7 @@ print("gc:%d" % pid, flush=True)
         ..opts("", 80, 24)
     };
     let (took, threads, fds) = left_after_drop(daemon.clone());
-    assert!(took < Duration::from_secs(1), "daemon: drop took {took:?}");
+    assert!(took < LOOSE, "daemon: drop took {took:?}");
     assert_eq!((threads, fds), (0, 0), "daemon: threads / fds left");
 
     // The same daemon writing faster than the emulator parses: the reader never sees EAGAIN,
@@ -106,6 +106,6 @@ print("gc:%d" % pid, flush=True)
         ..daemon
     };
     let (took, threads, fds) = left_after_drop(flooder);
-    assert!(took < Duration::from_secs(1), "flooder: drop took {took:?}");
+    assert!(took < LOOSE, "flooder: drop took {took:?}");
     assert_eq!((threads, fds), (0, 0), "flooder: threads / fds left");
 }

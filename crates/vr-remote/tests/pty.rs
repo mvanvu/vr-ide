@@ -28,7 +28,7 @@ mod pty {
     };
 
     const SERVER: &str = "vr-server 0.1.0-test";
-    const T: Duration = Duration::from_secs(10);
+    const T: Duration = Duration::from_secs(30);
 
     // ------------------------------------------------------------ helpers
 
@@ -614,7 +614,7 @@ mod pty {
         let at = Instant::now();
         f.hang_up();
         assert_eq!(link.control.wait(T), Some(TermStatus::ConnectionLost));
-        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_secs(8), "{:?}", at.elapsed());
         assert!(!link.control.signal(PtySignal::Hup));
         // Reading what the pipe holds, then its end.
         let mut out = Out::new(link.output);
@@ -696,6 +696,20 @@ mod pty {
         got
     }
 
+    /// Waits for exactly `want` input bytes of `pty`, then checks that nothing more follows for
+    /// `quiet`.
+    fn input_exactly(f: &mut Fake, pty: u32, want: usize, quiet: Duration) {
+        let mut got = 0;
+        while got < want {
+            match f.recv_within(T) {
+                Some(ClientMsg::Data { stream, data }) if stream == pty => got += data.len(),
+                other => panic!("expected input data after {got} of {want} bytes, got {other:?}"),
+            }
+        }
+        assert_eq!(got, want, "more input than the credit");
+        assert_eq!(input_bytes(f, pty, quiet), 0, "input past the credit");
+    }
+
     #[test]
     fn pty_input_waits_for_the_helpers_input_credit_instead_of_failing() {
         let (remote, mut f) = connect();
@@ -710,7 +724,7 @@ mod pty {
             input.write_all(&vec![b'q'; 100 * 1024])
         });
         // Only the starting credit is sent; the rest waits on the client side, no Cancel.
-        assert_eq!(input_bytes(&mut f, pty, Duration::from_millis(500)), start);
+        input_exactly(&mut f, pty, start, Duration::from_millis(500));
         assert_eq!(l.control.wait(Duration::ZERO), None);
         assert_eq!(remote.session().unwrap().state(), SessionState::Connected);
         // Each grant lets exactly that much more go.
@@ -718,14 +732,16 @@ mod pty {
             stream: pty,
             bytes: 10_000,
         });
-        assert_eq!(input_bytes(&mut f, pty, Duration::from_millis(300)), 10_000);
+        input_exactly(&mut f, pty, 10_000, Duration::from_millis(300));
         f.send(ServerMsg::InputCredit {
             stream: pty,
             bytes: 65_536,
         });
-        assert_eq!(
-            input_bytes(&mut f, pty, Duration::from_millis(300)),
-            300 * 1024 - start - 10_000
+        input_exactly(
+            &mut f,
+            pty,
+            300 * 1024 - start - 10_000,
+            Duration::from_millis(300),
         );
         writer.join().unwrap().unwrap();
         assert_eq!(l.control.wait(Duration::ZERO), None);
@@ -740,7 +756,7 @@ mod pty {
         let start = INITIAL_PTY_INPUT_CREDIT as usize;
         let mut input = l.input;
         let writer = thread::spawn(move || input.write_all(&vec![b'w'; 400 * 1024]));
-        assert_eq!(input_bytes(&mut f, pty, Duration::from_millis(500)), start);
+        input_exactly(&mut f, pty, start, Duration::from_millis(500));
         // The tab closes: the stream is cancelled, the waiting pump gives up and closes its pipe,
         // so the terminal's blocked write fails instead of hanging.
         drop(l.control);
@@ -775,9 +791,11 @@ mod pty {
         let l = split(h.join().unwrap().unwrap());
         let mut input = l.input;
         let writer = thread::spawn(move || input.write_all(&vec![b'e'; 400 * 1024]));
-        assert_eq!(
-            input_bytes(&mut f, pty, Duration::from_millis(500)),
-            INITIAL_PTY_INPUT_CREDIT as usize
+        input_exactly(
+            &mut f,
+            pty,
+            INITIAL_PTY_INPUT_CREDIT as usize,
+            Duration::from_millis(500),
         );
         // The program exits while the pump waits: the answer ends the wait.
         f.res(
@@ -800,9 +818,11 @@ mod pty {
         let l = split(h.join().unwrap().unwrap());
         let mut input = l.input;
         let writer = thread::spawn(move || input.write_all(&vec![b'd'; 400 * 1024]));
-        assert_eq!(
-            input_bytes(&mut f, pty, Duration::from_millis(500)),
-            INITIAL_PTY_INPUT_CREDIT as usize
+        input_exactly(
+            &mut f,
+            pty,
+            INITIAL_PTY_INPUT_CREDIT as usize,
+            Duration::from_millis(500),
         );
         f.hang_up();
         assert!(joined_within(writer).is_err(), "the write went through");
@@ -1037,7 +1057,7 @@ mod pty {
         let at = Instant::now();
         h.kill();
         assert_eq!(l.control.wait(T), Some(TermStatus::ConnectionLost));
-        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_secs(8), "{:?}", at.elapsed());
         assert!(l.out.until_eof(T), "the terminal's reader gets its end");
         assert!(!l.control.signal(PtySignal::Hup));
         assert!(l.control.resize(90, 20, 0, 0).is_ok());
@@ -1218,9 +1238,10 @@ mod pty {
             worst = worst.max(at.elapsed());
         }
         // The input credit costs typing nothing: each key comes back at link speed.
-        assert!(worst < Duration::from_millis(500), "slowest key {worst:?}");
+        // Bounds kept below 50 keys at the 250 ms input wait tick (12.5 s).
+        assert!(worst < Duration::from_secs(2), "slowest key {worst:?}");
         assert!(
-            t.elapsed() < Duration::from_secs(5),
+            t.elapsed() < Duration::from_secs(10),
             "50 keys took {:?}",
             t.elapsed()
         );

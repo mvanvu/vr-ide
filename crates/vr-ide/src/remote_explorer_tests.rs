@@ -282,7 +282,7 @@ fn remote_explorer_shows_reading_until_the_listing_arrives() {
     let asked = Instant::now();
     app.handle_key(key(KeyCode::Right));
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < crate::git_tests::NO_WAIT,
         "the UI waited {:?} for the server",
         asked.elapsed()
     );
@@ -683,7 +683,7 @@ fn remote_explorer_empty_root_check_never_waits_on_a_hung_link() {
     let asked = Instant::now();
     app.explorer.sections[0].tree.reload_all();
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < crate::git_tests::NO_WAIT,
         "the UI waited {:?} for the server",
         asked.elapsed()
     );

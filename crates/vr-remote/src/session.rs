@@ -69,6 +69,8 @@ pub struct SessionOptions {
     /// How long a data send may wait for room in the send queue when its stream has no
     /// deadline of its own (SEC-R29).
     pub send_timeout: Duration,
+    /// How long the reader may go on after a write failed before the link is declared lost.
+    pub write_fail_grace: Duration,
 }
 
 impl SessionOptions {
@@ -80,6 +82,7 @@ impl SessionOptions {
             ping_every: Duration::from_secs(5),
             stall_after: Duration::from_secs(15),
             send_timeout: Duration::from_secs(30),
+            write_fail_grace: WRITE_FAIL_GRACE,
         }
     }
 }
@@ -373,6 +376,7 @@ struct Shared {
     last_rx_ms: AtomicU64,
     stop_heartbeat: Mutex<Option<Sender<()>>>,
     send_timeout: Duration,
+    write_fail_grace: Duration,
 }
 
 impl Shared {
@@ -733,6 +737,7 @@ impl Session {
             last_rx_ms: AtomicU64::new(0),
             stop_heartbeat: Mutex::new(None),
             send_timeout: opts.send_timeout,
+            write_fail_grace: opts.write_fail_grace,
         });
         let session = Session {
             sh: sh.clone(),
@@ -1343,7 +1348,7 @@ fn writer_main(sh: &Arc<Shared>, mut w: Box<dyn Write + Send>) {
             // itself at end of stream, and a helper that keeps the link open silently is
             // declared lost after a bounded grace.
             sh.out.close();
-            sh.wait_end(WRITE_FAIL_GRACE);
+            sh.wait_end(sh.write_fail_grace);
             sh.end(SessionState::Dropped);
             return;
         }

@@ -17,9 +17,12 @@ fn start(repo: Repo) -> (GitWorker, Receiver<()>) {
     (w, rx)
 }
 
+/// Longest wait for an answer; a loaded host can stall the test process for seconds.
+const WAIT: Duration = Duration::from_secs(60);
+
 /// Wait (notify-driven) for the response to `id`; earlier responses are collected too.
 fn wait(w: &GitWorker, wake: &Receiver<()>, id: u64) -> (Response, Vec<Response>) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + WAIT;
     let mut others = Vec::new();
     loop {
         while let Some(r) = w.try_recv() {
@@ -34,13 +37,8 @@ fn wait(w: &GitWorker, wake: &Receiver<()>, id: u64) -> (Response, Vec<Response>
     }
 }
 
-/// The repo behind a git that takes a second for every command whose arguments contain `word`.
-fn slow(f: &Fixture, word: &str) -> Repo {
-    slow_for(f, word, 1)
-}
-
 /// The repo behind a git that sleeps `secs` before every command whose arguments match the
-/// shell pattern `*word*`.
+/// shell pattern `*word*`. Each slow command adds a line to [`started_log`] as it begins.
 fn slow_for(f: &Fixture, word: &str, secs: u32) -> Repo {
     let dir = f.tmp.path().join("shim");
     std::fs::create_dir_all(&dir).unwrap();
@@ -52,7 +50,8 @@ fn slow_for(f: &Fixture, word: &str, secs: u32) -> Repo {
     common::write_executable(
         &shim,
         &format!(
-            "#!/bin/sh\ncase \"$*\" in *{word}*) sleep {secs};; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *{word}*) echo >> '{}'; sleep {secs};; esac\nexec '{}' \"$@\"\n",
+            started_log(f).display(),
             real.display()
         ),
     );
@@ -76,6 +75,25 @@ fn slow_for(f: &Fixture, word: &str, secs: u32) -> Repo {
     .unwrap()
 }
 
+fn started_log(f: &Fixture) -> std::path::PathBuf {
+    f.tmp.path().join("slow-started")
+}
+
+/// Waits until `n` slow commands of [`slow_for`] have begun.
+fn wait_started(f: &Fixture, n: usize) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let lines = std::fs::read_to_string(started_log(f))
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        if lines >= n {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the slow git never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn repo_with_file() -> Fixture {
     let f = Fixture::new();
     f.write("a.txt", "one\ntwo\n");
@@ -88,7 +106,8 @@ fn repo_with_file() -> Fixture {
 #[test]
 fn requests_never_block_and_ids_increase() {
     let f = repo_with_file();
-    let repo = slow(&f, "symbolic-ref");
+    // Head takes 10 s, so it is still running when the bound below is checked.
+    let repo = slow_for(&f, "symbolic-ref", 10);
     let (w, wake) = start(repo);
     let t = Instant::now();
     let a = w.request(Request::Head);
@@ -98,7 +117,7 @@ fn requests_never_block_and_ids_increase() {
         text: Arc::from("one\nTWO\n"),
     });
     assert!(
-        t.elapsed() < Duration::from_millis(50),
+        t.elapsed() < Duration::from_secs(5),
         "request blocked for {:?}",
         t.elapsed()
     );
@@ -111,10 +130,12 @@ fn requests_never_block_and_ids_increase() {
 #[test]
 fn queued_requests_for_the_same_target_are_superseded() {
     let f = repo_with_file();
-    let (w, wake) = start(slow(&f, "symbolic-ref"));
+    let (w, wake) = start(slow_for(&f, "symbolic-ref", 5));
     let p = f.path("a.txt");
-    // A slow head keeps the worker busy so the next three queue up behind it.
+    // A slow head keeps the worker busy so the next three queue up behind it. They are asked
+    // once the head runs in git: asked earlier, the first could join the head's batch.
     let busy = w.request(Request::Head);
+    wait_started(&f, 1);
     let texts = ["one\n", "one\nX\n", "one\nTWO\nthree\n"];
     let ids: Vec<u64> = texts
         .iter()
@@ -266,8 +287,8 @@ fn automatic_reads_answer_while_a_file_blame_runs() {
     let (f, repo) = slow_blame_repo();
     let (w, wake) = start(repo);
     let blame = w.request(file_blame(&f, "slow.txt"));
-    // Let the blame reach git before the automatic reads are asked.
-    std::thread::sleep(Duration::from_millis(300));
+    // The automatic reads are asked once the blame runs in git.
+    wait_started(&f, 1);
     let t = Instant::now();
     let marks = w.request(Request::LineChanges {
         path: f.path("a.txt"),
@@ -289,7 +310,7 @@ fn automatic_reads_answer_while_a_file_blame_runs() {
         "the blame still runs"
     );
     assert!(
-        t.elapsed() < Duration::from_secs(5),
+        t.elapsed() < Duration::from_secs(20),
         "automatic reads waited for the file blame: {:?}",
         t.elapsed()
     );
@@ -301,7 +322,7 @@ fn a_newer_file_blame_cancels_the_running_one() {
     let (f, repo) = slow_blame_repo();
     let (w, wake) = start(repo);
     let slow = w.request(file_blame(&f, "slow.txt"));
-    std::thread::sleep(Duration::from_millis(300));
+    wait_started(&f, 1);
     let t = Instant::now();
     let fast = w.request(file_blame(&f, "a.txt"));
     let (r, earlier) = wait(&w, &wake, fast);
@@ -314,7 +335,7 @@ fn a_newer_file_blame_cancels_the_running_one() {
         .find(|r| r.id == slow)
         .expect("old blame answered");
     assert!(matches!(old.result, Err(GitError::Superseded)), "{old:?}");
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }
 
 #[test]
@@ -322,12 +343,12 @@ fn a_cancelled_file_blame_stops_its_git() {
     let (f, repo) = slow_blame_repo();
     let (w, wake) = start(repo);
     let id = w.request(file_blame(&f, "slow.txt"));
-    std::thread::sleep(Duration::from_millis(300));
+    wait_started(&f, 1);
     let t = Instant::now();
     w.cancel_file_blame(id);
     let (r, _) = wait(&w, &wake, id);
     assert!(matches!(r.result, Err(GitError::Superseded)), "{r:?}");
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     // The lane takes the next blame at once.
     let id = w.request(file_blame(&f, "a.txt"));
     assert!(matches!(
@@ -341,12 +362,12 @@ fn newer_file_blames_of_the_same_file_wait_for_the_running_one() {
     let f = repo_with_file();
     f.write("slow.txt", "s\n");
     f.commit_all("slow");
-    let (w, wake) = start(slow_for(&f, "blame*slow.txt", 2));
-    // Asked again and again more often than the blame takes (a busy `.git`).
+    let (w, wake) = start(slow_for(&f, "blame*slow.txt", 5));
+    // Asked again and again while the first blame runs in git (a busy `.git`).
     let first = w.request(file_blame(&f, "slow.txt"));
+    wait_started(&f, 1);
     let mut ids = vec![first];
     for _ in 0..8 {
-        std::thread::sleep(Duration::from_millis(300));
         ids.push(w.request(file_blame(&f, "slow.txt")));
     }
     let last = *ids.last().unwrap();
@@ -389,8 +410,8 @@ fn automatic_reads_answer_while_a_status_runs() {
     let f = repo_with_file();
     let (w, wake) = start(slow_for(&f, "porcelain=v2", 30));
     let st = w.request(status(&[]));
-    // Let the status reach git before the automatic reads are asked.
-    std::thread::sleep(Duration::from_millis(300));
+    // The automatic reads are asked once the status runs in git.
+    wait_started(&f, 1);
     let t = Instant::now();
     let marks = w.request(Request::LineChanges {
         path: f.path("a.txt"),
@@ -409,7 +430,7 @@ fn automatic_reads_answer_while_a_status_runs() {
     ));
     assert!(earlier.iter().all(|r| r.id != st), "the status still runs");
     assert!(
-        t.elapsed() < Duration::from_secs(5),
+        t.elapsed() < Duration::from_secs(20),
         "automatic reads waited for the status: {:?}",
         t.elapsed()
     );
@@ -422,7 +443,7 @@ fn a_status_of_other_folders_cancels_the_running_one() {
     f.write("fastdir/y.txt", "y\n");
     let (w, wake) = start(slow_for(&f, "porcelain=v2*slowdir", 30));
     let slow = w.request(status(&[&f.path("slowdir")]));
-    std::thread::sleep(Duration::from_millis(300));
+    wait_started(&f, 1);
     let t = Instant::now();
     let fast = w.request(status(&[&f.path("fastdir")]));
     let (r, earlier) = wait(&w, &wake, fast);
@@ -440,5 +461,5 @@ fn a_status_of_other_folders_cancels_the_running_one() {
         .find(|r| r.id == slow)
         .expect("old status answered");
     assert!(matches!(old.result, Err(GitError::Superseded)), "{old:?}");
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }

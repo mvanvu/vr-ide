@@ -1039,7 +1039,7 @@ fn a_held_lock_ends_in_busy() {
     let started = Instant::now();
     let r = store.save(None, &draft("host.example"), &env.home);
     assert!(matches!(r, Err(SaveError::Busy)), "{r:?}");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < crate::git_tests::NO_WAIT);
     assert!(!env.file().exists());
     drop(held);
     store.save(None, &draft("host.example"), &env.home).unwrap();

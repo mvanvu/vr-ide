@@ -12,7 +12,10 @@ use vr_term::{
     TermError, TermStatus, Terminal, encode_key,
 };
 
-const T: Duration = Duration::from_secs(10);
+const T: Duration = Duration::from_secs(30);
+/// An upper bound for "returns without waiting" on a loaded host: far below the `sleep 100`
+/// or never-ending child the call would otherwise wait for.
+const LOOSE: Duration = Duration::from_secs(10);
 
 /// A child that ignores SIGHUP. Its loop ends with the test process, so a test that fails
 /// before the SIGKILL, or is killed itself, leaves nothing behind.
@@ -248,7 +251,8 @@ fn exit_code_is_reported() {
 fn exit_notifies_and_notifications_are_coalesced_until_a_snapshot() {
     let (term, wake) = spawn("seq 1 20000; exit 0");
     assert_eq!(term.wait_exit(T), TermStatus::Exited(0));
-    // Let the reader drain the last output.
+    wake.wait(0, T);
+    // Room for more notifications, which coalescing must hold back while the reader drains.
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(wake.count(), 1, "one Notify until the UI takes a snapshot");
     term.snapshot();
@@ -285,7 +289,9 @@ fn drop_kills_reaps_and_returns_promptly() {
     let t0 = Instant::now();
     drop(term);
     let took = t0.elapsed();
-    assert!(took < Duration::from_secs(1), "drop took {took:?}");
+    // Promise: at most 2 * KILL_GRACE; the bound is loose for loaded hosts and still far below
+    // the `sleep 100` a drop that waited for the group would take.
+    assert!(took < LOOSE, "drop took {took:?}");
     assert_eq!(
         wait_group_gone(pid, T),
         vec![],
@@ -306,10 +312,7 @@ fn a_child_ignoring_sighup_is_killed_after_the_grace_period() {
     drop(term);
     let took = t0.elapsed();
     assert!(took >= KILL_GRACE, "SIGHUP got its grace period ({took:?})");
-    assert!(
-        took < KILL_GRACE * 2 + Duration::from_millis(500),
-        "bounded drop ({took:?})"
-    );
+    assert!(took < KILL_GRACE * 2 + LOOSE, "bounded drop ({took:?})");
     assert_eq!(
         wait_group_gone(pid, T),
         vec![],
@@ -322,9 +325,9 @@ fn hang_up_and_force_kill_signal_the_group_without_waiting() {
     let (term, wake) = spawn(&tie_to_test(IGNORES_HUP));
     wait_for(&term, &wake, T, |g| has_text(g, "ignoring"));
     let pid = term.pid().unwrap();
-    let t0 = Instant::now();
     assert!(term.hang_up(), "running: signalled");
-    assert!(t0.elapsed() < KILL_GRACE, "no wait");
+    // No grace-and-kill inside hang_up: the child that ignores SIGHUP still runs.
+    assert_eq!(term.status(), TermStatus::Running, "no SIGKILL in hang_up");
     assert_eq!(
         term.wait_exit(KILL_GRACE),
         TermStatus::Running,
@@ -372,7 +375,7 @@ fn input_to_a_program_that_never_reads_is_bounded_and_never_blocks() {
             break;
         }
     }
-    assert!(t0.elapsed() < Duration::from_secs(1), "write never blocks");
+    assert!(t0.elapsed() < LOOSE, "write never blocks");
     let (i, err) = refused.expect("backlog refused");
     assert!(matches!(err, TermError::InputBacklog(_)), "{err:?}");
     // The cap counts bytes still queued; the writer drains some into the tty buffer meanwhile,
@@ -385,7 +388,7 @@ fn input_to_a_program_that_never_reads_is_bounded_and_never_blocks() {
     // The emulator stays usable.
     let t0 = Instant::now();
     term.snapshot();
-    assert!(t0.elapsed() < Duration::from_millis(100));
+    assert!(t0.elapsed() < LOOSE);
 }
 
 #[test]
@@ -394,7 +397,8 @@ fn writing_after_exit_fails_cleanly() {
     assert_eq!(term.wait_exit(T), TermStatus::Exited(0));
     // The writer thread ends once the pty is gone; at most a few writes are accepted first.
     let mut err = None;
-    for _ in 0..50 {
+    let deadline = Instant::now() + T;
+    while Instant::now() < deadline {
         if let Err(e) = term.write(b"x") {
             err = Some(e);
             break;

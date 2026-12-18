@@ -1023,7 +1023,7 @@ mod tests {
         let wait = Duration::from_millis(30);
         let t0 = Instant::now();
         let mut p = FolderPicker::with_reader(Path::new("/slow"), Path::new("/h"), reader, wait);
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(t0.elapsed() < crate::git_tests::NO_WAIT);
         assert!(p.loading());
         assert_eq!(notices(&p), [("reading…".to_string(), NoticeKind::Dim)]);
         assert!(!p.poll(), "nothing yet");
@@ -1031,7 +1031,7 @@ mod tests {
         let t1 = Instant::now();
         p.handle_paste("/other");
         p.handle_key(&k(KeyCode::Enter));
-        assert!(t1.elapsed() < Duration::from_secs(1));
+        assert!(t1.elapsed() < crate::git_tests::NO_WAIT);
         assert_eq!(p.dir(), Path::new("/other"));
         // The old folder answers late: dropped.
         let take = |dir: &str| {

@@ -947,15 +947,15 @@ mod tests {
         assert_eq!(names(dir.path()).len(), 2);
     }
 
-    /// Runs `f` on another thread and fails when it has not returned within two seconds (an
+    /// Runs `f` on another thread and fails when it has not returned within 30 s (an
     /// open or read that blocks would otherwise hang the test run).
-    fn within_2s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    fn within_cap<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f());
         });
-        rx.recv_timeout(std::time::Duration::from_secs(2))
-            .expect("blocked for more than 2 s")
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("blocked for more than 30 s")
     }
 
     #[cfg(unix)]
@@ -976,8 +976,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         mkfifo(&root.join("pipe.txt"));
-        let previews =
-            within_2s(move || plan_replace(&root, &re("old"), "new", &[PathBuf::from("pipe.txt")]));
+        let previews = within_cap(move || {
+            plan_replace(&root, &re("old"), "new", &[PathBuf::from("pipe.txt")])
+        });
         let err = previews[0].error.as_deref().unwrap_or_default();
         assert!(err.contains("not a regular file"), "{previews:?}");
     }
@@ -995,7 +996,7 @@ mod tests {
         fs::remove_file(&target).unwrap();
         mkfifo(&target);
         let confirmed = [target.clone()];
-        let results = within_2s(move || apply_replace(&previews, &confirmed));
+        let results = within_cap(move || apply_replace(&previews, &confirmed));
         let err = results[0].1.as_ref().unwrap_err();
         assert!(err.to_string().contains("not a regular file"), "{err}");
         assert!(

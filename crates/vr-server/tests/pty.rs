@@ -23,6 +23,11 @@ use vr_proto::marker::{MARKER_LEN, Nonce, start_line, start_marker};
 use vr_proto::msg::{ClientMsg, Event, Program, PtySig, Request, Response, RpcError, ServerMsg};
 
 const WAIT: Duration = Duration::from_secs(10);
+/// How long a session may take to be gone: the kill ladder (SIGHUP 1 s, SIGTERM 4 s, SIGKILL)
+/// takes about 6 s; the rest is room for a loaded machine.
+const LADDER_WAIT: Duration = Duration::from_secs(20);
+/// The client's Shutdown deadline (R6): the answer must come inside it.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The fake program: what it does is chosen by its first argument. Its long waits end with the test
 /// process (`@TEST_WAIT@`, see `tie_to_test`): a test that fails or is killed before the helper's
@@ -654,7 +659,7 @@ fn pty_cancel_runs_the_ladder_on_the_whole_session() {
     let t = Instant::now();
     h.send(ClientMsg::Cancel { stream: id });
     assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
-    wait_none(&m, Duration::from_secs(9));
+    wait_none(&m, LADDER_WAIT);
     let took = t.elapsed();
     assert!(
         took >= Duration::from_secs(4),
@@ -682,8 +687,15 @@ fn pty_kill_signal_ends_the_session_and_shutdown_sweeps_escaped_orphans() {
     // leaves it and is orphaned at once (re-parented to the helper, a child subreaper).
     let (id, _) = h.prog(&["escape"], &m);
     h.output_until(id, "READY", WAIT);
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(with_marker(&m).len(), 3, "program + two escaped waits");
+    let until = Instant::now() + WAIT;
+    while with_marker(&m).len() != 3 {
+        assert!(
+            Instant::now() < until,
+            "program + two escaped waits: {:?}",
+            with_marker(&m)
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     let r = h.req(Request::PtySignal {
         pty: id,
         sig: PtySig::Kill,
@@ -697,8 +709,8 @@ fn pty_kill_signal_ends_the_session_and_shutdown_sweeps_escaped_orphans() {
         })
     );
     let took = h.shutdown();
-    assert!(took < Duration::from_secs(7), "shutdown took {took:?}");
-    wait_none(&m, Duration::from_secs(2));
+    assert!(took < SHUTDOWN_DEADLINE, "shutdown took {took:?}");
+    wait_none(&m, LADDER_WAIT);
 }
 
 #[test]
@@ -735,8 +747,8 @@ fn pty_seventeenth_is_busy_and_shutdown_ends_every_session_in_time() {
     let took = h.shutdown();
     // One child ignores SIGHUP and SIGTERM: the ladder reaches SIGKILL at 5 s, well inside the
     // client's 10 s Shutdown deadline.
-    assert!(took < Duration::from_secs(7), "shutdown took {took:?}");
-    wait_none(&m, Duration::from_secs(2));
+    assert!(took < SHUTDOWN_DEADLINE, "shutdown took {took:?}");
+    wait_none(&m, LADDER_WAIT);
 }
 
 /// A paste of just under the 256 KiB the client allows in one paste, in 1 KiB lines.
@@ -866,7 +878,7 @@ fn pty_repeated_large_pastes_into_a_program_that_reads_nothing_wait_and_it_lives
     // Closing the tab still ends it at once.
     h.send(ClientMsg::Cancel { stream: id });
     assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
-    wait_none(&m, Duration::from_secs(8));
+    wait_none(&m, LADDER_WAIT);
     h.shutdown();
 }
 
@@ -892,10 +904,10 @@ fn pty_closing_a_tab_whose_input_waits_ends_every_thread_of_that_pty() {
     assert!(p.sent < 5 * PASTE, "the program took every paste");
     h.send(ClientMsg::Cancel { stream: id });
     assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
-    wait_none(&m, Duration::from_secs(8));
+    wait_none(&m, LADDER_WAIT);
     // The writer, the reader, the waiter and the stream's own thread all end with the tab, so
     // no thread keeps the PTY master open until the helper exits.
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + WAIT;
     while threads_of(helper) > base {
         assert!(
             Instant::now() < until,
@@ -923,11 +935,7 @@ fn pty_input_credit_comes_back_as_the_program_reads_it() {
     }
     h.type_in(id, "\x04");
     h.output_until(id, &(4 * PASTE).to_string(), WAIT);
-    assert!(
-        t.elapsed() < Duration::from_secs(5),
-        "1 MiB took {:?}",
-        t.elapsed()
-    );
+    assert!(t.elapsed() < 2 * WAIT, "1 MiB took {:?}", t.elapsed());
     // Grants never exceed what was sent.
     assert!(
         p.granted <= p.before + p.sent,
@@ -958,7 +966,7 @@ fn pty_input_past_the_credit_ends_the_stream_busy_and_closes_the_session() {
         Err(RpcError::Busy(msg)) => assert!(msg.contains("input"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    wait_none(&m, Duration::from_secs(8));
+    wait_none(&m, LADDER_WAIT);
     h.shutdown();
 }
 
@@ -1001,7 +1009,7 @@ fn pty_a_burst_of_tiny_input_frames_within_the_credit_reaches_a_slow_reader_in_o
     h.ping(1);
     h.send(ClientMsg::Cancel { stream: id });
     assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
-    wait_none(&m, Duration::from_secs(8));
+    wait_none(&m, LADDER_WAIT);
     h.shutdown();
 }
 
@@ -1037,7 +1045,7 @@ fn pty_orphans_that_stay_in_the_session_are_reaped() {
     h.output_until(id, "READY", WAIT);
     thread::sleep(Duration::from_millis(500));
     // Reaped within the record interval (2 s), not left for the connection's life.
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + WAIT;
     loop {
         let z = zombies_of(helper);
         if z.is_empty() {
@@ -1052,7 +1060,7 @@ fn pty_orphans_that_stay_in_the_session_are_reaped() {
     h.send(ClientMsg::Cancel { stream: id });
     assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
     h.shutdown();
-    wait_none(&m, Duration::from_secs(2));
+    wait_none(&m, LADDER_WAIT);
 }
 
 #[test]
@@ -1065,18 +1073,27 @@ fn pty_tab_close_ends_recorded_descendants_that_left_the_session() {
     // recorded; then it is orphaned and re-parented to the helper.
     let (id, _) = h.prog(&["recorded"], &m);
     h.output_until(id, "READY", WAIT);
-    thread::sleep(Duration::from_millis(3500));
-    let left = with_marker(&m);
-    assert_eq!(left.len(), 2, "program's wait + escaped wait: {left:?}");
-    assert!(
-        left.iter()
-            .any(|p| stat_of(*p).is_some_and(|(_, pp)| pp == helper)),
-        "the escapee is an orphan of the helper by now: {left:?}"
-    );
+    // Waits for the escapee's parent to end: only the program's wait and the orphaned escapee
+    // are left.
+    let until = Instant::now() + 2 * WAIT;
+    loop {
+        let left = with_marker(&m);
+        let orphaned = left
+            .iter()
+            .any(|p| stat_of(*p).is_some_and(|(_, pp)| pp == helper));
+        if left.len() == 2 && orphaned {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "program's wait + an escapee orphaned to the helper: {left:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
     h.send(ClientMsg::Cancel { stream: id });
     assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
     // Gone on tab close, with the connection still up.
-    wait_none(&m, Duration::from_secs(7));
+    wait_none(&m, LADDER_WAIT);
     h.send(ClientMsg::Ping(4));
     let until = Instant::now() + WAIT;
     loop {

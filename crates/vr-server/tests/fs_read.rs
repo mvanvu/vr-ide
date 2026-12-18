@@ -673,7 +673,9 @@ fn fs_read_read_refuses_fifos_devices_dirs_and_large_files_fast() {
         })
         .1;
     assert_eq!(res, Err(RpcError::NotRegular));
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // A read that blocked on the FIFO or the device would never answer; the bound leaves room
+    // for a loaded machine.
+    assert!(t.elapsed() < WAIT / 2, "{:?}", t.elapsed());
     c.shutdown();
 }
 

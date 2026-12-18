@@ -390,9 +390,9 @@ fn drop_shutdown_cleans_up_at_once_inside_the_client_deadline() {
     let id = h.req(Request::Shutdown);
     assert_eq!(h.until_res(id), Ok(Response::Ok));
     let took = t0.elapsed();
-    // The client's Shutdown deadline is 10 s (R6).
-    assert!(took < Duration::from_secs(7), "{took:?}");
-    let st = h.wait_exit(Duration::from_secs(5));
+    // The client's Shutdown deadline is 10 s (R6); the kill ladder takes about 6 s of it.
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    let st = h.wait_exit(WAIT);
     assert_eq!(st.code(), Some(0));
     let left = with_marker(&m);
     assert!(left.is_empty(), "left after Shutdown: {left:?}");

@@ -2447,7 +2447,9 @@ fn kill_9_case(test: &str, connected: bool) {
 
     let t0 = Instant::now();
     common::signal(ide, rustix::process::Signal::KILL);
-    let gone = common::wait_for(Duration::from_secs(2), || {
+    // PDEATHSIG ends them within milliseconds (the time is printed below); the bound is loose
+    // for a loaded host and still finite where an orphaned master would live on.
+    let gone = common::wait_for(Duration::from_secs(20), || {
         procs
             .iter()
             .all(|p| common::proc_of(p.pid) != Some(*p) || !common::alive(p.pid))
@@ -2617,10 +2619,10 @@ mod sampler_bookkeeping {
                 .unwrap();
             let pid = kid.id() as i32;
             let exe = format!("/proc/{pid}/exe");
-            let until = Instant::now() + Duration::from_secs(5);
+            let until = Instant::now() + Duration::from_secs(30);
             let mut reads = 0;
-            if !left_this_image(&pid.to_string(), Duration::from_secs(5)) {
-                torn.push(format!("round {round}: still this image after 5 s"));
+            if !left_this_image(&pid.to_string(), Duration::from_secs(30)) {
+                torn.push(format!("round {round}: still this image after 30 s"));
             }
             loop {
                 let cmd = cmdline_of(pid).unwrap_or_default();
@@ -2635,7 +2637,7 @@ mod sampler_bookkeeping {
                     break;
                 }
                 if Instant::now() >= until {
-                    torn.push(format!("round {round}: no exec within 5 s"));
+                    torn.push(format!("round {round}: no exec within 30 s"));
                     break;
                 }
             }

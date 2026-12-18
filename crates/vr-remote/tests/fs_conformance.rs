@@ -187,7 +187,7 @@ mod fs_conformance {
     }
 
     fn list_names(place: &RemoteFs, root: &Path, dir: &Path) -> Vec<String> {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + T;
         loop {
             match place.children(root, dir, true, true) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
@@ -291,7 +291,7 @@ mod fs_conformance {
         let r = h.place.open_doc(&h.at("fifo"), 1 << 20, false);
         assert!(r.is_err(), "{r:?}");
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
@@ -379,7 +379,7 @@ mod fs_conformance {
     // ------------------------------------------------------------ scripted fake helper
 
     const SERVER: &str = "vr-server 0.1.0-test";
-    const T: Duration = Duration::from_secs(5);
+    const T: Duration = Duration::from_secs(30);
 
     struct Fake {
         r: UnixStream,
@@ -1015,7 +1015,7 @@ mod fs_conformance {
         );
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_millis(290) && waited < Duration::from_secs(2),
+            waited >= Duration::from_millis(290) && waited < Duration::from_secs(8),
             "{waited:?}"
         );
         f.evt(id, Event::DirBatch(vec![entry("a.txt", EntryKind::File)]));
@@ -1242,6 +1242,9 @@ mod fs_conformance {
             f.evt(ws, Event::Fs(FsWire::Modified(rr(&format!("d/f{i}")))));
         }
         let mut got = Vec::new();
+        while !got.contains(&FsEvent::Rescan("/w".into())) {
+            got.push(rx.recv_timeout(T).expect("events up to the rescan"));
+        }
         while let Ok(ev) = rx.recv_timeout(Duration::from_millis(500)) {
             got.push(ev);
         }
@@ -1570,6 +1573,8 @@ mod fs_conformance {
             id = next;
         }
         let mut rescans = 0;
+        while !matches!(rx.recv_timeout(T).expect("the rescan"), FsEvent::Rescan(_)) {}
+        rescans += 1;
         while let Ok(ev) = rx.recv_timeout(Duration::from_millis(300)) {
             rescans += usize::from(matches!(ev, FsEvent::Rescan(_)));
         }

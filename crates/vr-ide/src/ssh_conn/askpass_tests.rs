@@ -280,7 +280,8 @@ fn a_slow_client_does_not_hold_up_a_complete_one() {
     let fast = send(&server, &request_bytes(WIRE_VERSION, &token.hex(), PROMPT));
     let t = Instant::now();
     let prompts = server.poll();
-    assert!(t.elapsed() < Duration::from_secs(1));
+    // Never the slow client's read limit.
+    assert!(t.elapsed() < READ_LIMIT, "{:?}", t.elapsed());
     assert_eq!(prompts.len(), 1);
     assert_eq!(server.open_clients(), 1);
     prompts.into_iter().next().unwrap().reply.refuse().unwrap();

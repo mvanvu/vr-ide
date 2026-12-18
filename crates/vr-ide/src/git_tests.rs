@@ -29,6 +29,11 @@ const DAY: i64 = 86_400;
 /// (discovery, HEAD, ahead/behind, marks, blame).
 pub(crate) const WAIT: Duration = Duration::from_secs(60);
 
+/// Upper bound for a call that must not wait for a hung git, link, FIFO or worker: loose for a
+/// loaded host, still far below the hang it guards against (a 60 s child, a link held until
+/// the test heals it, a worker that never returns).
+pub(crate) const NO_WAIT: Duration = Duration::from_secs(20);
+
 pub(crate) struct Fixture {
     _tmp: tempfile::TempDir,
     pub base: PathBuf,
@@ -778,7 +783,7 @@ fn a_hung_discovery_git_is_killed_at_exit() {
     let (mut app, _) = test_app(&f.dir);
     app.git.options = opts;
     app.start_git();
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + WAIT;
     let pid = loop {
         if let Some(pid) = std::fs::read_to_string(&pidfile)
             .ok()
@@ -800,8 +805,8 @@ fn a_hung_discovery_git_is_killed_at_exit() {
         Duration::ZERO,
     );
     assert!(r.is_ok());
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-    let end = Instant::now() + Duration::from_secs(5);
+    assert!(t.elapsed() < NO_WAIT, "{:?}", t.elapsed());
+    let end = Instant::now() + NO_WAIT;
     while alive(pid) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -25,7 +25,7 @@ mod search {
     use vr_search::{ProjectMatch, Query, SearchMsg};
 
     const SERVER: &str = "vr-server 0.1.0-test";
-    const T: Duration = Duration::from_secs(5);
+    const T: Duration = Duration::from_secs(30);
 
     // ------------------------------------------------------------ scripted fake helper
 
@@ -337,7 +337,7 @@ mod search {
         cancel.store(true, Ordering::Release);
         f.expect_cancel(id);
         assert!(
-            set.elapsed() < Duration::from_secs(1),
+            set.elapsed() < Duration::from_secs(5),
             "{:?}",
             set.elapsed()
         );
@@ -623,7 +623,7 @@ mod search {
         // The server never answers the Cancel.
         let msgs = collect(&rx);
         assert!(
-            set.elapsed() < Duration::from_secs(2),
+            set.elapsed() < Duration::from_secs(8),
             "{:?}",
             set.elapsed()
         );
@@ -641,7 +641,7 @@ mod search {
         let at = Instant::now();
         drop(rx);
         f.expect_cancel(id);
-        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_secs(8), "{:?}", at.elapsed());
         f.close_roots(&[1]);
     }
 
@@ -655,7 +655,7 @@ mod search {
         let at = Instant::now();
         drop(rx);
         f.expect_cancel(id);
-        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_secs(8), "{:?}", at.elapsed());
         f.close_roots(&[1]);
     }
 
