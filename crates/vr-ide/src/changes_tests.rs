@@ -1400,15 +1400,32 @@ fn ssh_late_new_folder_moves_the_saved_list_focus_to_the_explorer() {
     app.focus = Focus::Changes;
     crate::commands::palette::open(&mut app);
     server.link().heal();
+    // The server answers while the palette is open: the answer waits for the palette.
+    let end = std::time::Instant::now() + crate::git_tests::WAIT;
+    while crate::place_jobs::answered(&mut app) == 0 {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for the server's answer"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    app.tick(std::time::Instant::now());
+    assert_eq!(
+        crate::place_jobs::pending(&app),
+        1,
+        "held under the palette"
+    );
+    assert!(app.changes.shown);
+    assert_eq!(app.focus, Focus::Palette, "the palette keeps the keys");
+    // Esc gives the keys back to the list; the held answer then hides it, and the keys go
+    // to the part drawn in the list's place.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.palette.is_none());
     wait(&mut app, "the new folder", |a| {
         crate::place_jobs::pending(a) == 0
     });
     assert!(f.dir.join("made").is_dir());
     assert!(!app.changes.shown, "the explorer took the column back");
-    assert_eq!(app.focus, Focus::Palette, "the palette keeps the keys");
-    // Closing the palette gives the keys to the part drawn in the list's place.
-    press(&mut app, KeyCode::Esc);
-    assert!(app.palette.is_none());
     assert_eq!(app.focus, Focus::Explorer);
     stray_keys_keep_and_revert_nothing(&mut app);
     assert_eq!(app.focus, Focus::Explorer);
