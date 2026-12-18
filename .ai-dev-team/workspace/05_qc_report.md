@@ -6358,3 +6358,29 @@ Verdict: QC_PASS. Commit 229ee09c reviewed in full (common/mod.rs, exec/place/se
 | Race removed, not masked | pass | writable fd lives only in a cp child that has exited; no retry, no sleep, no new #[ignore] (only pre-existing bench ignore); no assertion changed in worker/place/security/exec |
 | write_executable correctness | pass | content copied by cp, chmod 0755 by path, .src removed, errors propagate via unwrap/assert. No caller rewrites an existing path (cp would overwrite anyway) |
 | security.rs planted script never-run proof | pass | planted script is now exec-able, so an absent marker means not run rather than ETXTBSY/exec failure |
+
+## X3 QC (commit ea3f4894, team/x3)
+Engines: real window under Xvfb :97 + xdotool + ImageMagick (script qa-artifacts/X3/win.sh, shots in qa-artifacts/X3/shots/), unit test filter `explorer_icon` (8 passed, t-icon.log). Developer suites not rerun.
+- REQ 6: explorer focused, selected row pixel #34506F (accent selection); after clicking the editor #37373D (= Theme::list_idle grey). Back to accent not re-shot (unit test the_selected_row_is_accent_with_the_focus_and_grey_without covers it). PASS.
+- REQ 8 window (auto): per-kind glyphs drawn (python, lock, gear, json, docker, image, rust, text, html, markdown, shell, zip) in six tones; two cells wide, crisp, no clipping, within row height; folders keep chevrons, no folder icon; names keep text colour; git tint (new.rs green + U badge) and dots on folders src (dot at right) kept; guides drawn; compact/chain not re-shot (dev tests). PASS.
+- Setting `explorer_icons="dots"` in window: coloured `●` per kind, name positions unchanged. PASS.
+- Contrast: unit test tones >= 3:1 on five backgrounds passes; measured pixel sample python icon #89B3D5 on accent row #34506F about 3.8:1.
+- Not run: `--tui` pty capture (covered by dev snapshot tests a_file_icon_is_a_dot_in_the_terminal...); 40x12 truncation (dev test the_icon_takes_no_name_space_at_narrow_widths).
+- Minor (not blocking): the glyph fills both cells and its right edge touches the first letter of the name (about 1 px gap, e.g. "app.py"); a half-cell gap would read better.
+
+## Rule check X3
+| Rule | Status | Evidence |
+|---|---|---|
+| REQ 6 | pass | pixels #34506F vs #37373D |
+| REQ 8 | pass | screenshots auto-2/3, dots-crop |
+| REAL/EASE contrast 3:1 | pass | theme test + sample 3.8:1 |
+| no truncation regression 40/80/120 | pass (dev test, not rerun) | explorer_icon_tests |
+| GOLDEN | not checked by QC (dev audited 130 snaps) | 04_dev_X3.md |
+| USER-5 | pass | no new key, setting only |
+| USER-13 | pass | kind, tone, focus colour decided in code |
+
+QC_PASS X3
+
+### Re-check QP1 (commit ebe70b7f)
+Rebuilt, one shot in auto mode (qa-artifacts/X3/shots/auto2-2-explorer-focus.png, z2b.png). Gap between glyph and name is now about 9 px; names did not move (same x as before); glyphs crisp, unclipped, centred in the two-cell slot, vertically within about 1-2 px of centre (slightly high). Recognisable: python, lock, gear, shell `$`, zip, markdown. Trade-off: glyphs are now about 9 px wide (half the earlier size), so finer ones (Dockerfile, rust, json) are small. Not blocking.
+QC_PASS X3
