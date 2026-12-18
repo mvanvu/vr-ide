@@ -1073,7 +1073,10 @@ pub(crate) fn show(app: &mut App, replace: bool) {
     if replace {
         s.replace_mode = true;
     }
-    s.field = if replace && !s.input.text().is_empty() {
+    s.field = if replace
+        && !s.input.text().is_empty()
+        && super::find::replace_row_fits(app.find.column_rows)
+    {
         Field::Replace
     } else {
         Field::Query
@@ -2321,7 +2324,7 @@ fn toggle_checked(app: &mut App) {
 fn next_field(app: &mut App, forward: bool) {
     let s = &mut app.search;
     let mut order = vec![Field::Query];
-    if s.replace_mode {
+    if s.replace_mode && super::find::replace_row_fits(app.find.column_rows) {
         order.push(Field::Replace);
     }
     order.push(Field::Results);
