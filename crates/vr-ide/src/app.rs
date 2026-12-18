@@ -1482,7 +1482,9 @@ impl App {
     /// [`App::handle_key`] at time `now`.
     pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) {
         self.event_time = Some(now);
+        crate::changes::before_input(self);
         self.route_key(key, now);
+        crate::changes::after_input(self);
         self.event_time = None;
         self.sync_place();
         self.sync_explorer_watches();
@@ -1708,7 +1710,9 @@ impl App {
             return;
         }
         self.event_time = Some(now);
+        crate::changes::before_input(self);
         self.route_mouse(ev);
+        crate::changes::after_input(self);
         self.update_divider_hover(&ev);
         self.event_time = None;
         self.sync_place();
