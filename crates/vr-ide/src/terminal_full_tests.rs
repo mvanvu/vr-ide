@@ -1045,3 +1045,27 @@ fn render_terminal_tab_ans_files() {
     crate::terminal_tests::click(&mut app, col, 0);
     write("ssh_full_screen_to_panel_tab", &draw(&mut app, w, h));
 }
+
+/// A full-screen SSH tab with the panel shown under it: its frame lays out no editor area, yet
+/// the typed key stays with the tab and full screen stays on; the same for a key typed after
+/// f11 left full screen and before the next frame.
+#[test]
+fn a_full_screen_ssh_tab_keeps_its_keys_with_the_panel_shown() {
+    let mut app = two_tabs(true);
+    let id = crate::terminal_tests::open_ssh(&mut app, "web-prod", TermStatus::Running);
+    assert!(term::full_screen(&app));
+    draw(&mut app, 80, 24);
+    assert!(app.layout.editor.is_empty(), "{:?}", app.layout);
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert!(term::full_screen(&app));
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(term::editor_has_keys(&app));
+    assert_eq!(app.unseen_focus, None);
+    f11(&mut app);
+    assert!(!term::full_screen(&app));
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.editor_term, Some(id));
+    assert!(term::editor_has_keys(&app));
+    assert_eq!(app.unseen_focus, None);
+}

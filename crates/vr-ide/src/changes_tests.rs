@@ -1817,6 +1817,7 @@ fn lay_out(app: &mut App, w: u16, h: u16) {
     use crate::ui::layout;
     let area = ratatui::layout::Rect::new(0, 0, w, h);
     app.layout = layout::compute(area, 0, layout::Side::Explorer);
+    app.frame_area = Some(area);
 }
 
 #[test]
@@ -1861,8 +1862,8 @@ fn keep_and_revert_reach_no_diff_tab_in_a_window_with_no_cells() {
     let f = three_edited();
     let mut app = review_app(&f);
     open_diff_of(&mut app, "a.txt");
-    // No rows, then no columns: nothing is drawn, every key is dropped.
-    for (w, h) in [(80, 0), (0, 24)] {
+    // No rows, no columns, neither: nothing is drawn, every key is dropped.
+    for (w, h) in [(80, 0), (0, 24), (0, 0)] {
         lay_out(&mut app, w, h);
         assert!(!changes::diff_active(&app), "{w}x{h}");
         stray_keys_keep_and_revert_nothing(&mut app);
@@ -1957,4 +1958,71 @@ fn a_moved_focus_forgets_the_part_that_had_no_cells() {
     app.tick(std::time::Instant::now());
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(app.unseen_focus, None);
+}
+
+#[test]
+fn a_click_or_a_command_in_the_stand_in_forgets_the_part_with_no_cells() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("a.txt")).unwrap();
+    select(&mut app, "b.txt");
+    let mouse = |kind, at: ratatui::layout::Rect| MouseEvent {
+        kind,
+        column: at.x + 1,
+        row: at.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    for how in ["click", "focus.editor"] {
+        app.focus = Focus::Changes;
+        crate::git_tests::draw(&mut app, 24, 12);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.unseen_focus,
+            Some((Focus::Changes, Focus::Editor)),
+            "{how}"
+        );
+        // The user chooses the part that already has the keys.
+        if how == "click" {
+            let e = app.layout.editor;
+            app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), e));
+            app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), e));
+        } else {
+            app.run_command(how, CmdArgs::None);
+        }
+        assert_eq!(app.unseen_focus, None, "{how}");
+        // Room again: the keys stay in the editor, a `k` keeps nothing.
+        crate::git_tests::draw(&mut app, 80, 24);
+        app.tick(std::time::Instant::now());
+        assert_eq!(app.focus, Focus::Editor, "{how}");
+        press(&mut app, KeyCode::Char('k'));
+        settle(&mut app);
+        assert_eq!(app.changes.kept_count(), 0, "{how}");
+    }
+}
+
+#[test]
+fn a_paste_reaches_no_document_with_no_cells() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("a.txt")).unwrap();
+    app.focus = Focus::Editor;
+    let text = |app: &App| app.active_doc().unwrap().buffer.text().to_string();
+    for (w, h) in [(80, 0), (0, 0)] {
+        lay_out(&mut app, w, h);
+        app.handle_paste("pasted");
+        assert_eq!(text(&app), "edited\n", "{w}x{h}");
+        assert_eq!(app.focus, Focus::Editor, "{w}x{h}");
+    }
+    // The panel takes every row of the editor area: the paste goes to the drawn panel.
+    app.terminal.tabs.push(crate::terminal_tests::fake_tab(
+        "sh",
+        vr_term::TermStatus::Running,
+    ));
+    app.terminal.visible = true;
+    crate::git_tests::draw(&mut app, 80, 7);
+    assert_eq!(app.layout.editor.height, 0, "{:?}", app.layout);
+    app.handle_paste("pasted");
+    assert_eq!(text(&app), "edited\n");
+    assert_eq!(app.focus, Focus::Terminal);
 }
