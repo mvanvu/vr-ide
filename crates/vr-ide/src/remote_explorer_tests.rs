@@ -1398,6 +1398,87 @@ fn remote_explorer_auto_reveal_selects_the_file_once_a_late_listing_arrives() {
     assert!(notices(&app).is_empty(), "{}", notices(&app));
 }
 
+/// The place goes offline while the reveal waits for a late listing: nothing is read or
+/// selected while it is offline, and once it is live again (its folders read afresh) the
+/// file is revealed.
+#[test]
+fn remote_explorer_auto_reveal_waiting_on_a_listing_survives_a_reconnect() {
+    let (mut app, fx) = window(
+        &[],
+        &[("src/main.rs", b"x"), ("src/b.rs", b"b"), ("a.txt", b"a")],
+    );
+    let file = reveal_on_a_held_link(&mut app, &fx);
+    let id = app.places.last;
+    let live = std::mem::replace(
+        &mut app.places.ssh_mut(id).unwrap().state,
+        crate::places::SshState::Disconnected { gave_up: false },
+    );
+    crate::commands::explorer::sync_places(&mut app);
+    assert!(!app.explorer.sections[0].live);
+    assert!(!section(&app).is_pending(&fx.local.join("src")));
+    for _ in 0..3 {
+        crate::commands::explorer::auto_reveal(&mut app);
+    }
+    assert!(app.explorer.current().is_none_or(|r| r.path != file));
+    assert_eq!(app.explorer.reveal_wait, Some(fx.local.join("src")));
+    app.places.ssh_mut(id).unwrap().state = live;
+    fx.handle.heal();
+    crate::commands::explorer::sync_places(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert_eq!(
+        app.explorer.current().map(|r| r.path.clone()),
+        Some(file),
+        "{:?}",
+        rows(&app)
+    );
+    assert_eq!(app.focus, crate::app::Focus::Editor);
+    assert!(notices(&app).is_empty(), "{}", notices(&app));
+}
+
+/// A file made active while its place is offline is revealed once the place is live again.
+#[test]
+fn remote_explorer_auto_reveal_of_a_file_made_active_offline_waits_for_the_reconnect() {
+    let (mut app, fx) = window(
+        &[],
+        &[("src/main.rs", b"x"), ("src/b.rs", b"b"), ("a.txt", b"a")],
+    );
+    let file = reveal_on_a_held_link(&mut app, &fx);
+    fx.handle.heal();
+    let id = app.places.last;
+    let live = std::mem::replace(
+        &mut app.places.ssh_mut(id).unwrap().state,
+        crate::places::SshState::Disconnected { gave_up: false },
+    );
+    crate::commands::explorer::sync_places(&mut app);
+    // The panel hidden and shown again while offline: the reveal starts over on an offline place.
+    app.explorer.visible = false;
+    crate::commands::explorer::auto_reveal(&mut app);
+    app.explorer.visible = true;
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert_eq!(app.explorer.reveal_wait, Some(fx.local.clone()));
+    assert!(app.explorer.current().is_none_or(|r| r.path != file));
+    app.places.ssh_mut(id).unwrap().state = live;
+    crate::commands::explorer::sync_places(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert_eq!(
+        app.explorer.current().map(|r| r.path.clone()),
+        Some(file),
+        "{:?}",
+        rows(&app)
+    );
+    assert!(notices(&app).is_empty(), "{}", notices(&app));
+}
+
 #[test]
 fn remote_explorer_auto_reveal_leaves_a_folder_closed_by_hand_while_its_listing_was_late() {
     let (mut app, fx) = window(

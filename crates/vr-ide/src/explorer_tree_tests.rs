@@ -481,6 +481,52 @@ fn auto_reveal_off_or_a_hidden_explorer_leaves_the_tree_alone_until_shown() {
     assert_eq!(app.explorer.cursor, row_at(&app, &file));
 }
 
+/// A new folder made while the explorer was never shown: the explorer comes up with the new
+/// folder selected, and the loop turns after it leave the cursor there (the panel just shown
+/// does not reveal the open file over it). A file opened later is revealed as usual.
+#[test]
+fn a_new_folder_made_with_the_explorer_never_shown_keeps_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("shop");
+    for f in ["docs/guide.md", "docs/api.md", "README.md"] {
+        write(&root, f);
+    }
+    let (mut app, _) = test_app(&root);
+    app.settings.explorer_auto_reveal = true;
+    app.explorer.visible = false;
+    let file = root.join("docs/guide.md");
+    app.open_path(&file).unwrap();
+    app.focus = Focus::Editor;
+    app.tick(std::time::Instant::now());
+    assert!(!app.explorer.visible);
+    explorer::answer_new(
+        &mut app,
+        crate::ui::dialog::DialogWidget::Prompt(crate::ui::dialog::PromptDialog::new(
+            "New", "name", "",
+        )),
+        root.clone(),
+        true,
+        "made",
+    );
+    assert!(root.join("made").is_dir());
+    assert!(app.explorer.visible);
+    assert_eq!(app.explorer.cursor, row_at(&app, &root.join("made")));
+    for _ in 0..3 {
+        app.tick(std::time::Instant::now());
+    }
+    assert_eq!(
+        app.explorer.cursor,
+        row_at(&app, &root.join("made")),
+        "{:?}",
+        names(&app)
+    );
+    assert_eq!(app.focus, Focus::Explorer);
+    let other = root.join("docs/api.md");
+    app.open_path(&other).unwrap();
+    app.tick(std::time::Instant::now());
+    assert_eq!(app.explorer.cursor, row_at(&app, &other));
+}
+
 // ---- REQ 7: indent guides ------------------------------------------------------------------
 
 /// The guide cells of a drawn row: `(column, symbol, is_bright)` for each `│` in the indent.
