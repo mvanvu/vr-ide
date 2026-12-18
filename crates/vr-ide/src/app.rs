@@ -1641,8 +1641,9 @@ impl App {
         if area.is_empty() {
             return false;
         }
-        // The terminal that has the keys fills the window.
-        if commands::terminal::full_screen(self) {
+        // The terminal that has the keys fills a window of two rows or more (the renderer's
+        // condition); one row lays out the IDE as usual.
+        if area.height >= 2 && commands::terminal::full_screen(self) {
             return true;
         }
         let l = &self.layout;
