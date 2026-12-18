@@ -4297,10 +4297,13 @@ pub fn auto_reveal(app: &mut App) {
         let Some(dir) = app.explorer.reveal_wait.clone() else {
             return;
         };
-        let (open, waiting) = tree_of(app, place).map_or((false, false), |t| {
-            (t.expanded.contains(&dir), t.is_pending(&dir))
+        let (open, waiting, rooted) = tree_of(app, place).map_or((false, false, false), |t| {
+            let rooted = t.root_of(&dir).is_some_and(|r| !r.missing);
+            (t.expanded.contains(&dir), t.is_pending(&dir), rooted)
         });
-        if open && (waiting || !reveal_live(app, place)) {
+        // An offline place keeps the wait on a folder still under one of its roots, open or
+        // not yet read: whether it stays open is known once the place is live and read again.
+        if (open && waiting) || (rooted && !reveal_live(app, place)) {
             return;
         }
         app.explorer.reveal_wait = None;

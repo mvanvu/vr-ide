@@ -1479,6 +1479,60 @@ fn remote_explorer_auto_reveal_of_a_file_made_active_offline_waits_for_the_recon
     assert!(notices(&app).is_empty(), "{}", notices(&app));
 }
 
+/// The explorer is first shown while the place is offline, so its section was never read: the
+/// reveal waits on the file's root, not open yet, and carries on once the place is live and
+/// its root is read.
+#[test]
+fn remote_explorer_auto_reveal_on_a_section_never_read_waits_for_the_reconnect() {
+    let (mut app, fx) = window(
+        &[],
+        &[("src/main.rs", b"x"), ("src/b.rs", b"b"), ("a.txt", b"a")],
+    );
+    let id = app.places.last;
+    let file = fx.local.join("src/main.rs");
+    let opened = crate::place_jobs::open_at(&mut app, id, file.clone(), false);
+    assert!(!matches!(opened, Some(Err(_))), "{}", notices(&app));
+    assert!(wait_for(&mut app, 10, |a| a
+        .active_doc()
+        .is_some_and(|d| d.path.is_some())));
+    let live = std::mem::replace(
+        &mut app.places.ssh_mut(id).unwrap().state,
+        crate::places::SshState::Disconnected { gave_up: false },
+    );
+    show(&mut app);
+    app.focus = crate::app::Focus::Editor;
+    app.settings.explorer_auto_reveal = true;
+    assert!(!app.explorer.sections[0].live);
+    assert!(!section(&app).expanded.contains(&fx.local));
+    for _ in 0..3 {
+        crate::commands::explorer::auto_reveal(&mut app);
+    }
+    assert_eq!(app.explorer.reveal_wait, Some(fx.local.clone()));
+    app.places.ssh_mut(id).unwrap().state = live;
+    crate::commands::explorer::sync_places(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "  src")),
+        "{:?}",
+        rows(&app)
+    );
+    // The root is read: the reveal opens `src`, whose listing may be late, then selects.
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert_eq!(
+        app.explorer.current().map(|r| r.path.clone()),
+        Some(file),
+        "{:?}",
+        rows(&app)
+    );
+    assert_eq!(app.focus, crate::app::Focus::Editor);
+    assert!(notices(&app).is_empty(), "{}", notices(&app));
+}
+
 #[test]
 fn remote_explorer_auto_reveal_leaves_a_folder_closed_by_hand_while_its_listing_was_late() {
     let (mut app, fx) = window(
