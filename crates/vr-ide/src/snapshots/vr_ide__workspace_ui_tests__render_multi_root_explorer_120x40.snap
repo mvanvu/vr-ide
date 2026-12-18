@@ -1,14 +1,15 @@
 ---
 source: crates/vr-ide/src/workspace_ui_tests.rs
+assertion_line: 877
 expression: t.backend()
 ---
 "▾ api                          app.ts x                                                                                 "
 "│ ▸ src                         1 export const app = 1;                                                                 "
-"│   Cargo.toml                  2                                                                                       "
+"│ ● Cargo.toml                  2                                                                                       "
 "▾ web                                                                                                                   "
 "│ ▾ src                                                                                                                 "
-"│ │   app.ts                                                                                                            "
-"│   index.html                                                                                                          "
+"│ │ ● app.ts                                                                                                            "
+"│ ● index.html                                                                                                          "
 "✗ docs (missing)                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "

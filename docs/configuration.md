@@ -13,6 +13,7 @@ Common settings:
 - `language`: `"en"` or `"vi"` (`/lang en`, `/lang vi`).
 - `explorer_compact_folders`: show a chain of single folders as one row, like `src/main/java` (on).
 - `explorer_auto_reveal`: open and select the active file in the explorer when you switch files (on).
+- `explorer_icons`: the icon before a file name: `"auto"` (a symbol per file type in the window, a coloured dot with `--tui`), `"glyphs"` (symbols everywhere; the terminal font needs Nerd Font symbols) or `"dots"`.
 - `scrollback`, `terminal_height_percent`, `terminal_position`, `terminal_width_percent`: the terminal panel.
 - `terminal_pass_nul`: send `ctrl+space` to terminal programs (off).
 - `[agent]` `command`: what `ctrl+shift+a` runs in the terminal, with arguments if you like (`claude`).

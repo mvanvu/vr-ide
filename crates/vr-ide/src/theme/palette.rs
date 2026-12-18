@@ -26,6 +26,9 @@ const INPUT: Surface = (0x1b1d22, 233);
 const SELECTION: Surface = (0x2c4462, 24);
 /// Selected list row.
 const PICKED: Surface = (0x34506f, 25);
+/// Selected list row while its list has not the focus: neutral grey (VS Code
+/// `list.inactiveSelectionBackground`).
+const IDLE: Surface = (0x37373d, 237);
 const FOUND: Surface = (0x4a3d1c, 58);
 /// Other occurrences of the word under the cursor: a step above the editor surface.
 const WORD: Surface = (0x2b3039, 236);
@@ -109,16 +112,16 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
     let (bg, bar, raised) = (surface(BG), surface(BAR), surface(RAISED));
     let sash = surface(SASH);
     let (input, selection) = (surface(INPUT), surface(SELECTION));
-    let (picked, found) = (surface(PICKED), surface(FOUND));
+    let (picked, found, idle) = (surface(PICKED), surface(FOUND), surface(IDLE));
     let fit = |rgb, on: &[Color], min| fit(depth, rgb, on, min);
     let fg = fit(
         TEXT,
-        &[bg, bar, raised, input, selection, picked, found],
+        &[bg, bar, raised, input, selection, picked, idle, found],
         4.5,
     );
     // The terminal paints the panel surface (the sidebar's and the status bar's), the editor's text and selection.
     let (tfg, tbg, tsel) = (fg, bar, selection);
-    let dim = fit(DIM, &[bg, bar, raised, selection, picked], 3.0);
+    let dim = fit(DIM, &[bg, bar, raised, selection, picked, idle], 3.0);
     let muted = fit(DIM, &[bg, bar, raised], 4.5);
     let gutter = fit(GUTTER, &[bg], 3.0);
     let word = surface(WORD);
@@ -127,7 +130,7 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
     let dim_cell = fit(DIM, &[bg, word], 4.5);
     let base = [bg, bar, raised];
     let accent = fit(ACCENT, &base, 4.5);
-    let warning = fit(WARNING, &[bg, bar, raised, selection, found], 4.5);
+    let warning = fit(WARNING, &[bg, bar, raised, selection, idle, found], 4.5);
     let error = fit(ERROR, &base, 4.5);
     let ok = fit(OK, &base, 4.5);
     let matched = fit(MATCHED, &[bg, raised, selection, picked], 4.5);
@@ -175,6 +178,7 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         button: Style::default().fg(muted),
         button_selected: Style::default().bg(accent).fg(bg).add_modifier(bold),
         list_selected: Style::default().bg(picked).fg(fg),
+        list_idle: Style::default().bg(idle).fg(fg),
         matched: Style::default().fg(matched).add_modifier(bold),
         focus: Style::default().fg(accent).add_modifier(bold),
         sash: Style::default().fg(sash),
@@ -185,13 +189,33 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
         git_modified: Style::default().fg(accent),
         git_deleted: Style::default().fg(error),
         git_blame: Style::default().fg(dim).add_modifier(Modifier::ITALIC),
-        git_name_ok: Style::default().fg(fit_floors(depth, OK, &[(bg, 4.5), (selection, 3.0)])),
+        git_name_ok: Style::default().fg(fit_floors(
+            depth,
+            OK,
+            &[(bg, 4.5), (selection, 3.0), (idle, 3.0)],
+        )),
         git_name_error: Style::default().fg(fit_floors(
             depth,
             ERROR,
-            &[(bg, 4.5), (selection, 3.0)],
+            &[(bg, 4.5), (selection, 3.0), (idle, 3.0)],
         )),
         explorer_kinds: super::explorer::quiet(Style::default().fg(fg), dim),
+        explorer_icons: super::explorer::icon_tones(
+            |rgb| {
+                fit_floors(
+                    depth,
+                    rgb,
+                    &[
+                        (bar, 3.0),
+                        (bg, 3.0),
+                        (picked, 3.0),
+                        (idle, 3.0),
+                        (selection, 3.0),
+                    ],
+                )
+            },
+            dim,
+        ),
         terminal_fg: tfg,
         terminal_bg: tbg,
         terminal_selection: tsel,

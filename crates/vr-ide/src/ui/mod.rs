@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod editor_marks;
 pub mod editor_view;
 pub mod explorer;
+mod explorer_icon;
 pub mod explorer_menu;
 pub mod find_bar;
 pub mod folder_picker;

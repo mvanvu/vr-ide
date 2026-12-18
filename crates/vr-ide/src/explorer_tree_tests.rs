@@ -552,7 +552,7 @@ fn indent_guides_fit_a_narrow_explorer_and_skip_section_rows() {
     assert_eq!(app.explorer.area.width, 19);
     let lines = panel(&t, &app);
     let app_row = row_at(&app, &root.join("src/main/java/App.java"));
-    assert_eq!(lines[app_row - app.explorer.drawn_top], "│ │   App.java");
+    assert_eq!(lines[app_row - app.explorer.drawn_top], "│ │ ● App.java");
     // The section header and add row carry no guide.
     for (i, r) in app.explorer.rows.iter().enumerate() {
         if r.ssh.is_some() {

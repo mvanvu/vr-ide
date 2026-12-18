@@ -1,15 +1,16 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
+assertion_line: 3617
 expression: term.backend()
 ---
 "KHÔNG GIAN LÀM VIỆC                  +   a.rs x                                                                                                                 "
 "▾ w                                       1 src/a.rs                                                                                                            "
 "│ ▸ src                                                                                                                                                         "
-"│   local-only.txt                                                                                                                                              "
+"│ ● local-only.txt                                                                                                                                              "
 "SSH                                  +                                                                                                                          "
 "▾ ● web-prod  deploy@host.example                                                                                                                               "
 "│ ▸ src                                                                                                                                                         "
-"│   server-only.txt                                                                                                                                             "
+"│ ● server-only.txt                                                                                                                                             "
 "▸ ! db-backup  admin@db.host.example                                                                                                                            "
 "  sai mật khẩu · Sửa · Thử lại                                                                                                                                  "
 "▸ ◌ lab  192.0.2.10                                                                                                                                             "

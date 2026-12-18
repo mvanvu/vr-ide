@@ -6,6 +6,6 @@ expression: "lines.join(\"\\n\").trim_end()"
 WORKSPACES                 +
 ▾ shop
 │ ▸ src
-│   README.md
+│ ● README.md
 SSH                        +
 ▸ ○ web-prod  deploy@host.ex…

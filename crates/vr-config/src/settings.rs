@@ -58,6 +58,19 @@ pub enum TerminalPosition {
     Right,
 }
 
+/// How the explorer draws the icon before a file name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExplorerIcons {
+    /// A file-type glyph in the window, a coloured dot in the terminal.
+    #[default]
+    Auto,
+    /// A file-type glyph everywhere (the terminal font needs the Nerd Font symbols).
+    Glyphs,
+    /// A coloured dot everywhere.
+    Dots,
+}
+
 // No Eq: the font settings are floats.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +84,8 @@ pub struct Settings {
     pub explorer_compact_folders: bool,
     /// The explorer reveals and selects the active file, like VS Code's `explorer.autoReveal`.
     pub explorer_auto_reveal: bool,
+    /// Icon before a file name in the explorer: "auto", "glyphs" or "dots".
+    pub explorer_icons: ExplorerIcons,
     pub max_highlight_bytes: u64,
     pub scrollback: usize,
     /// Height of the terminal panel in percent of the screen, 10..=90 (M5).
@@ -566,6 +581,24 @@ mod tests {
                 .unwrap()
                 .explorer_compact_folders
         );
+    }
+
+    #[test]
+    fn explorer_icons_default_to_auto_and_take_three_words() {
+        let s = Settings::default();
+        assert_eq!(s.explorer_icons, ExplorerIcons::Auto);
+        assert!(Settings::names().contains(&"explorer_icons".to_string()));
+        for (word, want) in [
+            ("glyphs", ExplorerIcons::Glyphs),
+            ("dots", ExplorerIcons::Dots),
+            ("auto", ExplorerIcons::Auto),
+        ] {
+            assert_eq!(
+                s.with_value("explorer_icons", word).unwrap().explorer_icons,
+                want
+            );
+        }
+        assert!(s.with_value("explorer_icons", "fancy").is_err());
     }
 
     #[test]

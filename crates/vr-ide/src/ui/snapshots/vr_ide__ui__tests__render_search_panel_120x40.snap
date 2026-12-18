@@ -1,10 +1,11 @@
 ---
 source: crates/vr-ide/src/ui/mod.rs
+assertion_line: 183
 expression: t.backend()
 ---
 "▾ shop                         README.md x                                                                              "
 "│ ▸ src                        Project  total                                                      3 results in 2 files "
-"│   README.md                 README.md                                                                                1"
+"│ ● README.md                 README.md                                                                                1"
 "                                2: Order total in cents.                                                                "
 "                              Order.php src/Entity                                                                     2"
 "                                4: private int $total = 0; // total                                                     "

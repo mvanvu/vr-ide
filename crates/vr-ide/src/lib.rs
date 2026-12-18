@@ -71,6 +71,8 @@ mod explorer_menu_tests;
 #[cfg(test)]
 mod explorer_tests;
 #[cfg(test)]
+mod explorer_icon_tests;
+#[cfg(test)]
 mod explorer_tree_tests;
 #[cfg(test)]
 mod find_tests;

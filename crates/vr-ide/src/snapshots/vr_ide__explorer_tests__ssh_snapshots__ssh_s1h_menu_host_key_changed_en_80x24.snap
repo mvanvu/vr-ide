@@ -5,7 +5,7 @@ expression: term.backend()
 "WORKSPACES       +   a.rs x                                                     "
 "▾ w                   1 src/a.rs                                                "
 "│ ▸ src                                                                         "
-"│   local-only.txt                                                              "
+"│ ● local-only.txt                                                              "
 "SSH              +                                                              "
 "▸ ! web-prod                                                                    "
 "  ┌─────────────────┐                                                           "

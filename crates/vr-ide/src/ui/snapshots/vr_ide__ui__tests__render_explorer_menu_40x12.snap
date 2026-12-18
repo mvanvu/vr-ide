@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/mod.rs
+assertion_line: 579
 expression: t.backend()
 ---
 "▾ shop           OrderController.php x  "
@@ -10,7 +11,7 @@ expression: t.backend()
 "│ │ │ Cut       ctrl+x │                "
 "│ ▸ │ Paste     ctrl+v │                "
 "│ ▸ │ Delete    delete │                "
-"│   └──────────────────┘                "
-"│   composer.j…                         "
-"│   README.md                           "
+"│ ● └──────────────────┘                "
+"│ ● composer.j…                         "
+"│ ● README.md                           "
 " …ler/OrderController.php · Ln 1, Col 1 "

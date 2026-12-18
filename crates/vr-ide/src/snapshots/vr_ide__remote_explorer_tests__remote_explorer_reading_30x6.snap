@@ -1,8 +1,9 @@
 ---
 source: crates/vr-ide/src/remote_explorer_tests.rs
+assertion_line: 295
 expression: "panel(&mut app, 30, 6)"
 ---
 ▾ ws
 │ ▾ src
 │ │   reading…
-│   a.txt
+│ ● a.txt

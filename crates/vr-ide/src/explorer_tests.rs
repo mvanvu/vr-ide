@@ -2537,7 +2537,7 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
         assert_eq!(app.explorer.rows[status].ssh, Some(SshRowKind::Status(cid)));
         let theme = Theme::default();
         for on_cursor in [false, true] {
-            // The cursor on the state line while the explorer has no focus: selection colours.
+            // The cursor on the state line while the explorer has no focus: neutral grey.
             app.explorer.cursor = if on_cursor { status } else { 0 };
             let mut term =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
@@ -2565,7 +2565,7 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
             let cell = &buf[(x, y + 1)];
             if on_cursor {
                 assert_eq!(cell.fg, theme.text.fg.unwrap_or(Color::Reset), "{at}");
-                assert_eq!(Some(cell.bg), theme.selection.bg, "{at}");
+                assert_eq!(Some(cell.bg), theme.list_idle.bg, "{at}");
             } else {
                 assert_eq!(Some(cell.fg), theme.error.fg, "{at}");
             }

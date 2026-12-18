@@ -6,6 +6,6 @@ expression: "lines.join(\"\\n\").trim_end()"
 KHÔNG GIAN LÀM … +
 ▾ shop
 │ ▸ src
-│   README.md
+│ ● README.md
 SSH              +
 ▸ ○ web-prod
