@@ -75,6 +75,15 @@ impl Change {
         }
     }
 
+    /// The status as the explorer decorates it (a changed file that is gone reads deleted, as
+    /// its letter does).
+    pub fn row_git(&self) -> crate::git::RowGit {
+        match &self.status {
+            FileStatus::Modified if self.missing => crate::git::RowGit::Deleted,
+            s => crate::git::RowGit::of(s),
+        }
+    }
+
     /// The path as shown: relative to its folder, a rename as `old → new`.
     pub fn label(&self) -> String {
         let shown = |rel: &Path| {
@@ -229,6 +238,25 @@ struct RevertAnswer {
 #[cfg(test)]
 pub(crate) type BeforeWrite = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 
+/// Where the keys go at one moment: the focused part, the active tab and the count of inputs
+/// handled so far. Equal at two moments: the user did nothing in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeysAt {
+    focus: Focus,
+    active: usize,
+    inputs: u64,
+}
+
+impl KeysAt {
+    fn now(app: &App) -> Self {
+        Self {
+            focus: app.focus,
+            active: app.active,
+            inputs: app.input_count,
+        }
+    }
+}
+
 /// The state of the CHANGES list and its diff tab.
 #[derive(Default)]
 pub struct ChangesView {
@@ -250,6 +278,8 @@ pub struct ChangesView {
     /// The git change counter of each place as last seen.
     counters: HashMap<PlaceId, u64>,
     diff_asked: u64,
+    /// Where the keys were when the newest diff was asked.
+    diff_from: Option<KeysAt>,
     diff_rx: Option<Receiver<DiffAnswer>>,
     keep_rx: Vec<Receiver<(Key, Result<Seen, String>)>>,
     reverts: Vec<(Key, Receiver<RevertAnswer>)>,
@@ -604,7 +634,9 @@ fn open_diff(app: &mut App, change: Change) {
     let buffer = find_tab(app, change.place, &change.abs())
         .filter(|&i| app.docs[i].is_modified())
         .and_then(|i| app.docs[i].to_bytes().ok());
+    let from = KeysAt::now(app);
     let view = &mut app.changes;
+    view.diff_from = Some(from);
     view.diff_asked += 1;
     let id = view.diff_asked;
     let (tx, rx) = mpsc::channel();
@@ -754,8 +786,30 @@ fn poll_diff(app: &mut App) {
     show_diff(app, answer.change, answer.body);
 }
 
-/// Writes the diff into the diff tab (made when there is none) and shows it.
+/// The answer of the diff asked may bring its tab forward with the keys: nothing modal is
+/// open, and the keys are in the list or the diff tab, or still where they were when the diff
+/// was asked with no input since. Anywhere else (the terminal, the palette, a dialog, another
+/// tab) a key meant for that place would reach the diff tab's Keep or Revert.
+fn may_take_keys(app: &App) -> bool {
+    if app.modal_open() {
+        return false;
+    }
+    (app.focus == Focus::Changes && app.changes.shown)
+        || diff_active(app)
+        || app.changes.diff_from == Some(KeysAt::now(app))
+}
+
+/// The diff tab's name as the tab strip shows it: `± <file name>`.
+pub fn diff_tab_name(app: &App) -> Option<String> {
+    let name = app.changes.diff.as_ref()?.change.rel.file_name()?;
+    Some(format!("± {}", sanitize(&name.to_string_lossy())))
+}
+
+/// Writes the diff into the diff tab (made when there is none). The tab comes forward with the
+/// keys when [`may_take_keys`]; otherwise it is filled in the background and the keys and the
+/// active tab stay where they are.
 fn show_diff(app: &mut App, change: Change, body: DiffBody) {
+    let take = may_take_keys(app);
     let mut text = format!(
         "{}  {}    k {} · r {}",
         change.letter(),
@@ -798,7 +852,9 @@ fn show_diff(app: &mut App, change: Change, body: DiffBody) {
         Some(i) => {
             app.docs[i] = doc;
             app.views[i].top = 0;
-            app.set_active(i);
+            if take {
+                app.set_active(i);
+            }
         }
         None => {
             app.docs.push(doc);
@@ -806,10 +862,14 @@ fn show_diff(app: &mut App, change: Change, body: DiffBody) {
                 title: Some(DIFF_TITLE),
                 ..Default::default()
             });
-            app.set_active(app.docs.len() - 1);
+            if take {
+                app.set_active(app.docs.len() - 1);
+            }
         }
     }
-    app.focus = Focus::Editor;
+    if take {
+        app.focus = Focus::Editor;
+    }
     app.dirty = true;
 }
 

@@ -1013,3 +1013,282 @@ fn keep_of_another_file_leaves_the_diff_tab_open() {
     assert_eq!(diff_tabs(&app), 1);
     assert_eq!(app.focus, Focus::Changes);
 }
+
+/// A terminal tab (no process) in the shown panel.
+fn fake_terminal(app: &mut App) {
+    app.terminal.tabs.push(crate::terminal_tests::fake_tab(
+        "sh",
+        vr_term::TermStatus::Running,
+    ));
+    app.terminal.visible = true;
+}
+
+/// The diff of `label` asked from the list; the answer is not taken in yet.
+fn ask_diff(app: &mut App, label: &str) {
+    app.focus = Focus::Changes;
+    select(app, label);
+    press(app, KeyCode::Enter);
+    assert!(app.changes.busy(), "the answer is still to come");
+}
+
+/// `k` and `r` typed where the keys are reach neither Keep nor Revert of the diff tab.
+fn stray_keys_keep_and_revert_nothing(app: &mut App) {
+    let before = rows(app);
+    press(app, KeyCode::Char('k'));
+    press(app, KeyCode::Char('r'));
+    settle(app);
+    assert_eq!(app.changes.kept_count(), 0);
+    assert_eq!(rows(app), before);
+    assert!(
+        !app.dialog.as_ref().is_some_and(|d| matches!(
+            d.action,
+            crate::commands::dialog::DialogAction::ChangesRevert(_)
+        )),
+        "no Revert confirm"
+    );
+}
+
+/// The terminal took the keys before the diff answer came: the answer fills the diff tab in
+/// the background; the terminal and the active tab keep the keys.
+fn late_answer_leaves_the_terminal_its_keys(app: &mut App, label: &str) {
+    let tab = app.active;
+    fake_terminal(app);
+    ask_diff(app, label);
+    app.focus = Focus::Terminal;
+    settle(app);
+    assert_eq!(app.changes.diff.as_ref().unwrap().change.label(), label);
+    assert_eq!(diff_tabs(app), 1, "filled in the background");
+    assert_eq!(app.focus, Focus::Terminal);
+    assert_eq!(app.active, tab, "the active tab stays");
+    assert!(!changes::diff_active(app));
+    stray_keys_keep_and_revert_nothing(app);
+    assert_eq!(app.focus, Focus::Terminal);
+}
+
+#[test]
+fn late_diff_answer_leaves_the_terminal_its_keys() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("c.txt")).unwrap();
+    late_answer_leaves_the_terminal_its_keys(&mut app, "a.txt");
+    // A second late answer replaces the background tab's content, still without the keys.
+    app.focus = Focus::Changes;
+    ask_diff(&mut app, "b.txt");
+    app.focus = Focus::Terminal;
+    settle(&mut app);
+    assert_eq!(diff_tabs(&app), 1);
+    assert_eq!(app.changes.diff.as_ref().unwrap().change.label(), "b.txt");
+    assert_eq!(app.focus, Focus::Terminal);
+}
+
+#[test]
+fn ssh_late_diff_answer_leaves_the_terminal_its_keys() {
+    let f = repo();
+    f.write("a.txt", "remote edit\n");
+    let (mut app, _server, _id) = ssh_review(&f);
+    late_answer_leaves_the_terminal_its_keys(&mut app, "a.txt");
+}
+
+#[test]
+fn late_diff_answer_under_the_palette_stays_in_the_background() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("c.txt")).unwrap();
+    let tab = app.active;
+    ask_diff(&mut app, "a.txt");
+    crate::commands::palette::open(&mut app);
+    settle(&mut app);
+    assert_eq!(app.focus, Focus::Palette);
+    assert!(app.palette.is_some());
+    assert_eq!(app.active, tab);
+    assert_eq!(diff_tabs(&app), 1);
+    stray_keys_keep_and_revert_nothing(&mut app);
+    assert!(app.palette.is_some(), "the keys went to the palette");
+    // Closing the palette gives the keys back to the list it was opened from.
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.focus, Focus::Changes);
+    assert_eq!(app.active, tab);
+}
+
+#[test]
+fn late_diff_answer_under_a_dialog_stays_in_the_background() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("c.txt")).unwrap();
+    let tab = app.active;
+    ask_diff(&mut app, "a.txt");
+    select(&mut app, "b.txt");
+    press(&mut app, KeyCode::Char('r'));
+    assert!(app.dialog.is_some(), "the Revert confirm of b.txt");
+    settle(&mut app);
+    assert!(app.dialog.is_some(), "the dialog stays");
+    assert_eq!(app.focus, Focus::Changes);
+    assert_eq!(app.active, tab);
+    assert!(!changes::diff_active(&app));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("b.txt")).unwrap(),
+        "edited\n"
+    );
+}
+
+#[test]
+fn diff_asked_with_no_input_since_comes_forward() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("c.txt")).unwrap();
+    app.focus = Focus::Editor;
+    select(&mut app, "a.txt");
+    // As from the palette: the keys are in the editor and stay there until the answer.
+    app.run_command("changes.open", CmdArgs::None);
+    settle(&mut app);
+    assert!(changes::diff_active(&app));
+    // A key typed in the editor before the answer: the answer stays in the background.
+    app.set_active(0);
+    app.focus = Focus::Editor;
+    select(&mut app, "b.txt");
+    app.run_command("changes.open", CmdArgs::None);
+    let tab = app.active;
+    press(&mut app, KeyCode::Right);
+    settle(&mut app);
+    assert_eq!(app.active, tab);
+    assert_eq!(app.changes.diff.as_ref().unwrap().change.label(), "b.txt");
+}
+
+#[test]
+fn edit_in_the_diff_tab_names_the_tab_as_shown() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('x'));
+    let warned = texts(&app, NoticeLevel::Warning);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].starts_with("± a.txt:"), "{warned:?}");
+    assert!(!warned[0].contains(DIFF_TITLE), "{warned:?}");
+}
+
+#[test]
+fn focus_next_part_goes_to_the_changes_list_where_it_is_drawn() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    // The explorer was shown before the list took its column.
+    app.explorer.visible = true;
+    app.open_path(&f.dir.join("c.txt")).unwrap();
+    // Focus Next Part from the editor: the list, then back to the editor (no terminal).
+    app.focus = Focus::Editor;
+    app.run_command("focus.cycle", CmdArgs::None);
+    assert_eq!(app.focus, Focus::Changes);
+    app.run_command("focus.cycle", CmdArgs::None);
+    assert_eq!(app.focus, Focus::Editor);
+    // With a terminal: the list hands on to it.
+    fake_terminal(&mut app);
+    app.focus = Focus::Changes;
+    app.run_command("focus.cycle", CmdArgs::None);
+    assert_eq!(app.focus, Focus::Terminal);
+}
+
+#[test]
+fn new_folder_made_while_the_list_is_shown_gives_the_list_the_keys() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.explorer.visible = true;
+    app.focus = Focus::Editor;
+    crate::commands::explorer::answer_new(
+        &mut app,
+        crate::ui::dialog::DialogWidget::Prompt(crate::ui::dialog::PromptDialog::new(
+            "New", "name", "",
+        )),
+        f.dir.clone(),
+        true,
+        "made",
+    );
+    wait(&mut app, "the new folder", |_| f.dir.join("made").is_dir());
+    assert_eq!(app.focus, Focus::Changes);
+    let before = rows(&app);
+    press(&mut app, KeyCode::Delete);
+    assert!(
+        app.dialog.is_none(),
+        "no hidden explorer row asked to trash"
+    );
+    assert_eq!(rows(&app), before);
+}
+
+#[test]
+fn list_rows_follow_the_explorer_selection_and_status_colours() {
+    let f = repo();
+    f.write("a.txt", "changed\n");
+    f.write("u.txt", "new\n");
+    let mut app = review_app(&f);
+    let theme = crate::theme::Theme::default();
+    select(&mut app, "a.txt");
+    // (x, y) of the first cell of `name` in the side column.
+    let at = |t: &ratatui::Terminal<ratatui::backend::TestBackend>, name: &str| {
+        let buf = t.backend().buffer();
+        (0..buf.area.height)
+            .find_map(|y| {
+                let r: Vec<String> = (0..30).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                let s = r.concat();
+                s.find(name).map(|i| (s[..i].chars().count() as u16, y))
+            })
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
+    // The list has the keys: the cursor row in the accent, the other name in its colour.
+    let t = crate::git_tests::draw(&mut app, 80, 12);
+    let buf = t.backend().buffer();
+    let (x, y) = at(&t, "a.txt");
+    assert_eq!(buf[(x, y)].bg, theme.list_selected.bg.unwrap());
+    let (x, y) = at(&t, "u.txt");
+    assert_eq!(buf[(x, y)].fg, theme.git_name_ok.fg.unwrap());
+    // The editor has the keys: the cursor row turns grey and its name takes its colour.
+    app.focus = Focus::Editor;
+    let t = crate::git_tests::draw(&mut app, 80, 12);
+    let buf = t.backend().buffer();
+    let (x, y) = at(&t, "a.txt");
+    assert_eq!(buf[(x, y)].bg, theme.list_idle.bg.unwrap());
+    assert_eq!(buf[(x, y)].fg, theme.warning.fg.unwrap());
+}
+
+#[test]
+fn diff_tab_draws_no_indent_guides_and_no_bracket_box() {
+    let f = Fixture::new();
+    f.commit(
+        "a.rs",
+        "fn f() {\n        x();\n\n        y();\n}\n",
+        "code",
+    );
+    f.write(
+        "a.rs",
+        "fn f() {\n        x();\n\n        y();\n        z();\n}\n",
+    );
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "a.rs");
+    let text = app.active_doc().unwrap().buffer.text().to_string();
+    // The cursor just after `(` of `x();`.
+    let at = text.find("x(").unwrap() + 2;
+    let at = text[..at].chars().count();
+    let i = app.active;
+    app.docs[i]
+        .buffer
+        .set_selection(vr_core::Selection::point(at));
+    let t = crate::git_tests::draw(&mut app, 60, 14);
+    let theme = crate::theme::Theme::default();
+    let buf = t.backend().buffer();
+    let editor = app.layout.editor;
+    for y in editor.y..editor.y + editor.height {
+        for x in editor.x..editor.x + editor.width {
+            let cell = &buf[(x, y)];
+            assert_ne!(
+                cell.symbol(),
+                "│",
+                "guide at {x},{y}: {}",
+                crate::git_tests::row(&t, y)
+            );
+            assert_ne!(
+                Some(cell.bg),
+                theme.bracket_match.bg,
+                "bracket box at {x},{y}"
+            );
+        }
+    }
+}

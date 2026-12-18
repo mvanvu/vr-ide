@@ -1124,7 +1124,13 @@ impl App {
             return;
         };
         if let Some(title) = self.views.get(self.active).and_then(|v| v.title) {
-            self.warn(self.tf("app.read_only_generated", &[("title", &title)]));
+            // The name the tab strip shows for the tab.
+            let shown = if title == crate::changes::DIFF_TITLE {
+                crate::changes::diff_tab_name(self).unwrap_or_else(|| title.to_string())
+            } else {
+                title.to_string()
+            };
+            self.warn(self.tf("app.read_only_generated", &[("title", &shown)]));
             return;
         }
         let what = not_utf8_reason(doc);
@@ -1490,12 +1496,7 @@ impl App {
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
         }
-        let modal = self.dialog.is_some()
-            || self.folder_picker.is_some()
-            || self.focus == Focus::Palette
-            || self.explorer.menu.is_some()
-            || commands::ssh_form::is_open(self);
-        if modal && enter_ignored {
+        if self.modal_open() && enter_ignored {
             return;
         }
         if self.dialog.is_some() {
@@ -1591,6 +1592,16 @@ impl App {
             commands::palette::close(self);
             self.run_command(&cmd, CmdArgs::None);
         }
+    }
+
+    /// A dialog, the folder picker, the palette, a right-click menu or the SSH form is open and
+    /// takes the keys before the part that has the focus.
+    pub(crate) fn modal_open(&self) -> bool {
+        self.dialog.is_some()
+            || self.folder_picker.is_some()
+            || self.focus == Focus::Palette
+            || self.explorer.menu.is_some()
+            || commands::ssh_form::is_open(self)
     }
 
     /// An Enter that a dialog or the palette must not take: a labelled repeat, one within

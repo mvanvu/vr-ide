@@ -3084,7 +3084,7 @@ fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool)
     expand_in(app, place, &dir);
     select_path(app, place, &path);
     if folder {
-        app.focus = Focus::Explorer;
+        app.focus = side_focus(app);
     } else if place.is_local() {
         match app.open_path(&path) {
             Ok(()) => app.focus = Focus::Editor,
@@ -4534,18 +4534,30 @@ fn toggle_hidden(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// Editor → explorer (when shown) → terminal (when shown with a terminal in it) → editor
-/// (D266). The find box (either scope) is not in the cycle: it keeps Tab for its own fields
-/// and is reached with ctrl+f. A focused terminal keeps Tab for its program; ctrl+` gives
-/// the keys back.
+/// The part the side column draws: the CHANGES list while it is shown, else the explorer.
+fn side_focus(app: &App) -> Focus {
+    if app.changes.shown {
+        Focus::Changes
+    } else {
+        Focus::Explorer
+    }
+}
+
+/// Editor → side column (when shown: the explorer or the CHANGES list in its place) →
+/// terminal (when shown with a terminal in it) → editor (D266). The find box (either scope)
+/// is not in the cycle: it keeps Tab for its own fields and is reached with ctrl+f. A focused
+/// terminal keeps Tab for its program; ctrl+` gives the keys back.
 fn focus_cycle(app: &mut App, _: CmdArgs) -> CmdResult {
     let terminal = app.terminal.visible && !app.terminal.tabs.is_empty();
     app.focus = match app.focus {
+        Focus::Editor | Focus::FindBar if app.changes.shown => Focus::Changes,
         Focus::Editor | Focus::FindBar if app.explorer.visible => {
             ensure_loaded(app);
             Focus::Explorer
         }
-        Focus::Editor | Focus::FindBar | Focus::Search | Focus::Explorer if terminal => {
+        Focus::Editor | Focus::FindBar | Focus::Search | Focus::Explorer | Focus::Changes
+            if terminal =>
+        {
             Focus::Terminal
         }
         _ => {

@@ -316,7 +316,7 @@ fn row_git(app: &App, row: &Row) -> Option<RowGit> {
 
 /// A file name's colour by its git status (D-UX4-1: the status colours of the theme); folders
 /// keep theirs (D-UX3-8).
-fn git_tint(theme: &Theme, g: RowGit) -> Option<Style> {
+pub(crate) fn git_tint(theme: &Theme, g: RowGit) -> Option<Style> {
     match g {
         RowGit::Modified => Some(theme.warning),
         RowGit::Added | RowGit::Untracked | RowGit::Renamed => Some(theme.git_name_ok),
