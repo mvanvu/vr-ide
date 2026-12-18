@@ -160,7 +160,8 @@ fn the_tab_menu_in_the_main_window_is_recorded() {
     draw(&mut app);
     let id = app.terminal.tabs[0].id();
     let row = app.layout.terminal.y;
-    crate::commands::explorer_menu::open_terminal(&mut app, id, app.layout.terminal.x + 2, row);
+    let col = app.layout.terminal.x + 2;
+    crate::commands::explorer_menu::open_terminal(&mut app, id, col, row);
     the_popup(&mut app, "tab menu");
     crate::commands::explorer_menu::close(&mut app);
     closed(&mut app, "tab menu");
