@@ -134,7 +134,7 @@ fn a_parent_repo_status_stays_in_the_opened_folder() {
         "a path outside the opened folder was listed: {listed:?}"
     );
     // Explicit folders: the root reads the whole work tree, a folder outside is refused.
-    let all = repo.status_in(&[f.dir.clone()]).unwrap();
+    let all = repo.status_in(std::slice::from_ref(&f.dir)).unwrap();
     assert_eq!(of(&all, "secret/notes.txt"), Some(FileStatus::Untracked));
     assert_eq!(of(&all, ".profile"), Some(FileStatus::Modified));
     let both = repo
@@ -161,7 +161,7 @@ fn a_parent_repo_status_of_many_folders_never_widens_past_them() {
     f.write("secret/notes.txt", "outside\n");
     let mut folders = Vec::new();
     for i in 0..33 {
-        f.write(&format!("work/d{i}/new.txt"), "n\n");
+        f.write(format!("work/d{i}/new.txt"), "n\n");
         folders.push(f.path(&format!("work/d{i}")));
     }
     let repo = vr_git::Repo::discover_with(&f.path("work/foo"), f.options())
@@ -189,13 +189,13 @@ fn a_chunked_parent_repo_read_keeps_both_rows_of_a_path() {
     f.git(&["rm", "--cached", "work/d0/f.txt"]);
     let mut folders = Vec::new();
     for i in 0..33 {
-        f.write(&format!("work/d{i}/new.txt"), "n\n");
+        f.write(format!("work/d{i}/new.txt"), "n\n");
         folders.push(f.path(&format!("work/d{i}")));
     }
     let rows = |s: &vr_git::Status| -> Vec<vr_git::StatusEntry> {
         s.entries()
             .iter()
-            .filter(|e| e.path == PathBuf::from("work/d0/f.txt"))
+            .filter(|e| e.path == Path::new("work/d0/f.txt"))
             .cloned()
             .collect()
     };

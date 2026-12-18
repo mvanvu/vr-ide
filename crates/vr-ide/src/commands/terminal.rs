@@ -2868,16 +2868,14 @@ fn grid_mouse(app: &mut App, ev: &MouseEvent, slot: Slot, grid_area: Rect, owner
     // The command gutter left of the cells: the pointer over a mark shows its hover; any other
     // event there acts on the first column of cells.
     let grid_area = cells_area(app.terminal.tab(slot), grid_area);
-    if ev.column < grid_area.x {
-        if ev.kind == MK::Moved {
-            let row = usize::from(ev.row - grid_area.y);
-            if let Some(tab) = app.terminal.tab_mut(slot)
-                && tab.commands.iter().any(|m| m.row == row)
-            {
-                tab.mark_hover = Some(row);
-            }
-            return;
+    if ev.column < grid_area.x && ev.kind == MK::Moved {
+        let row = usize::from(ev.row - grid_area.y);
+        if let Some(tab) = app.terminal.tab_mut(slot)
+            && tab.commands.iter().any(|m| m.row == row)
+        {
+            tab.mark_hover = Some(row);
         }
+        return;
     }
     let ev = &MouseEvent {
         column: ev.column.max(grid_area.x),

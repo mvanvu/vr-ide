@@ -978,12 +978,9 @@ fn removed_keys_run_nothing() {
         for place in ["edit", "explorer"] {
             let (_d, _p, mut app, _) = app_with_file("one\ntwo\n");
             app.keyboard_enhanced = true;
-            match place {
-                "explorer" => {
-                    app.explorer.visible = true;
-                    app.focus = crate::app::Focus::Explorer;
-                }
-                _ => {}
+            if place == "explorer" {
+                app.explorer.visible = true;
+                app.focus = crate::app::Focus::Explorer;
             }
             app.ran.clear();
             app.handle_key(key_event(k));
