@@ -869,6 +869,51 @@ fn a_burst_after_ctrl_r_skips_the_replace_field_without_a_row() {
     assert_eq!(app.find.input.text(), "fooZZY");
 }
 
+/// EASE-4: the full-screen terminal frame draws no box, so keys in the batch that leaves it
+/// find no room for the replace field.
+#[test]
+fn the_full_screen_frame_leaves_no_room_for_the_replace_field() {
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    draw(&mut app, 40, 20);
+    assert!(crate::commands::find::replace_row_fits(
+        app.find.column_rows
+    ));
+    app.terminal.tabs.push(crate::terminal_tests::fake_tab(
+        "sh",
+        vr_term::TermStatus::Running,
+    ));
+    app.terminal.visible = true;
+    app.focus = Focus::Terminal;
+    app.terminal.full = true;
+    assert!(crate::commands::terminal::full_screen(&app));
+    draw(&mut app, 40, 20);
+    assert!(
+        !crate::commands::find::replace_row_fits(app.find.column_rows),
+        "{:?}",
+        app.find.column_rows
+    );
+}
+
+/// EASE-4: Project to File on a one-row box never puts the cursor in the replace field.
+#[test]
+fn the_scope_switch_on_a_one_row_box_keeps_the_cursor_off_replace() {
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    app.terminal.visible = true;
+    draw(&mut app, 40, 4);
+    app.handle_key(ctrl('f'));
+    typ(&mut app, "foo");
+    app.handle_key(ctrl('f'));
+    assert_eq!(app.find.scope, Scope::Project);
+    draw(&mut app, 40, 4);
+    app.search.replace_mode = true;
+    app.search.field = crate::commands::search::Field::Replace;
+    app.handle_key(ctrl('f'));
+    assert_eq!(app.find.scope, Scope::File);
+    assert_eq!(app.find.field, Field::Find);
+    typ(&mut app, "Z");
+    assert_eq!(app.find.replace.text(), "");
+}
+
 /// D-UX4-34: with the terminal panel over the whole editor area only the find box's chords
 /// pass the undrawn editor, and only when the box gets a row; text keys and pastes never
 /// reach the editor there.

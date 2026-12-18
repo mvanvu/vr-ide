@@ -459,7 +459,10 @@ fn switch_scope(app: &mut App) {
             app.search.visible = false;
             app.find.scope = Scope::File;
             app.find.replace_mode = replace;
-            app.find.field = if replace && field == super::search::Field::Replace {
+            app.find.field = if replace
+                && field == super::search::Field::Replace
+                && replace_row_fits(app.find.column_rows)
+            {
                 Field::Replace
             } else {
                 Field::Find

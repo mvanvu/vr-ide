@@ -58,6 +58,7 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     // The active terminal tab chosen for it (f11, AC-F1) takes the window.
     crate::commands::terminal::sync_full(app);
     if area.height >= 2 && crate::commands::terminal::full_screen(app) {
+        app.find.column_rows = Some(0);
         ssh_view::render(frame, area, app, theme);
         // A tab's right-click menu on the full-screen tab bar (AC-TM6).
         let menu = explorer_menu::render(frame.buffer_mut(), area, app, theme);
