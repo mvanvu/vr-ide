@@ -1188,30 +1188,124 @@ fn focus_next_part_goes_to_the_changes_list_where_it_is_drawn() {
     assert_eq!(app.focus, Focus::Terminal);
 }
 
-#[test]
-fn new_folder_made_while_the_list_is_shown_gives_the_list_the_keys() {
-    let f = three_edited();
-    let mut app = review_app(&f);
-    app.explorer.visible = true;
-    app.focus = Focus::Editor;
+/// The New Folder prompt's answer `name` in `dir`.
+fn new_folder(app: &mut App, dir: &Path, name: &str) {
     crate::commands::explorer::answer_new(
-        &mut app,
+        app,
         crate::ui::dialog::DialogWidget::Prompt(crate::ui::dialog::PromptDialog::new(
             "New", "name", "",
         )),
-        f.dir.clone(),
+        dir.to_path_buf(),
         true,
-        "made",
+        name,
     );
-    wait(&mut app, "the new folder", |_| f.dir.join("made").is_dir());
+}
+
+#[test]
+fn new_folder_made_while_the_list_is_shown_takes_the_column_back() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.focus = Focus::Editor;
+    new_folder(&mut app, &f.dir, "made");
+    assert!(f.dir.join("made").is_dir());
+    // The explorer takes the side column back and shows the new folder with the keys.
+    assert_eq!(app.focus, Focus::Explorer);
+    assert!(!app.changes.shown);
+    assert!(app.explorer.visible);
+    assert!(app.explorer.current().unwrap().path.ends_with("made"));
+}
+
+#[test]
+fn ssh_late_new_folder_leaves_the_keys_where_the_user_types() {
+    let f = repo();
+    f.write("a.txt", "remote edit\n");
+    let (mut app, server, _id) = ssh_review(&f);
+    assert!(app.changes.shown);
+    app.focus = Focus::Editor;
+    let tab = app.active;
+    server.link().cut();
+    new_folder(&mut app, &f.dir, "made");
+    assert_eq!(crate::place_jobs::pending(&app), 1, "the answer is late");
+    // The user goes on typing in the editor; then the answer comes.
+    press(&mut app, KeyCode::Right);
+    server.link().heal();
+    wait(&mut app, "the new folder", |a| {
+        crate::place_jobs::pending(a) == 0
+    });
+    assert!(f.dir.join("made").is_dir());
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.active, tab);
+    // The explorer still takes the column back (D-UX4-16), without the keys.
+    assert!(!app.changes.shown);
+    assert!(app.explorer.visible);
+    stray_keys_keep_and_revert_nothing(&mut app);
+    assert_eq!(app.focus, Focus::Editor);
+}
+
+#[test]
+fn late_diff_answer_after_the_cursor_moved_leaves_the_list_its_keys() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("c.txt")).unwrap();
+    let tab = app.active;
+    ask_diff(&mut app, "a.txt");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected_label(&app).as_deref(), Some("b.txt"));
+    settle(&mut app);
     assert_eq!(app.focus, Focus::Changes);
-    let before = rows(&app);
-    press(&mut app, KeyCode::Delete);
-    assert!(
-        app.dialog.is_none(),
-        "no hidden explorer row asked to trash"
+    assert_eq!(app.active, tab);
+    assert!(!changes::diff_active(&app));
+    assert_eq!(
+        app.changes.diff.as_ref().unwrap().change.label(),
+        "a.txt",
+        "filled in the background"
     );
-    assert_eq!(rows(&app), before);
+    // `k` keeps the row the cursor is on, never the diff's file.
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(rows(&app), ["M a.txt", "M c.txt"]);
+    // Asked from the editor, then the list took the keys and moved: the answer stays behind.
+    app.focus = Focus::Editor;
+    select(&mut app, "a.txt");
+    app.run_command("changes.open", CmdArgs::None);
+    app.focus = Focus::Changes;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected_label(&app).as_deref(), Some("c.txt"));
+    settle(&mut app);
+    assert_eq!(app.focus, Focus::Changes);
+    assert_eq!(app.active, tab);
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(rows(&app), ["M a.txt"]);
+}
+
+#[test]
+fn diff_answer_during_an_ime_composition_stays_in_the_background() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    app.open_path(&f.dir.join("c.txt")).unwrap();
+    app.focus = Focus::Editor;
+    let tab = app.active;
+    select(&mut app, "a.txt");
+    // As from the palette: the keys stay in the editor; then an input method starts a word,
+    // which reaches the app as no key until it is committed.
+    app.run_command("changes.open", CmdArgs::None);
+    app.ime_input(true);
+    settle(&mut app);
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.active, tab);
+    assert!(!changes::diff_active(&app));
+    // The committed word arrives as keys: they go to the file, not to Keep or Revert.
+    app.ime_input(false);
+    stray_keys_keep_and_revert_nothing(&mut app);
+    assert_eq!(app.active, tab);
+    // A composition still open when the diff is asked (a click on a row): it stays behind too.
+    app.ime_input(true);
+    ask_diff(&mut app, "b.txt");
+    settle(&mut app);
+    assert_eq!(app.focus, Focus::Changes);
+    assert_eq!(app.active, tab);
+    assert!(!changes::diff_active(&app));
 }
 
 #[test]

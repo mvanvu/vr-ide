@@ -25,6 +25,15 @@ use crate::ui::dialog::{DialogWidget, Outcome};
 use crate::ui::layout::AppLayout;
 use crate::workspace::{Root, Workspace};
 
+/// Where the keys go at one moment: the focused part, the active tab and the count of inputs
+/// handled so far. Equal at two moments: the user did nothing in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeysAt {
+    focus: Focus,
+    active: usize,
+    inputs: u64,
+}
+
 /// Which part of the screen receives keys. A dialog is modal and takes every key while
 /// open, whatever the focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +270,9 @@ pub struct App {
     /// Keys, pastes and mouse presses handled so far: tells whether the user did anything
     /// between two moments.
     pub(crate) input_count: u64,
+    /// An input method holds a composition (window frontend): the keys typed for it reach the
+    /// app only once it is committed.
+    pub(crate) composing: bool,
     /// Syntax highlighting of the open documents (M4).
     pub syntax: crate::syntax::Syntax,
     /// Resource monitor of the welcome screen; samples only while that screen is shown.
@@ -423,6 +435,7 @@ impl App {
             search: Default::default(),
             explorer_space_pending: false,
             input_count: 0,
+            composing: false,
             syntax: crate::syntax::Syntax::new(crate::syntax::builtin_registry()),
             monitor: Default::default(),
             recent: Vec::new(),
@@ -1614,6 +1627,29 @@ impl App {
         key.kind == KeyEventKind::Repeat
             || within(self.modal_since, self.enter_settle)
             || within(self.last_enter, self.enter_repeat_gap)
+    }
+
+    /// An input method composed or committed text (window frontend); `composing`: a
+    /// composition is open now.
+    pub fn ime_input(&mut self, composing: bool) {
+        self.input_count += 1;
+        self.composing = composing;
+        self.dirty = true;
+    }
+
+    /// Where the keys go now; see [`KeysAt`].
+    pub(crate) fn keys_at(&self) -> KeysAt {
+        KeysAt {
+            focus: self.focus,
+            active: self.active,
+            inputs: self.input_count,
+        }
+    }
+
+    /// The keys are still where they were at `then`: nothing typed, composed or clicked since,
+    /// and no composition open.
+    pub(crate) fn keys_unmoved(&self, then: KeysAt) -> bool {
+        !self.composing && self.keys_at() == then
     }
 
     /// Time of the event being handled.

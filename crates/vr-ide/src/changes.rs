@@ -19,7 +19,7 @@ use vr_core::{DocError, Document};
 use vr_fs::{FsOpError, NodeKind, PlaceFs, PlaceSave, Seen};
 use vr_git::{DiffKind, FileStatus, HeadKind, Repo, StatusEntry};
 
-use crate::app::{App, Focus};
+use crate::app::{App, Focus, KeysAt};
 use crate::commands::dialog::DialogAction;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::ui::safe_text::sanitize;
@@ -237,25 +237,6 @@ struct RevertAnswer {
 /// right before a server delete (`before_delete`).
 #[cfg(test)]
 pub(crate) type BeforeWrite = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
-
-/// Where the keys go at one moment: the focused part, the active tab and the count of inputs
-/// handled so far. Equal at two moments: the user did nothing in between.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct KeysAt {
-    focus: Focus,
-    active: usize,
-    inputs: u64,
-}
-
-impl KeysAt {
-    fn now(app: &App) -> Self {
-        Self {
-            focus: app.focus,
-            active: app.active,
-            inputs: app.input_count,
-        }
-    }
-}
 
 /// The state of the CHANGES list and its diff tab.
 #[derive(Default)]
@@ -634,7 +615,7 @@ fn open_diff(app: &mut App, change: Change) {
     let buffer = find_tab(app, change.place, &change.abs())
         .filter(|&i| app.docs[i].is_modified())
         .and_then(|i| app.docs[i].to_bytes().ok());
-    let from = KeysAt::now(app);
+    let from = app.keys_at();
     let view = &mut app.changes;
     view.diff_from = Some(from);
     view.diff_asked += 1;
@@ -787,16 +768,19 @@ fn poll_diff(app: &mut App) {
 }
 
 /// The answer of the diff asked may bring its tab forward with the keys: nothing modal is
-/// open, and the keys are in the list or the diff tab, or still where they were when the diff
-/// was asked with no input since. Anywhere else (the terminal, the palette, a dialog, another
-/// tab) a key meant for that place would reach the diff tab's Keep or Revert.
+/// open, and the keys are in the diff tab, or still where they were when the diff was asked
+/// with no input since and no composition open. Anywhere else (the terminal, the palette, a
+/// dialog, another tab, the list with its cursor moved off the asked row, an input method
+/// composing a word) a key meant for that place would reach the diff tab's Keep or Revert.
 fn may_take_keys(app: &App) -> bool {
     if app.modal_open() {
         return false;
     }
-    (app.focus == Focus::Changes && app.changes.shown)
-        || diff_active(app)
-        || app.changes.diff_from == Some(KeysAt::now(app))
+    diff_active(app)
+        || app
+            .changes
+            .diff_from
+            .is_some_and(|from| app.keys_unmoved(from))
 }
 
 /// The diff tab's name as the tab strip shows it: `± <file name>`.

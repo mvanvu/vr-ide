@@ -671,3 +671,17 @@ fn the_window_gets_a_pointer_shape_only_when_it_changes() {
     step(&mut w, &mut t, &mut ops);
     assert_eq!(ops.pointers.len(), first, "nothing new without a change");
 }
+
+/// An input method's composing and committing counts as input, and the app knows while a
+/// composition is open (its keys reach the app only once committed).
+#[test]
+fn ime_activity_counts_as_input() {
+    let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
+    let before = app.input_count;
+    WindowApp::new(&mut app).ime_input(true);
+    assert_eq!(app.input_count, before + 1);
+    assert!(app.composing);
+    WindowApp::new(&mut app).ime_input(false);
+    assert_eq!(app.input_count, before + 2);
+    assert!(!app.composing);
+}

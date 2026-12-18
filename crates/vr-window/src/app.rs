@@ -15,7 +15,7 @@ use crossterm::event::Event;
 use ratatui::Terminal;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Window, WindowId};
@@ -128,6 +128,12 @@ pub trait WindowHandler {
     /// Presenting failed or the display went away after the start; the runner stops after this
     /// call and [`run`] returns `Ok`, so the app ends the session itself.
     fn failed(&mut self, error: String);
+    /// The input method composed, committed or dropped text, before the next [`step`]
+    /// (`composing`: a composition is open now). The keys typed for a composition reach the
+    /// app only once committed, so this is how it learns the user is typing meanwhile.
+    ///
+    /// [`step`]: WindowHandler::step
+    fn ime_input(&mut self, _composing: bool) {}
 }
 
 /// Opens the window and runs until a step quits (or presenting or the display fails). Returns
@@ -428,6 +434,7 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                         live.window.set_ime_allowed(false);
                         live.window.set_ime_allowed(true);
                         live.control.ime.reset();
+                        self.handler.ime_input(false);
                     }
                 }
                 live.blink.reset(Instant::now());
@@ -448,7 +455,12 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                 is_synthetic: true, ..
             } => {}
             WindowEvent::KeyboardInput { event, .. } => {
+                // While composing, the key goes to the input method, not to the app.
+                let held = live.ime.is_composing();
                 let keys = live.ime.key(&KeyInput::from(&event), live.mods);
+                if held {
+                    self.handler.ime_input(live.ime.is_composing());
+                }
                 live.events.extend(keys.into_iter().map(Event::Key));
                 if live.ime.take_cancel_request() {
                     // Esc dropped the composition: the IME must forget it too.
@@ -460,6 +472,9 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
             }
             WindowEvent::Ime(ime) => {
                 let keys = live.ime.ime(&ime);
+                if !matches!(ime, Ime::Enabled) {
+                    self.handler.ime_input(live.ime.is_composing());
+                }
                 live.events.extend(keys.into_iter().map(Event::Key));
                 live.blink.reset(Instant::now());
             }

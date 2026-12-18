@@ -458,6 +458,10 @@ impl WindowHandler for WindowApp<'_> {
             self.result = Err(anyhow::anyhow!(error));
         }
     }
+
+    fn ime_input(&mut self, composing: bool) {
+        self.app.ime_input(composing);
+    }
 }
 
 /// How a window run ended.

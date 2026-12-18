@@ -17,7 +17,7 @@ use vr_fs::{LocalFs, Node, NodeKind, PlaceFs, PlaceKind, Tree, WorkspaceFs};
 use super::dialog::{DialogAction, reopen_with_error};
 use super::explorer_ssh::{SshRequest, SshRowKind, SshView};
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
-use crate::app::{App, Focus};
+use crate::app::{App, Focus, KeysAt};
 use crate::places::PlaceId;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget, PromptDialog};
 
@@ -1817,10 +1817,15 @@ fn focus(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 fn show_and_focus(app: &mut App) {
+    take_side_column(app);
+    app.focus = Focus::Explorer;
+}
+
+/// Shows the explorer in the side column, in place of the CHANGES list (D-UX4-16).
+fn take_side_column(app: &mut App) {
     app.explorer.visible = true;
     app.changes.shown = false;
     ensure_loaded(app);
-    app.focus = Focus::Explorer;
     app.dirty = true;
 }
 
@@ -3044,6 +3049,7 @@ pub fn answer_new_at(
     // On a place job (D93).
     let p = path.clone();
     let what = op_job(app, place);
+    let from = app.keys_at();
     crate::place_jobs::run_paths(
         app,
         place,
@@ -3061,7 +3067,7 @@ pub fn answer_new_at(
                 let msg = describe(app, &e);
                 reopen_with_error(app, widget, action, msg);
             }
-            Ok(()) => created(app, place, &dir, &path, folder),
+            Ok(()) => created(app, place, &dir, &path, folder, from),
         },
     );
 }
@@ -3078,13 +3084,20 @@ fn op_job(app: &App, place: PlaceId) -> String {
 }
 
 /// After a new entry was made on `place`: shown and selected; a new file opens (through its
-/// place).
-fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool) {
+/// place). A new folder brings the explorer back in the side column (D-UX4-16) and gives it
+/// the keys only while they are still where they were at `from`, when the name was answered.
+fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool, from: KeysAt) {
     let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
+    if folder {
+        take_side_column(app);
+    }
     expand_in(app, place, &dir);
     select_path(app, place, &path);
     if folder {
-        app.focus = side_focus(app);
+        // The keys stay in the side column when the list there gave its place to the explorer.
+        if app.keys_unmoved(from) || app.focus == Focus::Changes {
+            app.focus = Focus::Explorer;
+        }
     } else if place.is_local() {
         match app.open_path(&path) {
             Ok(()) => app.focus = Focus::Editor,
@@ -4532,15 +4545,6 @@ fn toggle_hidden(app: &mut App, _: CmdArgs) -> CmdResult {
         app.t("explorer.hidden_hidden")
     });
     Ok(())
-}
-
-/// The part the side column draws: the CHANGES list while it is shown, else the explorer.
-fn side_focus(app: &App) -> Focus {
-    if app.changes.shown {
-        Focus::Changes
-    } else {
-        Focus::Explorer
-    }
 }
 
 /// Editor → side column (when shown: the explorer or the CHANGES list in its place) →
