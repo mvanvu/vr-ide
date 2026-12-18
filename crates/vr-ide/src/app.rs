@@ -184,6 +184,11 @@ pub struct App {
     /// Counts every closed tab, like `tab_switches` for a late answer to compare.
     pub tab_closes: u64,
     pub focus: Focus,
+    /// The part whose keys went to a drawn part because the window gave it no cells, and the
+    /// part they went to ([`App::part_drawn`]): the first gets them back once it is drawn again.
+    pub(crate) unseen_focus: Option<(Focus, Focus)>,
+    /// The window of the last frame; `None` before the first frame.
+    pub frame_area: Option<ratatui::layout::Rect>,
     pub notices: VecDeque<Notice>,
     pub keymap: Keymap,
     pub settings: Settings,
@@ -394,6 +399,8 @@ impl App {
             tab_switches: 0,
             tab_closes: 0,
             focus: Focus::Editor,
+            unseen_focus: None,
+            frame_area: None,
             notices: VecDeque::new(),
             keymap,
             settings_file: settings.clone(),
@@ -1261,6 +1268,7 @@ impl App {
 
     /// Drops expired info notices and runs a find rescan whose typing pause is over.
     pub fn tick(&mut self, now: Instant) {
+        self.restore_unseen_focus();
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
         crate::ssh_conn::tick(self, now);
@@ -1461,6 +1469,8 @@ impl App {
             self.warn(self.tf("app.unknown_command", &[("name", &format!("{name:?}"))]));
             return false;
         };
+        // A command may choose where the keys go, also the part that has them.
+        self.unseen_focus = None;
         // The command guard (SEC-R8): one table decides what a remote window may run.
         if !self.place_allows(crate::place_table::command(name)) {
             self.dirty = true;
@@ -1516,6 +1526,9 @@ impl App {
             self.last_enter = Some(now);
         }
         if self.modal_open() && enter_ignored {
+            return;
+        }
+        if !self.input_to_drawn_part() {
             return;
         }
         if self.dialog.is_some() {
@@ -1617,6 +1630,115 @@ impl App {
         }
     }
 
+    /// The part `focus` names has cells in the window. Judged from the last frame's window
+    /// size and the parts shown now, so a part that a key showed or hid before the next frame
+    /// (keys handled in one batch) counts as that frame will draw it. Before the first frame
+    /// nothing is known and every part counts as drawn. In a window with no cells nothing is.
+    pub(crate) fn part_drawn(&self, focus: Focus) -> bool {
+        let Some(area) = self.frame_area else {
+            return true;
+        };
+        if area.is_empty() {
+            return false;
+        }
+        // The terminal that has the keys fills a window of two rows or more (the renderer's
+        // condition); one row lays out the IDE as usual.
+        if area.height >= 2 && commands::terminal::full_screen(self) {
+            return true;
+        }
+        let l = &self.layout;
+        // A full-screen frame lays out only a terminal and the status row: the frame after it
+        // lays out the IDE again, with an editor area.
+        let full_frame = l.status.height > 0 && l.tabs.height == 0;
+        match focus {
+            // The palette draws over the window; `terminal::handle_key` keeps the keys off a
+            // panel that is hidden or covered.
+            Focus::Palette | Focus::Terminal => true,
+            // A window of three rows or more has a side column; a shorter one is all editor area.
+            Focus::Explorer | Focus::Changes => {
+                area.height >= 3 && crate::ui::layout::explorer_width(area.width) > 0
+            }
+            // Only the terminal panel takes all of the editor area's rows.
+            Focus::Editor => full_frame || !l.editor.is_empty() || !self.terminal.visible,
+            // The find box's fields leave the editor column at least one row.
+            Focus::FindBar | Focus::Search => {
+                let below = if l.terminal_sep.width == 0 {
+                    l.terminal_top.height + l.terminal.height
+                } else {
+                    0
+                };
+                full_frame || l.find_bar.height + l.editor.height + below >= 2
+            }
+        }
+    }
+
+    /// Keys and pastes never act on a part the window gives no cells: a drawn part takes them
+    /// ([`App::stand_in`]), else they are dropped (dialogs and the palette are not drawn then
+    /// either). False when the input is dropped.
+    fn input_to_drawn_part(&mut self) -> bool {
+        self.restore_unseen_focus();
+        if self.part_drawn(self.focus) {
+            return true;
+        }
+        let Some(to) = self.stand_in() else {
+            return false;
+        };
+        let was = self.unseen_focus.map_or(self.focus, |(was, _)| was);
+        self.unseen_focus = Some((was, to));
+        self.focus = to;
+        true
+    }
+
+    /// The drawn part that takes the keys of a part with no cells: the editor area, else the
+    /// terminal panel that took its cells, else the side column; `None` when none is drawn.
+    fn stand_in(&self) -> Option<Focus> {
+        if self.part_drawn(Focus::Editor) {
+            return Some(Focus::Editor);
+        }
+        if !self.part_drawn(Focus::Terminal) {
+            return None;
+        }
+        if self.terminal.visible && !self.terminal.tabs.is_empty() {
+            return Some(Focus::Terminal);
+        }
+        let side = if self.changes.shown {
+            Focus::Changes
+        } else if self.explorer.visible {
+            Focus::Explorer
+        } else {
+            return None;
+        };
+        self.part_drawn(side).then_some(side)
+    }
+
+    /// The part is shown (open, visible) whatever room the window gives it.
+    fn part_shown(&self, focus: Focus) -> bool {
+        match focus {
+            Focus::Editor => true,
+            Focus::Palette => self.palette.is_some(),
+            Focus::Explorer => self.explorer.visible && !self.changes.shown,
+            Focus::Changes => self.changes.shown,
+            Focus::FindBar => self.find.open,
+            Focus::Search => self.search.visible,
+            Focus::Terminal => self.terminal.visible && !self.terminal.tabs.is_empty(),
+        }
+    }
+
+    /// The first part of [`App::unseen_focus`] gets the keys once it is drawn, while the
+    /// second still has them and the first is shown; in any other case the pair is cleared.
+    fn restore_unseen_focus(&mut self) {
+        let Some((was, to)) = self.unseen_focus else {
+            return;
+        };
+        if self.focus != to || !self.part_shown(was) {
+            self.unseen_focus = None;
+        } else if self.part_drawn(was) {
+            self.focus = was;
+            self.unseen_focus = None;
+            self.dirty = true;
+        }
+    }
+
     /// A dialog, the folder picker, the palette, a right-click menu or the SSH form is open and
     /// takes the keys before the part that has the focus.
     pub(crate) fn modal_open(&self) -> bool {
@@ -1672,6 +1794,9 @@ impl App {
         self.input_count += 1;
         self.dirty = true;
         self.explorer_space_pending = false;
+        if !self.input_to_drawn_part() {
+            return;
+        }
         if let Some(d) = &mut self.dialog {
             d.widget.handle_paste(text);
             return;
@@ -1726,6 +1851,8 @@ impl App {
     fn route_mouse(&mut self, ev: MouseEvent) {
         if matches!(ev.kind, MouseEventKind::Down(_)) {
             self.input_count += 1;
+            // A press is the user's choice of where the keys go.
+            self.unseen_focus = None;
         }
         // A link stays underlined only while ctrl moves over it (the views set it again); the
         // link hook compares a ctrl+press with what the last frame showed.

@@ -42,6 +42,7 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
 /// without the welcome screen (a file open, the full-screen terminal, no
 /// room for the editor) leaves none.
 fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
+    app.frame_area = Some(frame.area());
     app.welcome_hits.clear();
     app.cards.clear();
     app.popups.clear();
