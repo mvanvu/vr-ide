@@ -6384,3 +6384,23 @@ QC_PASS X3
 ### Re-check QP1 (commit ebe70b7f)
 Rebuilt, one shot in auto mode (qa-artifacts/X3/shots/auto2-2-explorer-focus.png, z2b.png). Gap between glyph and name is now about 9 px; names did not move (same x as before); glyphs crisp, unclipped, centred in the two-cell slot, vertically within about 1-2 px of centre (slightly high). Recognisable: python, lock, gear, shell `$`, zip, markdown. Trade-off: glyphs are now about 9 px wide (half the earlier size), so finer ones (Dockerfile, rust, json) are small. Not blocking.
 QC_PASS X3
+
+## FR-1 — QC_PASS (build 462c4b01, debug window binary, Xvfb 1200x760 ~143 cols / 330 high for the terminal case)
+Driver: qa-artifacts/FR-1/qc/win.sh (xdotool + ImageMagick); shots in qa-artifacts/FR-1/qc/shots (fr1-*.png, zoomed z-*.png).
+| Case | Result | Evidence |
+|---|---|---|
+| Go-to-file popup (ctrl+p) across explorer/editor gap | pass | z-goto.png: popup bg continuous over gap column, no line, no window-colour corner; closed == pre shot, diff 0 px |
+| Explorer right-click menu reaching past explorer edge | pass | z-menu.png clean; closed vs pre: 0 px |
+| Delete confirm dialog | pass | fr1-3-delete-dialog.png; closed vs pre: 0 px |
+| Folder picker (Add Workspace, crosses gap, tall) | pass | z-picker.png clean; closed diff 12k px only in explorer selection row (selection moved by the "+" click, not popup area) |
+| Bottom terminal: explorer menu crossing both the vertical gap and the editor/terminal gap row | pass | z-tmenu.png clean interior; closed vs pre: 0 px |
+| Go-to-file with terminal open | pass | closed vs pre: 0 px |
+| Panels outside popups keep rounded cards | pass | all shots: card corners/borders present around popups |
+| F1 palette | not-run | xdotool F1 does not reach the window in Xvfb (also on the unchanged flow); same renderer family as go-to-file |
+| Master c79b7d4c baseline | not-run | master build blocked by io gate in run-heavy.sh; worktree removed |
+### Rule check
+| Rule | Result | Evidence |
+|---|---|---|
+| REAL (cards keep look outside popups) | pass | shots show rounded cards around every popup |
+| BASE-50 / BASE-54 | pass | no project-tree edits; all output under qa-artifacts/FR-1/qc |
+| BASE-46 | pass | all runs on 462c4b01 |
