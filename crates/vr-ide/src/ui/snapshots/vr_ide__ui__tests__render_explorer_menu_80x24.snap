@@ -1,18 +1,19 @@
 ---
 source: crates/vr-ide/src/ui/mod.rs
+assertion_line: 579
 expression: t.backend()
 ---
 "▾ shop               OrderController.php x                                      "
 "│ ▾ src               1 <?php                                                   "
 "│ │ ▾ Controller      2                                                         "
-"│ │ │   OrderContr…   3 class OrderController                                   "
-"│ │ │   UserContro…   4 {                                                       "
+"│ │ │ ● OrderContr…   3 class OrderController                                   "
+"│ │ │ ● UserContro…   4 {                                                       "
 "│ │ ▸ Entity          5 }                                                       "
 "│ ▸ tests             6                                                         "
 "│ ▸ vendor                                                                      "
-"│   .gitignore                                                                  "
-"│   composer.json                                                               "
-"│   ┌──────────────────┐                                                        "
+"│ ● .gitignore                                                                  "
+"│ ● composer.json                                                               "
+"│ ● ┌──────────────────┐                                                        "
 "    │ New…      ctrl+n │                                                        "
 "    │ Rename…       f2 │                                                        "
 "    │ Copy      ctrl+c │                                                        "

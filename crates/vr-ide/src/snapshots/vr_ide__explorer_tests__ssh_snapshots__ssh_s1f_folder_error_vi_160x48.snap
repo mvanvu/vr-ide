@@ -1,16 +1,17 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
+assertion_line: 3617
 expression: term.backend()
 ---
 "KHÔNG GIAN LÀM VIỆC                  +   a.rs x                                                                                                                 "
 "▾ w                                       1 src/a.rs                                                                                                            "
 "│ ▸ src                                                                                                                                                         "
-"│   local-only.txt                                                                                                                                              "
+"│ ● local-only.txt                                                                                                                                              "
 "SSH                                  +                                                                                                                          "
 "▾ ● web-prod  deploy@host.example                                                                                                                               "
 "│ ▾ src                                                                                                                                                         "
 "│ │ ! không đọc được: permission denied                                                                                                                         "
-"│   server-only.txt                                                                                                                                             "
+"│ ● server-only.txt                                                                                                                                             "
 "                                                                                                                                                                "
 "                                                                                                                                                                "
 "                                                                                                                                                                "

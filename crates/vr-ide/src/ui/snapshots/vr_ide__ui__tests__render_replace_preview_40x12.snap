@@ -1,10 +1,11 @@
 ---
 source: crates/vr-ide/src/ui/mod.rs
+assertion_line: 183
 expression: t.backend()
 ---
 "▾ shop           README.md x            "
 "│ ▸ src          P  total               "
-"│   README.md   R sum                   "
+"│ ● README.md   R sum                   "
 "                Space toggles, Enter    "
 "                replaces                "
 "                [x] README.md          1"

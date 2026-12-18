@@ -2,16 +2,20 @@
 //! root is a top-level row (W-2; a missing one is marked), under the WORKSPACES header when
 //! the sections are drawn; a blank gap column on the right sets the panel apart from the editor.
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use vr_fs::{NodeKind, SymlinkTarget};
 
+use super::explorer_icon;
 use crate::app::{App, Focus};
 use crate::commands::explorer::{Explorer, Row};
 use crate::commands::explorer_ssh::{self as es, SshRowKind};
 use crate::git::RowGit;
+
+/// Cells an icon glyph is drawn across.
+const ICON_CELLS: std::num::NonZeroU16 = std::num::NonZeroU16::new(2).unwrap();
 use crate::i18n::Lang;
 use crate::ssh_conn::model::ConnState;
 use crate::theme::{ExplorerKind, Theme};
@@ -41,6 +45,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     // Fetched before the explorer is borrowed for the rows.
     let reading = app.t("rexplorer.reading");
     let lang = app.lang();
+    let glyphs = match app.settings.explorer_icons {
+        vr_config::ExplorerIcons::Glyphs => true,
+        vr_config::ExplorerIcons::Dots => false,
+        vr_config::ExplorerIcons::Auto => crate::theme::ColorDepth::in_window(),
+    };
     let ex = &mut app.explorer;
     let height = usize::from(area.height).max(1);
     // Keep the cursor visible, unless the wheel moved the view away from it.
@@ -91,7 +100,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         let mut style = if ex.cursor == i && focused {
             theme.list_selected
         } else if ex.cursor == i || ex.is_selected(row) {
-            theme.selection
+            if focused {
+                theme.selection
+            } else {
+                theme.list_idle
+            }
         } else {
             theme.text
         };
@@ -170,6 +183,33 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             };
             let x = area.x + inner - (BADGE_CELLS as u16 - 1);
             buf.set_string(x, y, glyph.to_string(), tone);
+        }
+        // A file gets its icon in the two cells a folder keeps for its chevron, so names stay
+        // aligned and the badge column does not move.
+        if icon(row, false) == "  " && !row.reading && !row.missing && !row.expandable() {
+            let x = INDENT * row.depth;
+            if x + 1 < usize::from(inner) {
+                let name = row.name();
+                let kind = kind_of(&name, false);
+                let tone = if row.ignored {
+                    theme.dim.fg
+                } else {
+                    Some(theme.explorer_icon(kind))
+                };
+                let tone = tone.unwrap_or_default();
+                let symbol = if glyphs {
+                    explorer_icon::glyph_of(&name)
+                } else {
+                    explorer_icon::DOT
+                };
+                let cell = &mut buf[(area.x + x as u16, y)];
+                cell.set_char(symbol).set_style(base.fg(tone));
+                if glyphs {
+                    cell.set_diff_option(CellDiffOption::ForcedWidth(
+                        ICON_CELLS,
+                    ));
+                }
+            }
         }
         // Folders are told apart by their glyph, drawn in the dim tone.
         if row.expandable() && !(ex.cursor == i && focused) {

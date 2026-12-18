@@ -15,6 +15,9 @@ explorer_compact_folders = true
 # Explorer opens the folders of the active file and selects it when you switch files, like VS Code.
 # Files under node_modules, bower_components or a gitignored folder are left alone.
 explorer_auto_reveal = true
+# Explorer icon before a file name: "auto" (a file-type glyph in the window, a coloured dot with
+# --tui), "glyphs" (a glyph everywhere; needs a Nerd Font in the terminal) or "dots".
+explorer_icons = "auto"
 # Syntax highlighting is switched off for files larger than this (10 MiB).
 max_highlight_bytes = 10485760
 # Terminal scrollback lines (M5).

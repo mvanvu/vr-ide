@@ -43,6 +43,8 @@ pub struct Theme {
     pub button_selected: Style,
     /// Selected palette row.
     pub list_selected: Style,
+    /// The same row while its list has not the focus: neutral grey.
+    pub list_idle: Style,
     /// Other matches of the find bar in the editor (the current one is selected).
     pub find_match: Style,
     /// Other occurrences of the word under the cursor: a background only, quieter than a find match.
@@ -80,6 +82,10 @@ pub struct Theme {
     pub git_name_error: Style,
     /// Colour of an explorer name by kind; read through [`Theme::explorer`].
     explorer_kinds: explorer::Table,
+    /// Colour of the icon before an explorer file name by kind; read through
+    /// [`Theme::explorer_icon`]. Each holds 3:1 on the panel, the editor and every selected-row
+    /// background.
+    explorer_icons: [Color; ExplorerKind::ALL.len()],
     /// Colours of programs in the integrated terminal; read through [`Theme::ansi_palette`].
     ansi: Option<AnsiPalette>,
     /// Default colours of the terminal panel (AC-10): the theme's own background, text and
@@ -122,6 +128,11 @@ impl Theme {
     /// Style of an explorer name of this kind (AC-F5): foreground only.
     pub fn explorer(&self, kind: ExplorerKind) -> Style {
         self.explorer_kinds[kind as usize]
+    }
+
+    /// Colour of the icon before the name of an explorer file of this kind.
+    pub fn explorer_icon(&self, kind: ExplorerKind) -> Color {
+        self.explorer_icons[kind as usize]
     }
 }
 
@@ -170,6 +181,11 @@ impl DepthSource {
             .get_or_init(|| ColorDepth::from_colorterm(colorterm().as_deref()))
     }
 
+    /// Whether the native window is drawing now.
+    pub fn in_window(&self) -> bool {
+        self.window.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// `true` while the native window draws; `false` when the app moves to the terminal.
     pub fn use_window(&self, window: bool) {
         self.window
@@ -188,6 +204,11 @@ impl ColorDepth {
     /// The native window draws any colour, whatever `COLORTERM` the launcher had.
     pub fn use_true_color() {
         DEPTH.use_window(true);
+    }
+
+    /// Whether the native window is drawing (not the terminal UI).
+    pub fn in_window() -> bool {
+        DEPTH.in_window()
     }
 
     /// The window did not start: the terminal UI draws in the terminal's own depth.
@@ -481,6 +502,7 @@ mod tests {
             ("text/find_match", bg(t.find_match)),
             ("text/word_match", bg(t.word_match)),
             ("text/list_selected", bg(t.list_selected)),
+            ("text/list_idle", bg(t.list_idle)),
             ("text/explorer_panel", t.panel_bg),
             ("text/popup", bg(t.popup)),
             ("text/bar", bg(t.status)),
@@ -550,6 +572,7 @@ mod tests {
             ("dim/editor", editor),
             ("dim/selection", bg(t.selection)),
             ("dim/list_selected", bg(t.list_selected)),
+            ("dim/list_idle", bg(t.list_idle)),
             ("dim/popup", bg(t.popup)),
             ("dim/status", bg(t.status)),
             ("dim/tab_bar", bg(t.tab_bar)),
@@ -667,6 +690,37 @@ mod tests {
                 assert!(ratio(f, bg) >= floor, "{depth:?} {name} on the explorer");
                 assert!(ratio(f, sel) >= 3.0, "{depth:?} {name} on the selection");
             }
+        }
+    }
+
+    /// Icon tones are marks (3:1) on the panel, the editor and every selected-row background:
+    /// the accent of a focused list and the grey of an idle one.
+    #[test]
+    fn explorer_icon_tones_hold_3_to_1_on_every_row_background() {
+        for depth in BOTH {
+            let t = Theme::with_depth(depth);
+            let surfaces = [
+                ("panel", t.panel_bg),
+                ("editor", t.text.bg.unwrap()),
+                ("selection", t.selection.bg.unwrap()),
+                ("accent", t.list_selected.bg.unwrap()),
+                ("grey", t.list_idle.bg.unwrap()),
+            ];
+            for k in ExplorerKind::ALL {
+                let tone = t.explorer_icon(k);
+                for (name, bg) in surfaces {
+                    assert!(
+                        ratio(tone, bg) >= 3.0,
+                        "{depth:?} {k:?} on {name}: {:.2}",
+                        ratio(tone, bg)
+                    );
+                }
+            }
+            let hues: std::collections::HashSet<_> = ExplorerKind::ALL
+                .iter()
+                .map(|k| format!("{:?}", t.explorer_icon(*k)))
+                .collect();
+            assert!(hues.len() >= 6, "{depth:?}: {} tones", hues.len());
         }
     }
 

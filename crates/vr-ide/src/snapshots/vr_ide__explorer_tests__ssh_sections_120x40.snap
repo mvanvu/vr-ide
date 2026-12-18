@@ -1,14 +1,15 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
+assertion_line: 2419
 expression: term.backend()
 ---
 "▾ w                            a.rs x                                                                                   "
 "│ ▸ src                         1 src/a.rs                                                                              "
-"│   local-only.txt                                                                                                      "
+"│ ● local-only.txt                                                                                                      "
 "▾ w                                                                                                                     "
 "│ ▾ src                                                                                                                 "
-"│ │   b.rs                                                                                                              "
-"│   server-only.txt                                                                                                     "
+"│ │ ● b.rs                                                                                                              "
+"│ ● server-only.txt                                                                                                     "
 "✗ old-release (missing)                                                                                                 "
 "                                                                                                                        "
 "                                                                                                                        "

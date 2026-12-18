@@ -1,10 +1,11 @@
 ---
 source: crates/vr-ide/src/terminal_full_tests.rs
+assertion_line: 449
 expression: t.backend()
 ---
 "KHÔNG GIAN LÀM VIỆC                  +   main.rs x  >_ customer-portal… x  >_ customer-portal… (2) x                                                            "
 "▾ project-a                             deploy@app-01:/srv/project-a$ ls                                                                                        "
-"│   main.rs                             app  docker-compose.yml  logs                                                                                           "
+"│ ● main.rs                             app  docker-compose.yml  logs                                                                                           "
 "SSH                                  +  deploy@app-01:/srv/project-a$                                                                                           "
 "▸ ● customer-portal-production                                                                                                                                  "
 "                                                                                                                                                                "

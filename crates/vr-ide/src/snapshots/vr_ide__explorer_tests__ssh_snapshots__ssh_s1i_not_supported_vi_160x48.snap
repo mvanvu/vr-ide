@@ -5,7 +5,7 @@ expression: term.backend()
 "KHÔNG GIAN LÀM VIỆC                  +   a.rs x                                                                                                                 "
 "▾ w                                       1 src/a.rs                                                                                                            "
 "│ ▸ src                                                                                                                                                         "
-"│   local-only.txt                                                                                                                                              "
+"│ ● local-only.txt                                                                                                                                              "
 "SSH                                  +                                                                                                                          "
 "▸ ! c1-no  deploy@host.example                                                                                                                                  "
 "  máy chủ không hỗ trợ · Chi tiết                                                                                                                               "

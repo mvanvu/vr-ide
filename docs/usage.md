@@ -87,6 +87,8 @@ All keys are in [keymap.md](keymap.md); the palette (`F1`) lists them too. The m
 | Fold every folder in the explorer | `ctrl+left` |
 | Rename / delete (to the system trash) | `f2` / `delete` |
 
+The explorer marks each file with a small coloured icon by type. The selected row is blue while the explorer has the keys and grey otherwise. `explorer_icons` in `settings.toml` changes the icons.
+
 Closing a tab with unsaved changes asks Save, Discard or Cancel. Discard keeps a copy in the [recovery folder](troubleshooting.md#recovery). Explorer copy, move and rename never overwrite. A right click in the explorer opens a menu; folders also have **Search in Folder** and **Replace in Folder**.
 
 ## Find and replace

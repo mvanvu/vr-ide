@@ -1,10 +1,11 @@
 ---
 source: crates/vr-ide/src/ui/mod.rs
+assertion_line: 183
 expression: t.backend()
 ---
 "▾ shop                         README.md x                                                                              "
 "│ ▸ src                        Project  total                                             Space toggles, Enter replaces "
-"│   README.md                 Replace sum                                                                  enter preview"
+"│ ● README.md                 Replace sum                                                                  enter preview"
 "                              [x] README.md                                                                            1"
 "                                -2 Order total in cents.                                                                "
 "                                +2 Order sum in cents.                                                                  "
