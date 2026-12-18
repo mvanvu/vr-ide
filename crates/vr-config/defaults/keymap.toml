@@ -127,6 +127,9 @@
 # is Go to File in that folder (built in like the editor's, not a binding; one space does nothing).
 "ctrl+shift+s" = "explorer.search_folder"
 "ctrl+shift+r" = "explorer.replace_folder"
+# Folds every open folder; again folds the workspace folders and connections too (VS Code's
+# list collapse key).
+"ctrl+left" = "explorer.collapse_all"
 
 [palette]
 # Up/down/enter/escape in the palette are built in.

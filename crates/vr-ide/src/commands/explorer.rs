@@ -43,6 +43,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: reveal,
     },
     CommandSpec {
+        name: "explorer.collapse_all",
+        title: "Explorer: Collapse Folders in Explorer",
+        run: collapse_all,
+    },
+    CommandSpec {
         name: "explorer.new",
         title: "Explorer: New File or Folder",
         run: new_entry,
@@ -152,7 +157,15 @@ pub struct Row {
     /// The row's kind in its section; also set on a connected connection's row, which
     /// is its start folder's root (`header` is false there).
     pub ssh: Option<SshRowKind>,
+    /// A compact row (setting `explorer_compact_folders`): the first folder of a chain of
+    /// folders that each hold only the next one, drawn as one row `a/b/c`. `path` is the last
+    /// folder of the chain, which the row's commands act on.
+    pub compact: Option<PathBuf>,
 }
+
+/// Longest chain of single-child folders read ahead when one is opened (a guard against a
+/// folder tree that never ends).
+const MAX_CHAIN: usize = 64;
 
 /// A workspace root as the explorer shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +195,35 @@ impl Row {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// The name as drawn: a compact row's folders joined by `/` from its first one.
+    pub fn shown_name(&self) -> String {
+        let Some(head) = &self.compact else {
+            return self.name();
+        };
+        let base = head.parent().unwrap_or(head);
+        self.path
+            .strip_prefix(base)
+            .unwrap_or(&self.path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// The first folder this row stands for: the head of a compact row, else its own path.
+    pub fn first_path(&self) -> &Path {
+        self.compact.as_deref().unwrap_or(&self.path)
+    }
+
+    /// `p` is shown by this row: its own path, or a folder of its compact chain.
+    pub fn stands_for(&self, p: &Path) -> bool {
+        self.path == p
+            || self
+                .compact
+                .as_ref()
+                .is_some_and(|h| p.starts_with(h) && self.path.starts_with(p))
     }
 }
 
@@ -241,6 +283,7 @@ fn ssh_row(path: String, depth: usize, place: PlaceId, label: String, kind: SshR
         place,
         header: true,
         ssh: Some(kind),
+        compact: None,
     }
 }
 
@@ -482,6 +525,15 @@ pub struct Explorer {
     /// Folders of a section whose listing failed: the reason (made visible) shown as an error
     /// row under the open folder until it is read again.
     pub(crate) list_errors: HashMap<PathBuf, String>,
+    /// Compact folders (setting `explorer_compact_folders`): a chain of folders that each hold
+    /// only the next one is one row, and opening a folder also reads such a chain below it.
+    pub compact: bool,
+    /// The active file the explorer last revealed by itself (setting `explorer_auto_reveal`):
+    /// it is revealed again only when another file becomes active or the panel is shown again.
+    pub revealed: Option<At>,
+    /// The folder of the [`Explorer::revealed`] file's tree whose late listing the reveal waits
+    /// for: once its answer is in, the reveal carries on from there; closed meanwhile, it stops.
+    pub reveal_wait: Option<PathBuf>,
 }
 
 impl Explorer {
@@ -535,6 +587,9 @@ impl Explorer {
             ssh: None,
             ssh_requests: Vec::new(),
             list_errors: HashMap::new(),
+            compact: true,
+            revealed: None,
+            reveal_wait: None,
         }
     }
 
@@ -883,8 +938,76 @@ impl Explorer {
         };
         self.children.insert(dir.to_path_buf(), nodes);
         self.expanded.insert(dir.to_path_buf());
+        self.read_chain(dir);
         self.rebuild();
         Ok(())
+    }
+
+    /// With compact folders, opens the chain of folders below the just opened `dir` that each
+    /// hold only the next folder, so the compact row shows the last one's content at once. A
+    /// root's only child starts a chain of its own and stays closed (a root never merges).
+    /// A linked folder never joins a chain: it is a row of its own, read when opened.
+    fn read_chain(&mut self, dir: &Path) {
+        if !self.compact || self.is_root(dir) {
+            return;
+        }
+        let mut cur = dir.to_path_buf();
+        for _ in 0..MAX_CHAIN {
+            let next = match self.children.get(&cur).map(Vec::as_slice) {
+                Some([only]) if only.kind == NodeKind::Dir => only.path.clone(),
+                _ => return,
+            };
+            match self.list(&next) {
+                Ok(nodes) => {
+                    self.children.insert(next.clone(), nodes);
+                    self.expanded.insert(next.clone());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Shown open with its "reading…" row until the late answer comes.
+                    self.expanded.insert(next);
+                    return;
+                }
+                // Left closed: opening it shows why.
+                Err(_) => return,
+            }
+            cur = next;
+        }
+    }
+
+    /// Folds every open folder below the roots of this tree, keeping the roots open; when
+    /// none is open below them, folds the roots too (VS Code's Collapse Folders in Explorer).
+    /// A compact row folds at its last folder, so the chain stays one row. Returns whether
+    /// anything was folded.
+    fn collapse_all_folders(&mut self, roots_too: bool) -> bool {
+        let roots: HashSet<PathBuf> = self.roots.iter().map(|r| r.path.clone()).collect();
+        // The folders shown open: a chain's inner folders are part of their row, not open rows.
+        let open: Vec<PathBuf> = self
+            .own_rows()
+            .into_iter()
+            .filter(|r| r.expandable() && self.expanded.contains(&r.path))
+            .filter(|r| roots_too || !roots.contains(&r.path))
+            .map(|r| r.path)
+            .collect();
+        for dir in &open {
+            self.list_errors.retain(|p, _| !p.starts_with(dir));
+            self.expanded.retain(|p| !p.starts_with(dir));
+            self.children.retain(|p, _| !p.starts_with(dir));
+            self.pending.retain(|p| !p.starts_with(dir));
+            self.announced.retain(|p| !p.starts_with(dir));
+            self.owed.retain(|p| !p.starts_with(dir));
+            self.root_checks.retain(|p, _| !p.starts_with(dir));
+            self.root_answers.retain(|p, _| !p.starts_with(dir));
+            self.late_answers.retain(|p, _| !p.starts_with(dir));
+        }
+        !open.is_empty()
+    }
+
+    /// A row below a root of this tree is an open folder (a compact chain's inner folders do
+    /// not count: they are part of their row).
+    fn has_open_below_roots(&self) -> bool {
+        self.own_rows()
+            .iter()
+            .any(|r| r.depth > 0 && r.expandable() && self.expanded.contains(&r.path))
     }
 
     /// Collapses `dir` (a root too, like a connection's row); folders below it are read again
@@ -953,29 +1076,51 @@ impl Explorer {
     /// The cursor stays on its row (or near its old place when that row is gone); selected
     /// paths that are gone are dropped.
     pub fn rebuild(&mut self) {
-        let keep = self.current().map(|r| (r.place, r.header, r.path.clone()));
+        let keep = self.current().map(|r| {
+            (
+                r.place,
+                r.header,
+                r.path.clone(),
+                r.first_path().to_path_buf(),
+            )
+        });
         let mut rows = Vec::new();
         self.push_workspace_rows(&mut rows);
         self.push_ssh_rows(&mut rows);
         let old = self.cursor;
         self.rows = rows;
-        let kept = keep.and_then(|(place, header, p)| {
-            self.rows
-                .iter()
-                .position(|r| r.place == place && r.header == header && r.path == p)
+        // The same row, else the compact row that now holds its folder (a chain that grew or
+        // shrank keeps the cursor on the folder it was on).
+        let kept = keep.and_then(|(place, header, p, first)| {
+            let at = |f: &dyn Fn(&Row) -> bool| {
+                self.rows
+                    .iter()
+                    .position(|r| r.place == place && r.header == header && f(r))
+            };
+            at(&|r| r.path == p)
+                .or_else(|| at(&|r| r.stands_for(&p)))
+                .or_else(|| at(&|r| r.stands_for(&first)))
         });
         self.cursor = kept.unwrap_or(old.min(self.rows.len().saturating_sub(1)));
         if kept.is_none() {
             self.leave_section_row();
         }
         let sel = self.sel_place.unwrap_or(self.place);
-        let shown: HashSet<&PathBuf> = self
+        let shown: Vec<&Row> = self
             .rows
             .iter()
             .filter(|r| r.place == sel && !r.header && r.ssh.is_none())
-            .map(|r| &r.path)
             .collect();
-        self.selected.retain(|p| shown.contains(p));
+        // A selected folder that joined a compact chain is selected as that chain's row.
+        self.selected = std::mem::take(&mut self.selected)
+            .into_iter()
+            .filter_map(|p| {
+                let exact = shown.iter().find(|r| r.path == p);
+                exact
+                    .or_else(|| shown.iter().find(|r| r.stands_for(&p)))
+                    .map(|r| r.path.clone())
+            })
+            .collect();
         if self.selected.is_empty() {
             self.sel_place = None;
         }
@@ -1118,6 +1263,7 @@ impl Explorer {
                 place: self.place,
                 header: false,
                 ssh: None,
+                compact: None,
             });
             if self.expanded.contains(&root.path) {
                 self.push_children(&root.path, 1, &mut rows);
@@ -1143,6 +1289,7 @@ impl Explorer {
                     place: self.place,
                     header: false,
                     ssh: None,
+                    compact: None,
                 });
             } else if let Some(reason) = self.list_errors.get(dir) {
                 let mut r = Row {
@@ -1163,11 +1310,11 @@ impl Explorer {
         let remote = self.is_remote();
         for n in nodes {
             let link = remote && matches!(n.kind, NodeKind::Symlink(_));
-            rows.push(Row {
+            let mut row = Row {
                 path: n.path.clone(),
                 kind: n.kind,
                 ignored: n.ignored,
-                depth: n.depth + 1,
+                depth,
                 label: None,
                 missing: false,
                 reading: false,
@@ -1175,10 +1322,41 @@ impl Explorer {
                 place: self.place,
                 header: false,
                 ssh: None,
-            });
-            if n.kind.is_expandable() && !link && self.expanded.contains(&n.path) {
-                self.push_children(&n.path, n.depth + 2, rows);
+                compact: None,
+            };
+            if n.kind.is_expandable() && !link {
+                self.compact_chain(&mut row);
             }
+            let open = row.expandable() && self.expanded.contains(&row.path);
+            let dir = row.path.clone();
+            rows.push(row);
+            if open {
+                self.push_children(&dir, depth + 1, rows);
+            }
+        }
+    }
+
+    /// With compact folders, makes the folder row `row` stand for the chain of open folders
+    /// below it that each hold only the next folder: its path becomes the chain's last folder.
+    /// Linked folders are left out, so links that lead back to each other never repeat.
+    fn compact_chain(&self, row: &mut Row) {
+        if !self.compact {
+            return;
+        }
+        for _ in 0..MAX_CHAIN {
+            if !self.expanded.contains(&row.path) {
+                return;
+            }
+            let Some([only]) = self.children.get(&row.path).map(Vec::as_slice) else {
+                return;
+            };
+            if only.kind != NodeKind::Dir {
+                return;
+            }
+            row.compact.get_or_insert_with(|| row.path.clone());
+            row.path = only.path.clone();
+            row.kind = only.kind;
+            row.ignored = only.ignored;
         }
     }
 }
@@ -1232,8 +1410,9 @@ fn list_on(
 
 /// An empty tree of the SSH place `place`, listing through nothing until its section is
 /// given the place's file system.
-fn section_tree(place: PlaceId, hidden: bool, ignored: bool) -> Explorer {
+fn section_tree(place: PlaceId, hidden: bool, ignored: bool, compact: bool) -> Explorer {
     let mut tree = Explorer::new(Path::new(""), hidden, ignored);
+    tree.compact = compact;
     tree.roots.clear();
     tree.place = place;
     tree.section = Some(SectionFs {
@@ -1319,7 +1498,7 @@ pub fn sync_places(app: &mut App) {
                     place: v.place,
                     title: String::new(),
                     live: false,
-                    tree: section_tree(v.place, hidden, ignored),
+                    tree: section_tree(v.place, hidden, ignored, ex.compact),
                 });
                 ex.sections.len() - 1
             }
@@ -2033,7 +2212,7 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
             };
             if row.expandable() && app.explorer.is_expanded(&row) {
                 collapse_row(app, &row);
-            } else if let Some(parent) = row.path.parent().filter(|_| !row.header)
+            } else if let Some(parent) = row.first_path().parent().filter(|_| !row.header)
                 && let Some(i) = app
                     .explorer
                     .rows
@@ -2688,6 +2867,13 @@ fn select_path(app: &mut App, place: PlaceId, path: &Path) {
         .rows
         .iter()
         .position(|r| r.place == place && !r.header && r.path == path)
+        .or_else(|| {
+            // A folder inside a compact chain is shown by the chain's row.
+            app.explorer
+                .rows
+                .iter()
+                .position(|r| r.place == place && !r.header && r.stands_for(path))
+        })
     {
         app.explorer.cursor = i;
         app.explorer.selected.clear();
@@ -4052,6 +4238,156 @@ fn reveal_at(app: &mut App, place: PlaceId, path: &Path) {
         }
     }
     select_path(app, place, path);
+}
+
+/// Folder names whose files are never revealed by themselves (VS Code's
+/// `explorer.autoRevealExclude` default).
+const REVEAL_EXCLUDE: [&str; 2] = ["node_modules", "bower_components"];
+
+/// Reveals and selects the active file in the tree when it changed (setting
+/// `explorer_auto_reveal`, VS Code's `explorer.autoReveal`), and again each time the panel is
+/// shown. The keys stay where they are. Runs every loop turn: it does nothing while the same
+/// file stays active, so a folder the user closes stays closed. A folder whose listing is late
+/// is waited for: once its answer is in, the reveal carries on (nothing is read meanwhile);
+/// closed by the user meanwhile, it stays closed.
+pub fn auto_reveal(app: &mut App) {
+    if !app.settings.explorer_auto_reveal {
+        return;
+    }
+    if !app.explorer.visible || !app.explorer.is_loaded() {
+        app.explorer.revealed = None;
+        return;
+    }
+    let Some(path) = app.active_doc().and_then(|d| d.path.clone()) else {
+        return;
+    };
+    let place = super::file::doc_place(app, app.active);
+    let at = At::new(place, path.clone());
+    if app.explorer.revealed.as_ref() == Some(&at) {
+        let Some(dir) = app.explorer.reveal_wait.clone() else {
+            return;
+        };
+        let (open, waiting) = tree_of(app, place).map_or((false, false), |t| {
+            (t.expanded.contains(&dir), t.is_pending(&dir))
+        });
+        if open && waiting {
+            return;
+        }
+        app.explorer.reveal_wait = None;
+        if !open {
+            return;
+        }
+    } else {
+        app.explorer.revealed = Some(at);
+        app.explorer.reveal_wait = None;
+    }
+    let live = place == app.explorer.place
+        || (app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some());
+    if !live
+        || app
+            .explorer
+            .current()
+            .is_some_and(|r| r.place == place && !r.header && r.path == path)
+    {
+        return;
+    }
+    app.explorer.reveal_wait = reveal_quiet(app, place, &path);
+}
+
+/// [`reveal_at`] without notices, for the automatic reveal: it stops at a folder that cannot
+/// be read, a path the tree does not list (hidden, filtered), a gitignored folder or a folder
+/// of [`REVEAL_EXCLUDE`], and never opens one of those. Returns the folder whose listing is
+/// still on its way when the path is not listed yet ([`auto_reveal`] waits for its answer).
+fn reveal_quiet(app: &mut App, place: PlaceId, path: &Path) -> Option<PathBuf> {
+    let root = root_for(app, place, path);
+    if !path.starts_with(&root) || path == root {
+        return None;
+    }
+    let mut steps: Vec<PathBuf> = path
+        .ancestors()
+        .take_while(|a| a.starts_with(&root) && *a != root)
+        .map(Path::to_path_buf)
+        .collect();
+    steps.reverse();
+    attach(app);
+    for step in steps {
+        let parent = step.parent()?;
+        let open = |app: &App| tree_of(app, place).is_some_and(|t| t.expanded.contains(parent));
+        if !open(app) {
+            if let Some(tree) = tree_of_mut(app, place) {
+                let _ = tree.expand(parent);
+            }
+            app.explorer.rebuild();
+            if !open(app) {
+                return None;
+            }
+        }
+        let tree = tree_of(app, place)?;
+        let node =
+            (tree.children.get(parent)).and_then(|nodes| nodes.iter().find(|n| n.path == step));
+        let Some(node) = node else {
+            return tree.is_pending(parent).then(|| parent.to_path_buf());
+        };
+        let excluded = step
+            .file_name()
+            .is_some_and(|n| REVEAL_EXCLUDE.iter().any(|x| n == *x));
+        if step != path && (node.ignored || excluded) {
+            return None;
+        }
+    }
+    select_path(app, place, path);
+    app.dirty = true;
+    None
+}
+
+/// Turns compact folders on or off in every tree (setting `explorer_compact_folders`); the
+/// rows follow at once, the cursor stays on its folder.
+pub fn set_compact(app: &mut App, on: bool) {
+    let ex = &mut app.explorer;
+    ex.compact = on;
+    for s in &mut ex.sections {
+        s.tree.compact = on;
+    }
+    ex.rebuild();
+    app.dirty = true;
+}
+
+/// Collapse Folders in Explorer: folds every open folder below the roots of every tree (the
+/// workspace roots and the SSH connections stay open); when none is open below them, folds
+/// those too. The cursor moves to the row that still shows its file.
+fn collapse_all(app: &mut App, _: CmdArgs) -> CmdResult {
+    ensure_loaded(app);
+    let cur = app
+        .explorer
+        .current()
+        .filter(|r| !r.header)
+        .map(|r| (r.place, r.path.clone()));
+    let ex = &mut app.explorer;
+    let below = ex.has_open_below_roots()
+        || ex
+            .sections
+            .iter()
+            .any(|s| s.live && s.tree.has_open_below_roots());
+    ex.collapse_all_folders(!below);
+    for s in &mut ex.sections {
+        if s.live {
+            s.tree.collapse_all_folders(!below);
+        }
+    }
+    ex.rebuild();
+    if let Some((place, p)) = cur {
+        let at = |a: &Path| {
+            ex.rows
+                .iter()
+                .position(|r| r.place == place && !r.header && r.stands_for(a))
+        };
+        if let Some(i) = p.ancestors().find_map(at) {
+            ex.cursor = i;
+        }
+    }
+    ex.follow_cursor = true;
+    app.dirty = true;
+    Ok(())
 }
 
 /// `child` is in the listing of `place`'s expanded folder `dir`.

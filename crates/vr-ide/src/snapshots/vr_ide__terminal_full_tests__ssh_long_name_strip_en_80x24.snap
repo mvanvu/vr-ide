@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 "WORKSPACES       +   >_ customer-portal… x  >_ customer-portal… (2) x           "
 "▾ project-a         deploy@app-01:/srv/project-a$ ls                            "
-"    main.rs         app  docker-compose.yml  logs                               "
+"│   main.rs         app  docker-compose.yml  logs                               "
 "SSH              +  deploy@app-01:/srv/project-a$                               "
 "▸ ● customer-porta…                                                             "
 "                                                                                "

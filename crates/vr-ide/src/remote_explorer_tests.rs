@@ -1348,3 +1348,71 @@ fn remote_explorer_delete_after_the_place_dropped_never_touches_the_local_decoy(
         app.handle_key(key(KeyCode::Enter));
     });
 }
+
+// ---- auto reveal over a slow link ---------------------------------------------------------------
+
+/// A server file open in the active tab while the link holds every answer: the automatic
+/// reveal opens `src`, whose listing is late.
+fn reveal_on_a_held_link(app: &mut App, fx: &Fixture) -> PathBuf {
+    show_until(app, "  src");
+    let id = app.places.last;
+    let file = fx.local.join("src/main.rs");
+    let opened = crate::place_jobs::open_at(app, id, file.clone(), false);
+    assert!(!matches!(opened, Some(Err(_))), "{}", notices(app));
+    assert!(wait_for(app, 10, |a| a
+        .active_doc()
+        .is_some_and(|d| d.path.is_some())));
+    app.focus = crate::app::Focus::Editor;
+    app.settings.explorer_auto_reveal = true;
+    fx.handle.cut();
+    crate::commands::explorer::auto_reveal(app);
+    assert!(has_row(app, "    reading…"), "{:?}", rows(app));
+    assert!(section(app).is_pending(&fx.local.join("src")));
+    file
+}
+
+#[test]
+fn remote_explorer_auto_reveal_selects_the_file_once_a_late_listing_arrives() {
+    let (mut app, fx) = window(
+        &[],
+        &[("src/main.rs", b"x"), ("src/b.rs", b"b"), ("a.txt", b"a")],
+    );
+    let file = reveal_on_a_held_link(&mut app, &fx);
+    // Waiting: another loop turn reads nothing and selects nothing.
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert!(app.explorer.current().is_none_or(|r| r.path != file));
+    fx.handle.heal();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert_eq!(
+        app.explorer.current().map(|r| r.path.clone()),
+        Some(file),
+        "{:?}",
+        rows(&app)
+    );
+    assert_eq!(app.focus, crate::app::Focus::Editor);
+    assert!(notices(&app).is_empty(), "{}", notices(&app));
+}
+
+#[test]
+fn remote_explorer_auto_reveal_leaves_a_folder_closed_by_hand_while_its_listing_was_late() {
+    let (mut app, fx) = window(
+        &[],
+        &[("src/main.rs", b"x"), ("src/b.rs", b"b"), ("a.txt", b"a")],
+    );
+    let file = reveal_on_a_held_link(&mut app, &fx);
+    let src = fx.local.join("src");
+    select(&mut app, &src);
+    app.focus = crate::app::Focus::Explorer;
+    app.handle_key(key(KeyCode::Left));
+    assert!(!section(&app).expanded.contains(&src));
+    fx.handle.heal();
+    drain_for(&mut app, 500);
+    crate::commands::explorer::auto_reveal(&mut app);
+    assert!(!section(&app).expanded.contains(&src), "{:?}", rows(&app));
+    assert!(app.explorer.current().is_none_or(|r| r.path != file));
+}

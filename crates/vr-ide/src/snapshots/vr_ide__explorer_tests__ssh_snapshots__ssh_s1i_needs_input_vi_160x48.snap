@@ -4,8 +4,8 @@ expression: term.backend()
 ---
 "KHÔNG GIAN LÀM VIỆC                  +   a.rs x                                                                                                                 "
 "▾ w                                       1 src/a.rs                                                                                                            "
-"  ▸ src                                                                                                                                                         "
-"    local-only.txt                                                                                                                                              "
+"│ ▸ src                                                                                                                                                         "
+"│   local-only.txt                                                                                                                                              "
 "SSH                                  +                                                                                                                          "
 "▸ ! c1-ne  deploy@host.example                                                                                                                                  "
 "  máy chủ hỏi thêm · Chi tiết                                                                                                                                   "

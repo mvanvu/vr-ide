@@ -3,12 +3,12 @@ source: crates/vr-ide/src/explorer_tests.rs
 expression: term.backend()
 ---
 "▾ w                  a.rs x                                                     "
-"  ▸ src               1 src/a.rs                                                "
-"    local-only.txt                                                              "
+"│ ▸ src               1 src/a.rs                                                "
+"│   local-only.txt                                                              "
 "▾ w                                                                             "
-"  ▾ src                                                                         "
-"      b.rs                                                                      "
-"    server-only.txt                                                             "
+"│ ▾ src                                                                         "
+"│ │   b.rs                                                                      "
+"│   server-only.txt                                                             "
 "✗ old-re… (missing)                                                             "
 "                                                                                "
 "                                                                                "

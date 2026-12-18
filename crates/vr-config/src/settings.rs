@@ -66,6 +66,11 @@ pub struct Settings {
     pub insert_spaces: bool,
     pub show_hidden: bool,
     pub show_ignored: bool,
+    /// A chain of folders that each hold only the next one is one explorer row `a/b/c`, like
+    /// VS Code's `explorer.compactFolders`.
+    pub explorer_compact_folders: bool,
+    /// The explorer reveals and selects the active file, like VS Code's `explorer.autoReveal`.
+    pub explorer_auto_reveal: bool,
     pub max_highlight_bytes: u64,
     pub scrollback: usize,
     /// Height of the terminal panel in percent of the screen, 10..=90 (M5).
@@ -544,6 +549,23 @@ mod tests {
         assert_eq!(names[0], "tab_width");
         assert!(names.contains(&"terminal_pass_nul".to_string()));
         assert!(!names.contains(&"remote".to_string()));
+    }
+
+    #[test]
+    fn explorer_compact_folders_and_auto_reveal_default_on_like_vs_code() {
+        let s = Settings::default();
+        assert!(s.explorer_compact_folders);
+        assert!(s.explorer_auto_reveal);
+        let names = Settings::names();
+        assert!(names.contains(&"explorer_compact_folders".to_string()));
+        assert!(names.contains(&"explorer_auto_reveal".to_string()));
+        let off = s.with_value("explorer_auto_reveal", "false").unwrap();
+        assert!(!off.explorer_auto_reveal);
+        assert!(
+            !s.with_value("explorer_compact_folders", "false")
+                .unwrap()
+                .explorer_compact_folders
+        );
     }
 
     #[test]

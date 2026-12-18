@@ -38,6 +38,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "ctrl+shift+f", "search.workspace_folder"),
     ("global", "ctrl+shift+s", "file.save_as"),
     ("global", "ctrl+shift+r", "search.replace_workspace_folder"),
+    ("global", "ctrl+shift+g", "changes.review"),
     ("global", "ctrl+s", "file.save"),
     ("global", "ctrl+o", "file.open"),
     ("global", "ctrl+p", "file.goto"),
@@ -74,6 +75,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("explorer", "ctrl+shift+s", "explorer.search_folder"),
     ("explorer", "ctrl+shift+r", "explorer.replace_folder"),
     ("explorer", "ctrl+v", "explorer.paste"),
+    ("explorer", "ctrl+left", "explorer.collapse_all"),
 ];
 
 /// Keys the spec removed (T21 "Removed"; ctrl+f2 by the user's later change; f3 / shift+f3,
@@ -124,6 +126,7 @@ const KNOWN: &[&str] = &[
     "explorer.toggle_ignored",
     "explorer.search_folder",
     "explorer.replace_folder",
+    "explorer.collapse_all",
     "explorer.goto_file",
     "explorer.toggle_hidden",
     "file.goto",
@@ -134,6 +137,7 @@ const KNOWN: &[&str] = &[
     "find.replace_one",
     "find.replace_all",
     "search.project",
+    "changes.review",
     "search.next_result",
     "search.prev_result",
     "search.replace_project",

@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 "KHÔNG GIAN LÀM … +   >_ web-prod [đang khởi động] x  >_ web-prod (2) x          "
 "▾ project-a         deploy@app-01:/srv/project-a$ ls                            "
-"    main.rs         app  docker-compose.yml  logs                               "
+"│   main.rs         app  docker-compose.yml  logs                               "
 "SSH              +  deploy@app-01:/srv/project-a$                               "
 "▸ ● web-prod                                                                    "
 "                                                                                "

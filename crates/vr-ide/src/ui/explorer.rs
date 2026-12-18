@@ -77,6 +77,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             .collect()
     };
     let ex = &mut app.explorer;
+    let active = active_guide(&ex.rows, ex.cursor);
     for ((row_y, (i, row)), mark) in ex
         .rows
         .iter()
@@ -105,6 +106,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 lang,
             };
             ssh_line(buf, &paint, ex, row, kind);
+            if matches!(kind, SshRowKind::FolderError) {
+                guides(buf, area, y, row.depth, guide_at(active, i), style, theme);
+            }
             continue;
         }
         // The row's own background and colour, for the git badge.
@@ -177,6 +181,85 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 buf.set_style(r, Style::default().fg(theme.dim.fg.unwrap_or_default()));
             }
         }
+        guides(buf, area, y, row.depth, guide_at(active, i), base, theme);
+    }
+}
+
+/// The folder whose indent guide is drawn brighter, as `(row, depth)`: the cursor row itself
+/// when it is an open folder with rows under it, else the folder holding it (VS Code's
+/// `_onDidChangeActiveNodes`). `None` on a root row with nothing open under it and on section
+/// rows.
+fn active_guide(rows: &[Row], cursor: usize) -> Option<ActiveGuide> {
+    let row = rows.get(cursor).filter(|r| in_tree(r))?;
+    let (start, depth) = if rows
+        .get(cursor + 1)
+        .is_some_and(|n| in_tree(n) && n.depth > row.depth)
+    {
+        (cursor, row.depth)
+    } else {
+        let depth = row.depth.checked_sub(1)?;
+        let start = rows[..cursor]
+            .iter()
+            .rposition(|r| in_tree(r) && r.depth == depth)?;
+        (start, depth)
+    };
+    // The folder's rows run until the first row that is not deeper than it.
+    let end = rows[start + 1..]
+        .iter()
+        .position(|r| !in_tree(r) || r.depth <= depth)
+        .map_or(rows.len(), |n| start + 1 + n);
+    Some(ActiveGuide { start, end, depth })
+}
+
+/// The open folder whose guide is drawn brighter: its rows `start + 1 .. end`, its `depth`.
+#[derive(Clone, Copy)]
+struct ActiveGuide {
+    start: usize,
+    end: usize,
+    depth: usize,
+}
+
+/// The level of the bright guide on row `i`, when `i` lies under the active folder.
+fn guide_at(active: Option<ActiveGuide>, i: usize) -> Option<usize> {
+    active.filter(|a| i > a.start && i < a.end).map(|a| a.depth)
+}
+
+/// A row of a folder tree (rows that carry indent guides): files, folders, the "reading…"
+/// placeholder, a connected connection's row and a folder's error row; not the section
+/// headers, add rows or status lines.
+fn in_tree(row: &Row) -> bool {
+    match row.ssh {
+        None => true,
+        Some(SshRowKind::Connection(_)) => !row.header,
+        Some(SshRowKind::FolderError) => true,
+        Some(_) => false,
+    }
+}
+
+/// The indent guides of a row at `depth`: a dim `│` under the chevron of each folder holding
+/// it, the one at level `bright` (the active folder) in the brighter tone. Drawn only in the
+/// blank indent, never over the name.
+fn guides(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    depth: usize,
+    bright: Option<usize>,
+    base: Style,
+    theme: &Theme,
+) {
+    let inner = usize::from(area.width.saturating_sub(1));
+    for level in 0..depth {
+        let x = INDENT * level;
+        if x >= inner {
+            break;
+        }
+        let tone = if bright == Some(level) {
+            theme.indent_guide_active
+        } else {
+            theme.indent_guide
+        };
+        buf.set_string(area.x + x as u16, y, "│", base.patch(tone));
     }
 }
 
@@ -186,7 +269,9 @@ fn row_git(app: &App, row: &Row) -> Option<RowGit> {
     if row.ssh.is_some() || row.header || row.reading || row.missing {
         return None;
     }
-    crate::git::row_git_at(app, &row.at(), row.kind.is_expandable())
+    // A compact row rolls up everything under its first folder.
+    let at = vr_core::place::At::new(row.place, row.first_path().to_path_buf());
+    crate::git::row_git_at(app, &at, row.kind.is_expandable())
 }
 
 /// A file name's colour by its git status (D-UX4-1: the status colours of the theme); folders
@@ -345,7 +430,7 @@ fn section_header(buf: &mut Buffer, p: &Paint, name: &str, plus_on: bool) {
 /// A row's name as drawn: names may come from a server, so control and direction characters
 /// are made visible (SEC-R10) and bytes that are not UTF-8 show as `?`.
 fn display_name(row: &Row) -> String {
-    crate::ui::safe_text::sanitize(&row.name()).replace('\u{FFFD}', "?")
+    crate::ui::safe_text::sanitize(&row.shown_name()).replace('\u{FFFD}', "?")
 }
 
 fn icon(row: &Row, expanded: bool) -> &'static str {

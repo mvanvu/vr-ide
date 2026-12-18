@@ -4,8 +4,8 @@ expression: term.backend()
 ---
 "WORKSPACES       +   a.rs x                                                     "
 "▾ w                   1 src/a.rs                                                "
-"  ▸ src                                                                         "
-"    local-only.txt                                                              "
+"│ ▸ src                                                                         "
+"│   local-only.txt                                                              "
 "SSH              +                                                              "
 "▸ ! c1-ne  deploy@…                                                             "
 "  needs a terminal                                                              "

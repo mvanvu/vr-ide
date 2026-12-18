@@ -351,6 +351,7 @@ impl App {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let mut explorer = Explorer::new(&first, settings.show_hidden, settings.show_ignored);
+        explorer.compact = settings.explorer_compact_folders;
         let roots: Vec<(PathBuf, String)> = workspace
             .roots()
             .iter()
@@ -1247,6 +1248,7 @@ impl App {
         crate::changes::tick(self, now);
         crate::newest::tick(self, now);
         commands::find::poll(self, now);
+        commands::explorer::auto_reveal(self);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;

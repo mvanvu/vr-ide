@@ -150,7 +150,8 @@ fn narrow_explorer_drops_the_badge_before_cutting_the_name() {
     assert_eq!(short.badge, "M", "room for name and badge");
     // Fits alone, not with the badge: the name stays whole and the badge goes.
     let mid = drawn(&t, &app, "ten_chars1");
-    assert_eq!(mid.text.trim_start(), "ten_chars1");
+    // The indent holds the root's guide `│`; the name after it is whole.
+    assert_eq!(mid.text.trim_start_matches(['│', ' ']), "ten_chars1");
     assert_ne!(mid.badge, "M");
     // Too long either way: cut as before, no badge.
     let long = drawn(&t, &app, "a_very_lon");

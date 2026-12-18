@@ -5,7 +5,7 @@ expression: "lines.join(\"\\n\").trim_end()"
 ---
 KHÔNG GIAN LÀM VIỆC        +
 ▾ shop
-  ▸ src
-    README.md
+│ ▸ src
+│   README.md
 SSH                        +
 ▸ ○ web-prod  deploy@host.ex…

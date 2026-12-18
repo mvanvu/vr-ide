@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 "WORKSPACES                           +   main.rs x  >_ web-prod [starting] x                                                                                    "
 "▾ project-a                             Starting the shell on web-prod…                                                                                         "
-"    main.rs                                                                                                                                                     "
+"│   main.rs                                                                                                                                                     "
 "SSH                                  +                                                                                                                          "
 "▸ ● web-prod  deploy@host.example                                                                                                                               "
 "                                                                                                                                                                "

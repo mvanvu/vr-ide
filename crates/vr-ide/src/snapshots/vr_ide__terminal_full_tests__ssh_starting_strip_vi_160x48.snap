@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 "KHÔNG GIAN LÀM VIỆC                  +   main.rs x  >_ web-prod [đang khởi động] x                                                                              "
 "▾ project-a                             Đang khởi động shell trên web-prod…                                                                                     "
-"    main.rs                                                                                                                                                     "
+"│   main.rs                                                                                                                                                     "
 "SSH                                  +                                                                                                                          "
 "▸ ● web-prod  deploy@host.example                                                                                                                               "
 "                                                                                                                                                                "
