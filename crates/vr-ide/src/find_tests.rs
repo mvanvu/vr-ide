@@ -848,6 +848,31 @@ fn the_box_fields_keep_their_rows_with_the_terminal_shown() {
     assert_eq!(app.search.field, crate::commands::search::Field::Query);
 }
 
+/// D-UX4-34: with the terminal panel over the whole editor area only the find box's chords
+/// pass the undrawn editor, and only when the box gets a row; text keys and pastes never
+/// reach the editor there.
+#[test]
+fn only_the_find_chords_pass_an_editor_with_no_rows() {
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    app.terminal.visible = true;
+    draw(&mut app, 40, 4);
+    assert!(app.layout.editor.is_empty(), "{:?}", app.layout);
+    typ(&mut app, "x");
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_paste("y");
+    assert_eq!(text(&app), "foo bar\nfoo\n", "nothing typed unseen");
+    assert!(!app.find.open);
+
+    // 40x3: the box would get no row, so ctrl+f opens nothing.
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    app.terminal.visible = true;
+    draw(&mut app, 40, 3);
+    app.handle_key(ctrl('f'));
+    app.handle_key(ctrl('r'));
+    assert!(!app.find.open, "{:?}", app.layout);
+    assert_eq!(app.focus, Focus::Editor);
+}
+
 /// AC-22b: with several workspace roots the results are grouped by root, then file.
 #[test]
 fn project_results_are_grouped_by_root() {

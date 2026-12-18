@@ -1528,7 +1528,7 @@ impl App {
         if self.modal_open() && enter_ignored {
             return;
         }
-        if !self.input_to_drawn_part() {
+        if !self.input_to_drawn_part(Some(&key)) {
             return;
         }
         if self.dialog.is_some() {
@@ -1675,9 +1675,9 @@ impl App {
     /// Keys and pastes never act on a part the window gives no cells: a drawn part takes them
     /// ([`App::stand_in`]), else they are dropped (dialogs and the palette are not drawn then
     /// either). False when the input is dropped.
-    fn input_to_drawn_part(&mut self) -> bool {
+    fn input_to_drawn_part(&mut self, key: Option<&KeyEvent>) -> bool {
         self.restore_unseen_focus();
-        if self.part_drawn(self.focus) {
+        if self.part_drawn(self.focus) || key.is_some_and(|k| self.opens_drawn_find_box(k)) {
             return true;
         }
         let Some(to) = self.stand_in() else {
@@ -1687,6 +1687,20 @@ impl App {
         self.unseen_focus = Some((was, to));
         self.focus = to;
         true
+    }
+
+    /// The editor has the keys but no cells, and `key` is its chord for the find box, which the
+    /// window draws (its row comes before the terminal panel's): the key opens that box and
+    /// changes nothing in the editor.
+    fn opens_drawn_find_box(&self, key: &KeyEvent) -> bool {
+        self.focus == Focus::Editor
+            && self.part_drawn(Focus::FindBar)
+            && chord_from_key(key, self.keyboard_enhanced).is_some_and(|c| {
+                matches!(
+                    self.keymap.command_for_in(Context::Editor, &c),
+                    Some("find.open" | "find.replace_open")
+                )
+            })
     }
 
     /// The drawn part that takes the keys of a part with no cells: the editor area, else the
@@ -1794,7 +1808,7 @@ impl App {
         self.input_count += 1;
         self.dirty = true;
         self.explorer_space_pending = false;
-        if !self.input_to_drawn_part() {
+        if !self.input_to_drawn_part(None) {
             return;
         }
         if let Some(d) = &mut self.dialog {
