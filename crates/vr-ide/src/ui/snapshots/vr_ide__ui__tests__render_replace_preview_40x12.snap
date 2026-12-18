@@ -3,8 +3,8 @@ source: crates/vr-ide/src/ui/mod.rs
 expression: t.backend()
 ---
 "▾ shop           README.md x            "
-"  ▸ src          P  total               "
-"    README.md   R sum                   "
+"│ ▸ src          P  total               "
+"│   README.md   R sum                   "
 "                Space toggles, Enter    "
 "                replaces                "
 "                [x] README.md          1"
