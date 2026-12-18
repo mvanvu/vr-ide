@@ -509,7 +509,8 @@ pub fn run(
     })
 }
 
-/// Shows the app's panels of the last frame as cards (rounded, bordered, a small gap between).
+/// Shows the app's panels of the last frame as cards (rounded, bordered, a small gap between),
+/// none drawn over its popups.
 fn set_cards(backend: &mut PixelBackend, app: &App) {
     let palette = palette();
     let cards = app
@@ -533,4 +534,5 @@ fn set_cards(backend: &mut PixelBackend, app: &App) {
         border: palette.foreground,
     };
     backend.set_cards(cards, style);
+    backend.set_popups(app.popups.clone());
 }

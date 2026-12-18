@@ -9,17 +9,18 @@ use ratatui::widgets::{Block, Clear, Widget};
 use crate::app::App;
 use crate::theme::Theme;
 
-pub fn render(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) {
+/// Draws the open menu; returns the cells it covers.
+pub fn render(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) -> Option<Rect> {
     if !app.explorer.visible && !app.explorer.menu.as_ref().is_some_and(|m| m.is_terminal()) {
         app.explorer.menu = None;
     }
     let Some(menu) = &mut app.explorer.menu else {
-        return;
+        return None;
     };
     menu.place(screen);
     let rect = menu.area;
     if rect.width < 4 || rect.height < 3 {
-        return;
+        return None;
     }
     Clear.render(rect, buf);
     Block::bordered()
@@ -60,4 +61,5 @@ pub fn render(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) {
             buf.set_string(key_x, y, &item.key, base.patch(theme.dim));
         }
     }
+    Some(rect)
 }

@@ -201,6 +201,9 @@ pub struct App {
     pub layout: AppLayout,
     /// The panels of the last frame drawn as cards (empty on screens that have none).
     pub cards: Vec<crate::ui::layout::CardRect>,
+    /// The popups of the last frame (palette, menus, dialogs, forms): the window draws no card
+    /// over their cells.
+    pub popups: Vec<ratatui::layout::Rect>,
     /// Mouse drag in the editor extends the selection.
     pub(crate) dragging: bool,
     /// The divider under the pointer while no button is held ([`crate::divider`]).
@@ -395,6 +398,7 @@ impl App {
             dirty: true,
             layout: AppLayout::default(),
             cards: Vec::new(),
+            popups: Vec::new(),
             dragging: false,
             divider_hover: None,
             divider_since: None,

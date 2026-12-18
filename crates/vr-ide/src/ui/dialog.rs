@@ -864,8 +864,20 @@ impl DialogWidget {
         lang: Lang,
         now: Instant,
     ) {
+        self.draw_at(frame, area, theme, lang, now);
+    }
+
+    /// [`DialogWidget::render_at`] that returns the cells the dialog covers.
+    pub fn draw_at(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        lang: Lang,
+        now: Instant,
+    ) -> Option<Rect> {
         if area.width < 8 || area.height < 3 {
-            return;
+            return None;
         }
         // Inner text width: as wide as the content needs, at most 60 cells, never wider
         // than the screen minus the borders and one cell of padding each side.
@@ -1046,6 +1058,7 @@ impl DialogWidget {
         if let Some(pos) = cursor {
             frame.set_cursor_position(pos);
         }
+        Some(rect)
     }
 }
 
@@ -1487,8 +1500,13 @@ impl FormDialog {
 
     /// Draws the form centred in `area` (inner width `min(width − 4, 60)`).
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.draw(frame, area, theme);
+    }
+
+    /// [`FormDialog::render`] that returns the cells the form covers.
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> Option<Rect> {
         if area.width < 8 || area.height < 3 {
-            return;
+            return None;
         }
         self.fix_focus();
         enum FRow {
@@ -1725,6 +1743,7 @@ impl FormDialog {
         if let Some(pos) = cursor {
             frame.set_cursor_position(pos);
         }
+        Some(rect)
     }
 }
 

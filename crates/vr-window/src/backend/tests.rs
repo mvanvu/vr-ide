@@ -1070,8 +1070,8 @@ fn card_style() -> CardStyle {
     }
 }
 
-/// Two cards side by side with a blank gap column between them.
-fn two_cards() -> PixelBackend {
+/// The cells of [`two_cards`] without the cards.
+fn two_panels() -> PixelBackend {
     let mut b = backend(400, 200);
     let mut cells = Vec::new();
     for row in 0..5 {
@@ -1086,6 +1086,12 @@ fn two_cards() -> PixelBackend {
     }
     b.draw(cells.iter().map(|(c, r, cell)| (*c, *r, cell)))
         .unwrap();
+    b
+}
+
+/// Two cards side by side with a blank gap column between them.
+fn two_cards() -> PixelBackend {
+    let mut b = two_panels();
     let gaps = |left, right| crate::card::Gaps {
         left,
         right,
@@ -1200,4 +1206,79 @@ fn a_cursor_of_any_shape_in_an_edge_cell_keeps_the_card_border_visible() {
             );
         }
     }
+}
+
+/// A popup over cells 1..=3 of rows 1..=2 of [`two_cards`]: it crosses the gap column.
+fn popup_cells() -> Vec<(u16, u16, Cell)> {
+    let bg = Color::Rgb(0x25, 0x25, 0x26);
+    (1..=2u16)
+        .flat_map(|row| (1..=3u16).map(move |col| (col, row, cell("M", Color::White, bg))))
+        .collect()
+}
+
+const POPUP: ratatui::layout::Rect = ratatui::layout::Rect::new(1, 1, 3, 2);
+
+/// The pixels of the popup's cells.
+fn popup_pixels(b: &PixelBackend) -> Vec<Rgb> {
+    let r = b.layout().cell_rect(POPUP.x, POPUP.y, POPUP.width);
+    let m = b.layout().cell;
+    let bottom = r.y + m.height * u32::from(POPUP.height);
+    (r.y..bottom)
+        .flat_map(|y| (r.x..r.right()).map(move |x| (x, y)))
+        .map(|(x, y)| b.canvas().pixel(x, y))
+        .collect()
+}
+
+#[test]
+fn a_popup_across_a_gap_is_drawn_as_without_cards_whichever_comes_first() {
+    let mut plain = two_panels();
+    let cells = popup_cells();
+    plain
+        .draw(cells.iter().map(|(c, r, cell)| (*c, *r, cell)))
+        .unwrap();
+    let want = popup_pixels(&plain);
+    // The window sets the popups after the frame drew them, and a popup that stays open is
+    // redrawn with them already set.
+    for popups_first in [false, true] {
+        let mut b = two_cards();
+        if popups_first {
+            b.set_popups(vec![POPUP]);
+        }
+        b.draw(cells.iter().map(|(c, r, cell)| (*c, *r, cell)))
+            .unwrap();
+        b.set_popups(vec![POPUP]);
+        assert!(
+            popup_pixels(&b) == want,
+            "popups first: {popups_first}: no card part is painted over the popup"
+        );
+        let left = b.layout().cell_rect(0, 0, 1);
+        assert_eq!(
+            b.canvas().pixel(left.x, left.y),
+            WINDOW,
+            "the panels outside the popup keep their rounded corners"
+        );
+    }
+}
+
+#[test]
+fn closing_a_popup_gives_the_cards_back_under_it() {
+    let want = two_cards().canvas().clone();
+    let mut b = two_cards();
+    let cells = popup_cells();
+    b.draw(cells.iter().map(|(c, r, cell)| (*c, *r, cell)))
+        .unwrap();
+    b.set_popups(vec![POPUP]);
+    // The next frame: the popup is gone and the panels' cells are drawn again.
+    let panels = two_panels();
+    let under: Vec<(u16, u16, Cell)> = cells
+        .iter()
+        .map(|(c, r, _)| (*c, *r, panels.slot(*c, *r).cell.clone()))
+        .collect();
+    b.draw(under.iter().map(|(c, r, cell)| (*c, *r, cell)))
+        .unwrap();
+    b.set_popups(Vec::new());
+    assert!(
+        changed(b.canvas(), &want).is_empty(),
+        "the cards are whole again where the popup was"
+    );
 }

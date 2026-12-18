@@ -23,14 +23,15 @@ const SLASH_DESC_MIN: usize = 10;
 /// Most rows the selected row's description takes under the list.
 const MAX_DETAIL_ROWS: usize = 3;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
+/// Draws the open palette; returns the cells it covers.
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) -> Option<Rect> {
     let lang = app.lang();
     let Some(p) = &mut app.palette else {
-        return;
+        return None;
     };
     // Borders, the input and one list row, above the status row (D122).
     if area.width < 10 || area.height < 6 {
-        return;
+        return None;
     }
     // A cell of margin each side when the screen allows, just under the tab bar.
     let w = area
@@ -276,6 +277,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         }
     }
     frame.set_cursor_position(cursor);
+    Some(rect)
 }
 
 /// How a row's parts share the row's width; the render and the cut check read the same.
