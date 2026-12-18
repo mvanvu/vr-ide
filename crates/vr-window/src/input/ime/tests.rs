@@ -411,3 +411,70 @@ fn a_preedit_the_ime_dropped_earlier_is_not_what_a_later_commit_replaced() {
     assert_eq!(codes(&commit_done(&mut ime, "x", "ab", t0)), presses("x"));
     assert_eq!(ime.preedit().map(|p| p.text.as_str()), Some("ab"));
 }
+
+/// What the window hands on to the app as typing through the input method: every event of a
+/// composition, reported once, with whether one is open after it; never the input method
+/// turned on, nor a key that reaches the app as a key.
+#[test]
+fn typing_through_the_input_method_is_reported_once() {
+    let mut ime = ImeInput::new();
+    ime.ime(&Ime::Enabled);
+    assert_eq!(ime.take_activity(), None, "turned on: no typing");
+    assert_eq!(codes(&ime.key(&ch("a", Code::KeyA), NONE)), presses("a"));
+    assert_eq!(ime.take_activity(), None, "a key the app gets as a key");
+
+    ime.ime(&preedit("v"));
+    assert_eq!(
+        ime.take_activity(),
+        Some(true),
+        "a preedit opens a composition"
+    );
+    assert_eq!(ime.take_activity(), None, "reported once");
+    assert!(ime.key(&ch("i", Code::KeyI), NONE).is_empty());
+    assert_eq!(
+        ime.take_activity(),
+        Some(true),
+        "a key the composition holds"
+    );
+    assert!(
+        ime.key(
+            &key(
+                Key::Character(SmolStr::new("i")),
+                Code::KeyI,
+                ElementState::Released
+            ),
+            NONE
+        )
+        .is_empty()
+    );
+    assert_eq!(ime.take_activity(), Some(true), "its release too");
+    ime.ime(&Ime::Preedit(String::new(), None));
+    assert_eq!(ime.take_activity(), Some(false), "the cleared preedit");
+    assert_eq!(codes(&ime.ime(&Ime::Commit("vi".into()))), presses("vi"));
+    assert_eq!(ime.take_activity(), Some(false), "the commit");
+
+    ime.ime(&preedit("x"));
+    assert_eq!(ime.take_activity(), Some(true));
+    assert!(ime.key(&esc(ElementState::Pressed), NONE).is_empty());
+    assert_eq!(
+        ime.take_activity(),
+        Some(false),
+        "Esc drops the composition"
+    );
+    assert!(ime.take_cancel_request());
+
+    ime.ime(&preedit("y"));
+    assert_eq!(ime.take_activity(), Some(true));
+    assert!(ime.focus_lost());
+    assert_eq!(ime.take_activity(), Some(false), "focus loss drops it");
+    assert!(!ime.focus_lost());
+    assert_eq!(
+        ime.take_activity(),
+        None,
+        "focus loss with nothing composed"
+    );
+
+    ime.ime(&preedit("z"));
+    ime.ime(&Ime::Disabled);
+    assert_eq!(ime.take_activity(), Some(false), "turned off mid-word");
+}

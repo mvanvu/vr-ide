@@ -1821,10 +1821,22 @@ fn show_and_focus(app: &mut App) {
     app.focus = Focus::Explorer;
 }
 
-/// Shows the explorer in the side column, in place of the CHANGES list (D-UX4-16).
+/// Shows the explorer in the side column, in place of the CHANGES list (D-UX4-16). Keys that
+/// were in the list, or that the open palette gives back to it on close, go to the explorer:
+/// a list that is not drawn never has the keys.
 fn take_side_column(app: &mut App) {
     app.explorer.visible = true;
     app.changes.shown = false;
+    if app.focus == Focus::Changes {
+        app.focus = Focus::Explorer;
+    }
+    if let Some(p) = app
+        .palette
+        .as_mut()
+        .filter(|p| p.prev_focus == Focus::Changes)
+    {
+        p.prev_focus = Focus::Explorer;
+    }
     ensure_loaded(app);
     app.dirty = true;
 }
@@ -3085,17 +3097,18 @@ fn op_job(app: &App, place: PlaceId) -> String {
 
 /// After a new entry was made on `place`: shown and selected; a new file opens (through its
 /// place). A new folder brings the explorer back in the side column (D-UX4-16) and gives it
-/// the keys only while they are still where they were at `from`, when the name was answered.
+/// the keys only while they are still where they were at `from`, when the name was answered;
+/// keys in the list it replaces move to it with the column ([`take_side_column`]).
 fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool, from: KeysAt) {
     let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
+    let unmoved = app.keys_unmoved(from);
     if folder {
         take_side_column(app);
     }
     expand_in(app, place, &dir);
     select_path(app, place, &path);
     if folder {
-        // The keys stay in the side column when the list there gave its place to the explorer.
-        if app.keys_unmoved(from) || app.focus == Focus::Changes {
+        if unmoved {
             app.focus = Focus::Explorer;
         }
     } else if place.is_local() {

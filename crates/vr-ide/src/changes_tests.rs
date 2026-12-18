@@ -1386,3 +1386,150 @@ fn diff_tab_draws_no_indent_guides_and_no_bracket_box() {
         }
     }
 }
+
+#[test]
+fn ssh_late_new_folder_moves_the_saved_list_focus_to_the_explorer() {
+    let f = repo();
+    f.write("a.txt", "remote edit\n");
+    let (mut app, server, _id) = ssh_review(&f);
+    app.focus = Focus::Editor;
+    server.link().cut();
+    new_folder(&mut app, &f.dir, "made");
+    assert_eq!(crate::place_jobs::pending(&app), 1, "the answer is late");
+    // Meanwhile the user goes to the list and opens the palette from there.
+    app.focus = Focus::Changes;
+    crate::commands::palette::open(&mut app);
+    server.link().heal();
+    wait(&mut app, "the new folder", |a| {
+        crate::place_jobs::pending(a) == 0
+    });
+    assert!(f.dir.join("made").is_dir());
+    assert!(!app.changes.shown, "the explorer took the column back");
+    assert_eq!(app.focus, Focus::Palette, "the palette keeps the keys");
+    // Closing the palette gives the keys to the part drawn in the list's place.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.palette.is_none());
+    assert_eq!(app.focus, Focus::Explorer);
+    stray_keys_keep_and_revert_nothing(&mut app);
+    assert_eq!(app.focus, Focus::Explorer);
+    // The list has the keys and its cursor moved when the answer comes: the keys go along
+    // with the column to the explorer.
+    open_list(&mut app);
+    assert!(app.changes.shown);
+    assert_eq!(app.focus, Focus::Changes);
+    server.link().cut();
+    new_folder(&mut app, &f.dir, "made2");
+    assert!(crate::place_jobs::pending(&app) >= 1, "the answer is late");
+    press(&mut app, KeyCode::Down);
+    server.link().heal();
+    wait(&mut app, "the second folder", |a| {
+        crate::place_jobs::pending(a) == 0
+    });
+    assert!(f.dir.join("made2").is_dir());
+    assert!(!app.changes.shown);
+    assert_eq!(app.focus, Focus::Explorer);
+    stray_keys_keep_and_revert_nothing(&mut app);
+}
+
+#[test]
+fn keys_never_reach_a_hidden_changes_list() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    select(&mut app, "a.txt");
+    // The focus left on the list after it gave its column away, by whatever route.
+    app.changes.shown = false;
+    app.focus = Focus::Changes;
+    stray_keys_keep_and_revert_nothing(&mut app);
+}
+
+/// The diff tab of `x` has the keys back from the list (list Esc) when the diff of `a`, asked
+/// from the list before, lands in that tab: the first `k`, meant for `x`, names `a` and keeps
+/// nothing; the next one keeps `a`, the file shown.
+fn swap_under_the_keys_names_the_file_first(app: &mut App, x: &str, a: &str) {
+    open_diff_of(app, x);
+    ask_diff(app, a);
+    // Esc dismisses a notice before it reaches the list.
+    app.notices.clear();
+    press(app, KeyCode::Esc);
+    assert!(
+        changes::diff_active(app),
+        "Esc gave the keys to the diff of {x}"
+    );
+    settle(app);
+    assert!(changes::diff_active(app));
+    assert_eq!(app.changes.diff.as_ref().unwrap().change.label(), a);
+    let before = rows(app);
+    let named = |app: &App| {
+        texts(app, NoticeLevel::Info)
+            .iter()
+            .filter(|t| t.contains(a))
+            .count()
+    };
+    let said = named(app);
+    press(app, KeyCode::Char('k'));
+    settle(app);
+    assert_eq!(
+        app.changes.kept_count(),
+        0,
+        "the k meant for {x} keeps nothing"
+    );
+    assert_eq!(rows(app), before);
+    assert_eq!(named(app), said + 1, "{:?}", texts(app, NoticeLevel::Info));
+    press(app, KeyCode::Char('k'));
+    settle(app);
+    assert_eq!(app.changes.kept_count(), 1);
+    let gone = format!(" {a}");
+    assert!(
+        !rows(app).iter().any(|r| r.ends_with(&gone)),
+        "{:?}",
+        rows(app)
+    );
+}
+
+#[test]
+fn diff_swapped_under_the_keys_names_the_file_first() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    swap_under_the_keys_names_the_file_first(&mut app, "c.txt", "a.txt");
+    // `r` the same: the first names the file shown, the next asks to revert that one.
+    open_diff_of(&mut app, "c.txt");
+    ask_diff(&mut app, "b.txt");
+    app.notices.clear();
+    press(&mut app, KeyCode::Esc);
+    settle(&mut app);
+    assert!(changes::diff_active(&app));
+    press(&mut app, KeyCode::Char('r'));
+    assert!(app.dialog.is_none(), "the r meant for c.txt asks nothing");
+    press(&mut app, KeyCode::Char('r'));
+    let asked = app.dialog.as_ref().map(|d| match &d.action {
+        crate::commands::dialog::DialogAction::ChangesRevert(c) => c.label(),
+        _ => String::new(),
+    });
+    assert_eq!(asked.as_deref(), Some("b.txt"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("b.txt")).unwrap(),
+        "edited\n"
+    );
+}
+
+#[test]
+fn ssh_diff_swapped_under_the_keys_names_the_file_first() {
+    let f = three_edited();
+    let (mut app, _server, _id) = ssh_review(&f);
+    swap_under_the_keys_names_the_file_first(&mut app, "c.txt", "a.txt");
+}
+
+#[test]
+fn a_diff_asked_and_waited_for_acts_at_once() {
+    let f = three_edited();
+    let mut app = review_app(&f);
+    open_diff_of(&mut app, "c.txt");
+    // Back to the list, Enter on a.txt, and nothing else until it shows.
+    open_diff_of(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('k'));
+    settle(&mut app);
+    assert_eq!(app.changes.kept_count(), 1);
+    assert_eq!(rows(&app), ["M b.txt", "M c.txt"]);
+}

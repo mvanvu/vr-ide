@@ -1563,7 +1563,11 @@ impl App {
             self.dismiss_notice();
             return;
         }
-        if self.focus == Focus::Changes && crate::changes::handle_key(self, &key) {
+        // Keys never go to a CHANGES list that is not drawn: its Keep and Revert act unseen.
+        if self.focus == Focus::Changes
+            && self.changes.shown
+            && crate::changes::handle_key(self, &key)
+        {
             return;
         }
         // The explorer's navigation keys are built in like the editor's cursor keys, but a

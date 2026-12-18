@@ -148,6 +148,9 @@ pub enum Line {
 pub struct DiffShown {
     pub change: Change,
     pub kinds: Vec<Option<DiffKind>>,
+    /// This diff replaced another file's in the tab while the user was not waiting for it: the
+    /// next `k` or `r` there may be meant for the file shown before, so it only names this one.
+    swapped: bool,
 }
 
 /// A path the user kept: hidden from the list while git reports the same status for it and
@@ -791,9 +794,23 @@ pub fn diff_tab_name(app: &App) -> Option<String> {
 
 /// Writes the diff into the diff tab (made when there is none). The tab comes forward with the
 /// keys when [`may_take_keys`]; otherwise it is filled in the background and the keys and the
-/// active tab stay where they are.
+/// active tab stay where they are. Another file's diff replaced in the tab, unless the answer
+/// comes forward on keys unmoved since the request, is marked [`DiffShown::swapped`].
 fn show_diff(app: &mut App, change: Change, body: DiffBody) {
     let take = may_take_keys(app);
+    let waited = take
+        && app
+            .changes
+            .diff_from
+            .is_some_and(|from| app.keys_unmoved(from));
+    let tab = app.views.iter().position(|v| v.title == Some(DIFF_TITLE));
+    let swapped = !waited
+        && tab.is_some()
+        && app
+            .changes
+            .diff
+            .as_ref()
+            .is_some_and(|d| d.swapped || d.change.key() != change.key());
     let mut text = format!(
         "{}  {}    k {} · r {}",
         change.letter(),
@@ -831,8 +848,12 @@ fn show_diff(app: &mut App, change: Change, body: DiffBody) {
     let mut doc = Document::untitled();
     doc.buffer = vr_core::Buffer::from_str(&text);
     doc.read_only = true;
-    app.changes.diff = Some(DiffShown { change, kinds });
-    match app.views.iter().position(|v| v.title == Some(DIFF_TITLE)) {
+    app.changes.diff = Some(DiffShown {
+        change,
+        kinds,
+        swapped,
+    });
+    match tab {
         Some(i) => {
             app.docs[i] = doc;
             app.views[i].top = 0;
@@ -1736,13 +1757,26 @@ pub fn handle_diff_key(app: &mut App, key: &crossterm::event::KeyEvent) -> bool 
     if !diff_active(app) || !key.modifiers.is_empty() {
         return false;
     }
+    let swapped = app.changes.diff.as_ref().is_some_and(|d| d.swapped);
     match key.code {
+        KeyCode::Char('k' | 'r') if swapped => name_swapped_file(app),
         KeyCode::Char('k') => keep(app),
         KeyCode::Char('r') => revert(app),
         _ => return false,
     }
     app.dirty = true;
     true
+}
+
+/// The first `k` or `r` after the diff tab's file was swapped: names the file shown now and
+/// acts on nothing; the next one acts on that file.
+fn name_swapped_file(app: &mut App) {
+    let Some(d) = app.changes.diff.as_mut() else {
+        return;
+    };
+    d.swapped = false;
+    let path = sanitize(&d.change.label());
+    app.info(app.tf("changes.swapped", &[("path", &path)]));
 }
 
 /// A click on a file row selects it and opens its diff; the wheel scrolls.

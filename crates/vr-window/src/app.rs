@@ -15,7 +15,7 @@ use crossterm::event::Event;
 use ratatui::Terminal;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{Ime, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Window, WindowId};
@@ -434,7 +434,6 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                         live.window.set_ime_allowed(false);
                         live.window.set_ime_allowed(true);
                         live.control.ime.reset();
-                        self.handler.ime_input(false);
                     }
                 }
                 live.blink.reset(Instant::now());
@@ -455,12 +454,7 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                 is_synthetic: true, ..
             } => {}
             WindowEvent::KeyboardInput { event, .. } => {
-                // While composing, the key goes to the input method, not to the app.
-                let held = live.ime.is_composing();
                 let keys = live.ime.key(&KeyInput::from(&event), live.mods);
-                if held {
-                    self.handler.ime_input(live.ime.is_composing());
-                }
                 live.events.extend(keys.into_iter().map(Event::Key));
                 if live.ime.take_cancel_request() {
                     // Esc dropped the composition: the IME must forget it too.
@@ -472,9 +466,6 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
             }
             WindowEvent::Ime(ime) => {
                 let keys = live.ime.ime(&ime);
-                if !matches!(ime, Ime::Enabled) {
-                    self.handler.ime_input(live.ime.is_composing());
-                }
                 live.events.extend(keys.into_iter().map(Event::Key));
                 live.blink.reset(Instant::now());
             }
@@ -503,6 +494,10 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                 live.events.extend(wheel.into_iter().map(Event::Mouse));
             }
             _ => {}
+        }
+        // Typing through the input method reaches the app as no key until it is committed.
+        if let Some(composing) = live.ime.take_activity() {
+            self.handler.ime_input(composing);
         }
     }
 
