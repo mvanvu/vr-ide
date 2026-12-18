@@ -164,7 +164,7 @@ fn the_icon_takes_no_name_space_at_narrow_widths() {
             let (_d, _root, mut app) = shop();
             app.settings.explorer_icons = setting;
             let t = draw(&mut app, w, h);
-            let (y, text) = row_of(&t, &app, "a_rather");
+            let (_, text) = row_of(&t, &app, "a_rather");
             let area = app.explorer.area;
             let inner = usize::from(area.width - 1);
             let name: String = text.chars().skip(4).collect();
@@ -179,7 +179,6 @@ fn the_icon_takes_no_name_space_at_narrow_widths() {
                 // Cut only by the width, not by an extra column.
                 assert_eq!(text.chars().count(), inner, "{w}x{h}");
             }
-            let _ = y;
             shown.push(name);
         }
         assert_eq!(

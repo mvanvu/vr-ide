@@ -13,6 +13,9 @@ use crate::app::{App, Focus};
 use crate::commands::explorer::{Explorer, Row};
 use crate::commands::explorer_ssh::{self as es, SshRowKind};
 use crate::git::RowGit;
+
+/// Cells an icon glyph is drawn across.
+const ICON_CELLS: std::num::NonZeroU16 = std::num::NonZeroU16::new(2).unwrap();
 use crate::i18n::Lang;
 use crate::ssh_conn::model::ConnState;
 use crate::theme::{ExplorerKind, Theme};
@@ -203,7 +206,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 cell.set_char(symbol).set_style(base.fg(tone));
                 if glyphs {
                     cell.set_diff_option(CellDiffOption::ForcedWidth(
-                        std::num::NonZeroU16::new(2).unwrap_or(std::num::NonZeroU16::MIN),
+                        ICON_CELLS,
                     ));
                 }
             }

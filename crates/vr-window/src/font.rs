@@ -478,6 +478,15 @@ impl FontSet {
     /// so it keeps its shape and reaches either the box width or that share of the cell height,
     /// then centred both ways. `box_width` is one cell or two.
     fn icon(&mut self, cluster: &str, box_width: i32) -> Option<Vec<GlyphImage>> {
+        let full_width = box_width;
+        // A two-cell icon keeps half a cell of clear space on each side, so its ink never
+        // touches the name that starts in the next cell.
+        let cell = self.metrics.width as i32;
+        let box_width = if box_width > cell {
+            box_width - cell
+        } else {
+            box_width
+        };
         let height = self.metrics.height as i32;
         let max_height = (ICON_HEIGHT * height as f32).floor() as i32;
         let line_px = (self.font_px * self.config.line_height).round().max(1.0);
@@ -497,7 +506,7 @@ impl FontSet {
         }
         self.shaper.set_metrics(Metrics::new(self.font_px, line_px));
         let (left, top, right, bottom) = ink_box(&images);
-        let dx = (box_width - (right - left)) / 2 - left;
+        let dx = (full_width - (right - left)) / 2 - left;
         let dy = (height - (bottom - top)) / 2 - top;
         Some(
             images
@@ -505,7 +514,7 @@ impl FontSet {
                 .filter_map(|mut image| {
                     image.left += dx;
                     image.top += dy;
-                    crop(image, box_width, height)
+                    crop(image, full_width, height)
                 })
                 .collect(),
         )
@@ -1861,6 +1870,33 @@ mod icon_tests {
                     b - t,
                     m.width,
                     m.height
+                );
+            }
+        }
+    }
+
+    /// An icon forced into two cells leaves clear space before the name in the next cell: its ink
+    /// stays off the last pixel columns of the two cells, centred, and is not shrunk much.
+    #[test]
+    fn a_two_cell_icon_leaves_a_gap_before_the_name() {
+        for mut set in icon_sets() {
+            let w = set.metrics().width as i32;
+            for (name, ch) in icons::ALL {
+                let cluster = ch.to_string();
+                let one = inked_box(set.glyph_in(&cluster, GlyphStyle::default(), 1)).unwrap();
+                let (l, _, r, _) = inked_box(set.glyph_in(&cluster, GlyphStyle::default(), 2))
+                    .unwrap_or_else(|| panic!("{name} is blank"));
+                assert!(
+                    r <= 2 * w - w / 2 + 1,
+                    "{name}: ink x {l}..{r} reaches the last columns of {} px",
+                    2 * w
+                );
+                assert!(l >= w / 2 - 1, "{name}: ink starts at {l}");
+                assert!(
+                    (r - l) * 4 >= (one.2 - one.0) * 3,
+                    "{name}: two-cell ink {} px is much smaller than one-cell {} px",
+                    r - l,
+                    one.2 - one.0
                 );
             }
         }
