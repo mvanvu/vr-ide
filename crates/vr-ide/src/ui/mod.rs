@@ -94,6 +94,7 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
             app.terminal.width_cols,
         );
     }
+    app.find.column_rows = Some(layout.editor.height);
     layout::place_find_box(&mut layout, find_bar::field_rows(app));
     if app.terminal.visible && !right {
         layout::place_terminal(&mut layout, area.height, app.terminal.height_percent);

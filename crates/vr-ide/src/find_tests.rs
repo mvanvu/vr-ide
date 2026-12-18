@@ -848,6 +848,27 @@ fn the_box_fields_keep_their_rows_with_the_terminal_shown() {
     assert_eq!(app.search.field, crate::commands::search::Field::Query);
 }
 
+/// D-UX4-34, EASE-4: keys typed in one burst after ctrl+r (no frame between) never reach a
+/// replace field the one-row box has no row for; Tab does not move there either.
+#[test]
+fn a_burst_after_ctrl_r_skips_the_replace_field_without_a_row() {
+    let (_d, _p, mut app, _) = app_with_file("foo bar\nfoo\n");
+    app.terminal.visible = true;
+    draw(&mut app, 40, 4);
+    app.handle_key(ctrl('f'));
+    typ(&mut app, "foo");
+    draw(&mut app, 40, 4);
+    assert_eq!(app.layout.find_bar.height, 1, "{:?}", app.layout);
+    app.handle_key(ctrl('r'));
+    typ(&mut app, "ZZ");
+    assert_eq!(app.find.replace.text(), "", "the hidden field took keys");
+    assert_eq!(app.find.input.text(), "fooZZ");
+    app.handle_key(key(KeyCode::Tab));
+    typ(&mut app, "Y");
+    assert_eq!(app.find.replace.text(), "");
+    assert_eq!(app.find.input.text(), "fooZZY");
+}
+
 /// D-UX4-34: with the terminal panel over the whole editor area only the find box's chords
 /// pass the undrawn editor, and only when the box gets a row; text keys and pastes never
 /// reach the editor there.

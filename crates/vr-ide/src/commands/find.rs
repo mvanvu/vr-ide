@@ -113,6 +113,9 @@ pub struct FindBar {
     /// Box area and its list area in the last frame.
     pub area: Rect,
     pub list_area: Rect,
+    /// Rows of the editor column the last frame split the box and the panel from; `None` before
+    /// the first frame.
+    pub column_rows: Option<u16>,
 }
 
 /// What `matches` were computed for.
@@ -333,6 +336,12 @@ fn selection_text(app: &App) -> Option<String> {
         .filter(|s| !s.contains(['\n', '\r']))
 }
 
+/// The last frame left the box room for its replace row (it never takes the editor column's
+/// last row); before any frame there is no answer against it.
+pub(crate) fn replace_row_fits(column_rows: Option<u16>) -> bool {
+    column_rows.is_none_or(|h| h >= 3)
+}
+
 /// Opens the box in File scope (with the replace field when `replace`) and gives it the
 /// keys. A selection on one line becomes the query (typed so that it searches literally),
 /// unless it is a match of the current query (reopening keeps what was searched for).
@@ -353,7 +362,7 @@ fn open_bar(app: &mut App, replace: bool) {
     f.open = true;
     f.scope = Scope::File;
     f.replace_mode = replace;
-    f.field = if replace && !f.input.text().is_empty() {
+    f.field = if replace && !f.input.text().is_empty() && replace_row_fits(f.column_rows) {
         Field::Replace
     } else {
         Field::Find
@@ -760,7 +769,8 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         KeyCode::Tab | KeyCode::BackTab if m.difference(KeyModifiers::SHIFT).is_empty() => {
             if app.find.replace_mode {
                 app.find.field = match app.find.field {
-                    Field::Find => Field::Replace,
+                    Field::Find if replace_row_fits(app.find.column_rows) => Field::Replace,
+                    Field::Find => Field::Find,
                     Field::Replace => Field::Find,
                 };
             }
