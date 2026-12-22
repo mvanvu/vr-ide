@@ -4,9 +4,9 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -19,7 +19,7 @@ use vr_remote::supervisor::{Attempt, Clock, Connector, Stop, Supervisor};
 use vr_remote::testkit::{self, ServerHandle};
 
 use crate::app::{App, Focus};
-use crate::app_tests::test_app;
+use crate::app_tests::{press, test_app};
 use crate::commands::file;
 use crate::media;
 use crate::media::testing::{cover_with, decode_with, has_picture, opening, play_with, started};
@@ -76,6 +76,65 @@ impl Clock for NoWait {
     fn wait(&mut self, _: Duration, _: &Stop) {}
 }
 
+/// Holds the workers of place jobs at each file they ask the server for, and lists those files.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<Held>,
+    moved: Condvar,
+}
+
+#[derive(Default)]
+struct Held {
+    asked: Vec<PathBuf>,
+    /// Askers from this number on wait; `None`: nobody but `only`.
+    from: Option<usize>,
+    /// The one asker that waits although the gate is open.
+    only: Option<usize>,
+}
+
+impl Gate {
+    fn ask(&self, path: &Path) {
+        if std::thread::current().name() != Some("vr-place-job") {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        let me = s.asked.len();
+        s.asked.push(path.to_path_buf());
+        while s.only == Some(me) || s.from.is_some_and(|from| me >= from) {
+            s = self.moved.wait(s).unwrap();
+        }
+    }
+
+    /// Whoever asks from now on waits.
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.from = Some(s.asked.len());
+    }
+
+    fn open(&self) {
+        self.open_but(None);
+    }
+
+    /// Lets every asker go on but number `only`.
+    fn open_but(&self, only: Option<usize>) {
+        let mut s = self.state.lock().unwrap();
+        (s.from, s.only) = (None, only);
+        self.moved.notify_all();
+    }
+
+    fn asked(&self) -> Vec<PathBuf> {
+        self.state.lock().unwrap().asked.clone()
+    }
+}
+
+/// A server file system whose place jobs wait at `gate`.
+fn gated(remote: &Remote, gate: &Arc<Gate>) -> RemoteFs {
+    let rfs = RemoteFs::new(remote.clone());
+    let gate = gate.clone();
+    rfs.set_locate_hook(move |path| gate.ask(path));
+    rfs
+}
+
 /// How the link comes back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Way {
@@ -95,6 +154,7 @@ struct Fx {
     links: Links,
     go: Sender<()>,
     decoded: Arc<Mutex<Vec<Vec<u8>>>>,
+    gate: Arc<Gate>,
     _dirs: [tempfile::TempDir; 2],
 }
 
@@ -124,7 +184,8 @@ fn server(files: &[(&str, &[u8])]) -> Fx {
     });
 
     let (remote, handle) = testkit::remote_at(install.path(), &prefix);
-    let rfs = RemoteFs::new(remote.clone());
+    let gate = Arc::default();
+    let rfs = gated(&remote, &gate);
     assert_eq!(rfs.open_root(&dir).unwrap(), dir);
     let links = Links::default();
     links.lock().unwrap().push((remote.clone(), handle));
@@ -156,6 +217,7 @@ fn server(files: &[(&str, &[u8])]) -> Fx {
         links,
         go,
         decoded,
+        gate,
         _dirs: [tmp, install],
     }
 }
@@ -231,12 +293,24 @@ impl Fx {
             self.relaunch();
             return self.settle();
         }
+        self.connect(vec![self.dir.clone()], Vec::new());
+        quiet(&mut self.app);
+    }
+
+    /// The user connects the place, whose link is down, again: the server has `folders` and
+    /// no longer `missing`.
+    fn connect(&mut self, folders: Vec<PathBuf>, missing: Vec<PathBuf>) {
         let state = SshState::Disconnected { gave_up: false };
         self.app.places.ssh_mut(self.place).unwrap().state = state;
         let (install, prefix) = (self._dirs[1].path(), self.base.join("srv"));
         let (remote, handle) = testkit::remote_at(install, &prefix);
-        let server = RemoteFs::new(remote.clone());
-        server.open_root(&self.dir).unwrap();
+        let server = gated(&remote, &self.gate);
+        for dir in &folders {
+            server.open_root(dir).unwrap();
+        }
+        for dir in &missing {
+            assert!(server.open_root(dir).is_err());
+        }
         self.links.lock().unwrap().push((remote.clone(), handle));
         let new = NewSsh {
             target: TARGET.into(),
@@ -244,11 +318,38 @@ impl Fx {
             life: Some(life_with(&remote, None)),
             remote,
             link: None,
-            folders: vec![self.dir.clone()],
+            folders,
             panel_tab: false,
         };
-        assert!(self.app.refill_ssh(self.place, new, Vec::new()).is_ok());
-        quiet(&mut self.app);
+        assert!(self.app.refill_ssh(self.place, new, missing).is_ok());
+    }
+
+    /// The link comes back while every place job is held; the window has taken it.
+    fn back_held(&mut self, way: Way) {
+        self.app.notices.clear();
+        self.gate.close();
+        match way {
+            Way::Alone => {
+                self.relaunch();
+                self.app.tick(Instant::now());
+            }
+            Way::Connect => self.connect(vec![self.dir.clone()], Vec::new()),
+        }
+    }
+
+    /// Waits until a place job has its answer, which the window has not taken yet.
+    fn answered(&mut self) {
+        let end = Instant::now() + PATIENCE;
+        while place_jobs::answered(&mut self.app) == 0 {
+            assert!(Instant::now() < end, "no answer came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Shows tab `i` and draws it.
+    fn show(&mut self, i: usize) {
+        self.app.set_active(i);
+        show(&mut self.app);
     }
 
     /// The names in the notices about files that changed while the link was down.
@@ -538,4 +639,231 @@ fn thirty_pictures_are_asked_for_in_one_job_that_starts_no_read_of_a_hidden_one(
     show(&mut fx.app);
     assert_eq!(started(&fx.app), before + 1, "only the shown tab reads");
     assert_eq!(fx.decodes(), 30);
+}
+
+#[test]
+fn thirty_changed_deleted_or_returned_pictures_never_start_more_than_one_job() {
+    let names: Vec<String> = (0..30).map(|n| format!("{n}.png")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"old"[..])).collect();
+    for way in [Way::Alone, Way::Connect] {
+        let mut fx = server(&files);
+        for n in &names {
+            fx.open(n);
+        }
+        for what in ["changed", "deleted", "returned"] {
+            let at = format!("{way:?}, {what}");
+            let gone = what == "deleted";
+            fx.drop_link();
+            for n in &names {
+                match gone {
+                    true => fx.delete(n),
+                    false => fx.write(n, what.as_bytes()),
+                }
+            }
+            fx.back_held(way);
+            assert_eq!(place_jobs::pending(&fx.app), 1, "{at}: one look");
+            fx.gate.open();
+            fx.answered();
+            fx.gate.close();
+            fx.app.tick(Instant::now());
+            // Only wrong marks need the second job.
+            let marks = usize::from(what != "changed");
+            assert_eq!(place_jobs::pending(&fx.app), marks, "{at}: one more");
+            fx.gate.open();
+            if marks > 0 {
+                fx.answered();
+                fx.app.tick(Instant::now());
+            }
+            assert_eq!(place_jobs::pending(&fx.app), 0, "{at}: nothing after it");
+            for i in 0..names.len() {
+                assert_eq!(fx.state(i) == DiskState::DeletedOnDisk, gone, "{at}: {i}");
+            }
+            let told: Vec<usize> = fx.told().iter().map(|l| l.split(", ").count()).collect();
+            match way {
+                Way::Alone => assert_eq!(told, [30], "{at}: {}", notices(&fx.app)),
+                Way::Connect => assert!(told.is_empty(), "{at}: {}", notices(&fx.app)),
+            }
+        }
+    }
+}
+
+#[test]
+fn the_reconnect_asks_for_no_picture_and_the_look_for_no_closed_one() {
+    let names = ["closed.png", "hidden.png", "shown.png"];
+    let mut fx = server(&names.map(|n| (n, &b"old"[..])));
+    for n in names {
+        fx.open(n);
+    }
+    fx.app.close_doc(0);
+    let before = fx.gate.asked().len();
+    fx.drop_link();
+    fx.relaunch();
+    assert_eq!(fx.gate.asked().len(), before);
+    fx.settle();
+    let open = ["hidden.png", "shown.png"].map(|n| fx.dir.join(n));
+    assert_eq!(fx.gate.asked()[before..], open);
+}
+
+/// The server never follows such a link for a look, so only the tab's own read can tell.
+#[test]
+fn a_picture_behind_a_link_out_is_marked_and_put_right_when_its_file_goes_and_comes_back() {
+    for way in [Way::Alone, Way::Connect] {
+        for hidden in [false, true] {
+            let at = format!("{way:?}, hidden: {hidden}");
+            let mut fx = server(&[("b.png", b"other")]);
+            let out = fx.disk.with_file_name("out.png");
+            fs::write(&out, b"old").unwrap();
+            symlink("../out.png", fx.disk.join("a.png")).unwrap();
+            let path = fx.dir.join("a.png");
+            place_jobs::open_at(&mut fx.app, fx.place, path, true);
+            show(&mut fx.app);
+            assert!(fx.info(0).starts_with(&made_from(3)), "{}", fx.info(0));
+            fx.open("b.png");
+            let rest = usize::from(hidden);
+            fx.show(rest);
+            fx.away(way, |_| fs::remove_file(&out).unwrap());
+            fx.show(0);
+            assert_eq!(fx.state(0), DiskState::DeletedOnDisk, "{at}");
+            assert!(has_picture(&fx.app, 0), "{at}: the last picture");
+            fx.show(rest);
+            fx.away(way, |_| fs::write(&out, b"newer").unwrap());
+            assert_eq!(fx.state(0), DiskState::InSync, "{at}: the mark goes");
+            fx.show(0);
+            assert!(fx.info(0).starts_with(&made_from(5)), "{at}");
+            assert_eq!(fx.state(0), DiskState::InSync, "{at}");
+        }
+    }
+}
+
+#[test]
+fn the_last_picture_stays_marked_when_its_folder_is_gone_at_a_connect() {
+    let names = ["hidden.png", "waits.png", "shown.png"];
+    let mut fx = server(&names.map(|n| (n, &b"old"[..])));
+    let tabs = names.map(|n| fx.open(n));
+    // Hidden, so it reads its file only when it is shown.
+    fx.write("waits.png", b"newer");
+    fx.event("waits.png");
+    fx.drop_link();
+    fs::remove_dir_all(&fx.disk).unwrap();
+    fx.connect(Vec::new(), vec![fx.dir.clone()]);
+    quiet(&mut fx.app);
+    show(&mut fx.app);
+    for i in tabs {
+        assert_eq!(fx.state(i), DiskState::DeletedOnDisk, "{}", names[i]);
+        fx.show(i);
+        assert_eq!(fx.state(i), DiskState::DeletedOnDisk, "{}", names[i]);
+        let said = media::message(&fx.app, i);
+        assert!(has_picture(&fx.app, i), "{}: {said}", names[i]);
+    }
+    fx.drop_link();
+    fs::create_dir_all(&fx.disk).unwrap();
+    for n in names {
+        fx.write(n, b"restored");
+    }
+    fx.connect(vec![fx.dir.clone()], Vec::new());
+    quiet(&mut fx.app);
+    for i in tabs {
+        assert_eq!(fx.state(i), DiskState::InSync, "{}", names[i]);
+        fx.show(i);
+        assert!(fx.info(i).starts_with(&made_from(8)), "{}", names[i]);
+    }
+}
+
+#[test]
+fn a_picture_of_a_folder_that_is_not_open_any_more_stays_as_it_is() {
+    let mut fx = server(&[("hidden.png", b"old"), ("shown.png", b"old")]);
+    let tabs = ["hidden.png", "shown.png"].map(|n| fx.open(n));
+    let reads = started(&fx.app);
+    fx.drop_link();
+    fx.connect(Vec::new(), Vec::new());
+    quiet(&mut fx.app);
+    for i in tabs {
+        fx.show(i);
+        assert!(has_picture(&fx.app, i), "{}", media::message(&fx.app, i));
+        assert_eq!(fx.state(i), DiskState::InSync);
+    }
+    assert_eq!(started(&fx.app), reads);
+}
+
+#[test]
+fn a_declined_link_is_asked_about_only_when_the_file_is_opened_again() {
+    for way in [Way::Alone, Way::Connect] {
+        let mut fx = server(&[]);
+        fs::write(fx.disk.with_file_name("out.png"), b"old").unwrap();
+        symlink("../out.png", fx.disk.join("a.png")).unwrap();
+        fx.open("a.png");
+        assert!(fx.app.dialog.is_some());
+        // Cancel is selected.
+        press(&mut fx.app, "enter");
+        assert!(fx.app.dialog.is_none());
+        fx.away(way, |_| {});
+        show(&mut fx.app);
+        assert!(fx.app.dialog.is_none(), "{way:?}: nobody asked");
+        let path = fx.dir.join("a.png");
+        place_jobs::files_changed(&mut fx.app, fx.place, vec![path]);
+        show(&mut fx.app);
+        assert!(fx.app.dialog.is_none(), "{way:?}: nor after a list");
+        assert_eq!(media::message(&fx.app, 0), fx.app.t("media.outside"));
+        fx.open("a.png");
+        assert!(fx.app.dialog.is_some(), "{way:?}: opened again");
+    }
+}
+
+#[test]
+fn a_change_the_shown_tab_read_before_the_look_is_still_named() {
+    let mut fx = server(&[("a.png", b"old")]);
+    let i = fx.open("a.png");
+    fx.drop_link();
+    fx.write("a.png", b"newer");
+    fx.back_held(Way::Alone);
+    show(&mut fx.app);
+    assert!(fx.info(i).starts_with(&made_from(5)), "{}", fx.info(i));
+    assert_eq!(fx.told(), Vec::<String>::new(), "the look is held");
+    fx.gate.open();
+    quiet(&mut fx.app);
+    assert_eq!(fx.told(), ["a.png"]);
+}
+
+#[test]
+fn a_file_that_is_back_before_the_mark_is_confirmed_gets_no_mark() {
+    for way in [Way::Alone, Way::Connect] {
+        let mut fx = server(&[("a.png", b"old")]);
+        let i = fx.open("a.png");
+        fx.drop_link();
+        fx.delete("a.png");
+        fx.back_held(way);
+        fx.gate.open();
+        fx.answered();
+        fx.gate.close();
+        fx.write("a.png", b"newer");
+        fx.app.tick(Instant::now());
+        assert_eq!(place_jobs::pending(&fx.app), 1, "{way:?}: asked again");
+        assert_eq!(fx.state(i), DiskState::InSync, "{way:?}");
+        fx.gate.open();
+        quiet(&mut fx.app);
+        assert_eq!(fx.state(i), DiskState::InSync, "{way:?}");
+    }
+}
+
+#[test]
+fn a_mark_is_confirmed_only_after_the_earlier_check_of_the_same_file() {
+    let mut fx = server(&[("a.png", b"old")]);
+    let i = fx.open("a.png");
+    fx.drop_link();
+    fx.delete("a.png");
+    fx.relaunch();
+    fx.gate.close();
+    let first = fx.gate.asked().len();
+    let ev = vr_core::FsEvent::Modified(fx.dir.join("a.png"));
+    fx.app.apply_place_event(fx.place, ev);
+    fx.app.tick(Instant::now());
+    assert_eq!(place_jobs::pending(&fx.app), 2, "the check and the look");
+    fx.gate.open_but(Some(first));
+    fx.answered();
+    fx.app.tick(Instant::now());
+    assert_eq!(place_jobs::pending(&fx.app), 2, "the confirmation waits");
+    assert_eq!(fx.state(i), DiskState::InSync);
+    fx.gate.open();
+    quiet(&mut fx.app);
+    assert_eq!(fx.state(i), DiskState::DeletedOnDisk);
 }

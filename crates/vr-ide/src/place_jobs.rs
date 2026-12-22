@@ -1639,7 +1639,10 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
         return;
     }
     if crate::media::is(app, i) {
-        return recheck_media(app, i, what, keys, quiet);
+        if place.is_local() {
+            return crate::media::recheck(app, i);
+        }
+        return recheck_media(app, place, vec![path.to_path_buf()], what, quiet);
     }
     let doc = &app.docs[i];
     let before = doc.disk_state;
@@ -1719,58 +1722,106 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
     );
 }
 
-/// [`recheck_at`] of media tab `i`: asks only whether its file (the one of `keys`) is still
-/// there; the tab reads it again itself when it is shown, and no text is ever put in it.
-fn recheck_media(app: &mut App, i: usize, what: String, keys: Vec<At>, quiet: bool) {
-    let place = place_of(app, i);
-    if place.is_local() {
-        return crate::media::recheck(app, i);
+/// [`recheck_at`] of the media tabs on `place`'s server files `paths`, in one job: asks only
+/// whether each file is still there; its tab reads it again itself when it is shown, and no text
+/// is ever put in it.
+fn recheck_media(app: &mut App, place: PlaceId, paths: Vec<PathBuf>, what: String, quiet: bool) {
+    let keys: Vec<At> = paths.iter().map(|p| At::new(place, p.clone())).collect();
+    if blocked(app, &keys) {
+        let name = what.clone();
+        defer(app, what, keys, move |app| {
+            recheck_media(app, place, paths, name, quiet)
+        });
+        return;
     }
     let fs = fs_of(app, place);
-    let doc_ref = DocRef::of(app, i);
-    let path = app.docs[i].path.clone();
-    let Some(at) = keys.first().cloned() else {
-        return;
-    };
     run_on(
         app,
         place,
         keys,
         what,
-        move || fs.ok_or_else(place_gone)?.seen(&at),
-        move |app, seen, _| {
-            let Some(i) = doc_ref.find(app).filter(|&i| app.docs[i].path == path) else {
-                return;
-            };
-            match seen {
-                Ok(seen) => crate::media::checked(app, i, is_absent(&seen), quiet),
-                // The next reconnect asks again ([`recheck_media_tabs`]).
-                Err(e) if is_disconnected(&e) => {}
-                Err(_) => crate::media::checked(app, i, false, quiet),
+        move || match fs {
+            Some(fs) => look_at(&fs, place, paths),
+            None => Vec::new(),
+        },
+        move |app, looks, _| {
+            for look in looks {
+                if let Some(i) = media_tab(app, place, &look.path) {
+                    crate::media::checked(app, i, look.gone, quiet);
+                }
             }
         },
     );
 }
 
+/// The media tab of `place`'s file `path`.
+fn media_tab(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
+    find(app, place, path).filter(|&i| crate::media::is(app, i))
+}
+
+/// What the server said about the file of a media tab.
+struct Look {
+    path: PathBuf,
+    gone: bool,
+    /// Another version than before the link was lost.
+    changed: bool,
+}
+
+/// Asks the server for each of `paths` (a job's worker). A file the lost link gave no answer for
+/// is left out: the next reconnect asks again ([`recheck_media_tabs`]).
+fn look_at(fs: &PlaceFs, place: PlaceId, paths: Vec<PathBuf>) -> Vec<Look> {
+    let mut looks = Vec::new();
+    for path in paths {
+        let (gone, changed) = match fs.seen(&At::new(place, path.clone())) {
+            Ok(seen) => (is_absent(&seen), remote_file::take_changed_away()),
+            Err(e) if is_disconnected(&e) => continue,
+            // Not known to be gone: `seen` refuses a link out of the folder even after the
+            // user's yes, so only the tab's own read can tell.
+            Err(_) => (false, false),
+        };
+        looks.push(Look {
+            path,
+            gone,
+            changed,
+        });
+    }
+    looks
+}
+
+/// Lets media tab `i` read its file again when it is shown. A deleted file keeps its mark until
+/// the server says that it is back, and a link the user declined asks only when it is opened.
+fn read_when_shown(app: &mut App, i: usize) {
+    if app.docs[i].disk_state != DiskState::DeletedOnDisk && !declined(app, i) {
+        crate::media::checked(app, i, false, true);
+    }
+}
+
+/// Whether media tab `i` waits behind the question about a link out of the folder.
+fn declined(app: &App, i: usize) -> bool {
+    crate::media::message(app, i) == app.t("media.outside")
+}
+
 /// SSH place `place` has its link again: each of its picture and video tabs reads its file again
-/// when it is shown (at once for a video's player), and one job asks which files are gone or
-/// back, for the marks of the hidden tabs. No notice.
+/// when it is shown (at once for a video's player). One job asks for all their files, one notice
+/// names the changed ones, and one more job confirms the marks that are wrong.
 pub(crate) fn recheck_media_tabs(app: &mut App, place: PlaceId) {
-    let mut tabs = Vec::new();
+    let mut paths = Vec::new();
     for i in 0..app.docs.len() {
-        if place_of(app, i) != place || !crate::media::is(app, i) {
+        if place_of(app, i) != place || !crate::media::is(app, i) || declined(app, i) {
             continue;
         }
-        let Some(path) = app.docs[i].path.clone() else {
+        let (Some(path), Some(ssh)) = (app.docs[i].path.clone(), app.places.ssh(place)) else {
             continue;
         };
-        // A deleted file keeps its mark until the server says that it is back.
-        if app.docs[i].disk_state != DiskState::DeletedOnDisk {
-            crate::media::checked(app, i, false, true);
+        if ssh.ws.root_of(&path).is_some() {
+            read_when_shown(app, i);
+            paths.push(path);
+        } else if ssh.missing.iter().any(|dir| path.starts_with(dir)) {
+            // Known without asking: the folder itself is gone.
+            crate::media::checked(app, i, true, true);
         }
-        tabs.push(path);
     }
-    let Some(fs) = fs_of(app, place).filter(|_| !tabs.is_empty()) else {
+    let Some(fs) = fs_of(app, place).filter(|_| !paths.is_empty()) else {
         return;
     };
     let what = app.tf(
@@ -1781,33 +1832,39 @@ pub(crate) fn recheck_media_tabs(app: &mut App, place: PlaceId) {
         app,
         place,
         Vec::new(),
-        what,
-        move || -> Vec<(PathBuf, bool)> {
-            tabs.into_iter()
-                .filter_map(|path| {
-                    let seen = fs.seen(&At::new(place, path.clone())).ok()?;
-                    Some((path, is_absent(&seen)))
+        what.clone(),
+        move || look_at(&fs, place, paths),
+        move |app, looks, _| {
+            let mut changed: Vec<String> = looks
+                .iter()
+                .filter(|l| l.changed && find(app, place, &l.path).is_some())
+                .map(|l| shown(app, &l.path))
+                .collect();
+            changed.sort();
+            if !changed.is_empty() {
+                app.info(app.tf("rfile.changed_list", &[("list", &changed.join(", "))]));
+            }
+            // Asked again: this job holds no file, so its answer may be older than a change the
+            // watcher told meanwhile.
+            let wrong: Vec<PathBuf> = looks
+                .into_iter()
+                .filter(|l| {
+                    media_tab(app, place, &l.path).is_some_and(|i| {
+                        l.gone != (app.docs[i].disk_state == DiskState::DeletedOnDisk)
+                    })
                 })
-                .collect()
-        },
-        move |app, answers, _| {
-            for (path, gone) in answers {
-                let marked = find(app, place, &path)
-                    .filter(|&i| crate::media::is(app, i))
-                    .map(|i| app.docs[i].disk_state == DiskState::DeletedOnDisk);
-                // Asked again: this job holds no file, so its answer may be older than a change
-                // the watcher told meanwhile.
-                if marked.is_some_and(|m| m != gone) {
-                    recheck_at(app, place, &path, true);
-                }
+                .map(|l| l.path)
+                .collect();
+            if !wrong.is_empty() {
+                recheck_media(app, place, wrong, what, true);
             }
         },
     );
 }
 
-/// Files that changed on SSH place `place`'s server while its link was down (the place's
-/// supervisor's list after a reconnect, AC-R14): each open tab of that place on one of them
-/// is re-checked, and one notice names them.
+/// Files the server of SSH place `place` changed while its link was down (AC-R14): one notice names
+/// the open ones and each text tab on one is re-checked. The marks of media tabs are left to
+/// [`recheck_media_tabs`], which follows each list.
 pub fn files_changed(app: &mut App, place: PlaceId, paths: Vec<PathBuf>) {
     let open: Vec<PathBuf> = paths
         .into_iter()
@@ -1819,6 +1876,9 @@ pub fn files_changed(app: &mut App, place: PlaceId, paths: Vec<PathBuf>) {
     let list: Vec<String> = open.iter().map(|p| shown(app, p)).collect();
     app.info(app.tf("rfile.changed_list", &[("list", &list.join(", "))]));
     for p in open {
-        recheck_at(app, place, &p, true);
+        match media_tab(app, place, &p) {
+            Some(i) => read_when_shown(app, i),
+            None => recheck_at(app, place, &p, true),
+        }
     }
 }

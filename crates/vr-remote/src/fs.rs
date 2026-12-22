@@ -51,6 +51,8 @@ pub const PER_MIB: Duration = Duration::from_secs(1);
 const MIB: u64 = 1024 * 1024;
 /// Token re-checks after a reconnect that run at once ([`RemoteFs::changed_docs`]).
 const HASHES_IN_FLIGHT: usize = 8;
+/// Files whose version is kept after a read as a picture or video.
+const MAX_VIEWED: usize = 4096;
 
 /// Why a remote file call failed, carried inside the `io::Error` of a `DocError::Io` or
 /// `FsOpError::Io` so the caller can tell the cases apart ([`failure`]).
@@ -115,6 +117,15 @@ pub enum Listed {
 thread_local! {
     /// What the last `children` call on this thread gave ([`take_listed`]).
     static LISTED: std::cell::Cell<Option<Listed>> = const { std::cell::Cell::new(None) };
+    /// What the last `seen` call on this thread found ([`take_changed_away`]).
+    static CHANGED_AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `true` when the last [`RemoteFs`] `seen` call on this thread asked for a file `read_media`
+/// read and its version is another one than the last known before the link was lost, also when
+/// the file is gone or was read again since. Taken once; `false` when that call failed.
+pub fn take_changed_away() -> bool {
+    CHANGED_AWAY.with(std::cell::Cell::take)
 }
 
 /// What the last [`RemoteFs`] `children` call on this thread gave, and forgets it: `None`
@@ -262,6 +273,56 @@ struct DocMeta {
     max_highlight: u64,
 }
 
+/// The versions (`None`: absent) of a file read as a picture or video.
+#[derive(Debug)]
+struct Viewed {
+    /// The last one and the link generation that gave it.
+    seen: Option<(u64, Option<Token>)>,
+    /// The last one of the link before that.
+    before: Option<Option<Token>>,
+    used: Instant,
+}
+
+impl Viewed {
+    /// Keeps `now` as the version the link `generation` gave, unless a newer link already gave
+    /// one. `true` when the file is another one than before the link was lost.
+    fn note(&mut self, generation: u64, now: Option<Token>) -> bool {
+        self.used = Instant::now();
+        match self.seen {
+            Some((g, _)) if g > generation => {}
+            Some((g, last)) if g < generation => {
+                self.before = Some(last);
+                self.seen = Some((generation, now));
+            }
+            _ => self.seen = Some((generation, now)),
+        }
+        matches!((self.before, self.seen), (Some(b), Some((_, n))) if b != n)
+    }
+}
+
+/// Marks `p` as used now; a new one takes the place of the one unused longest when `map` is full.
+fn use_viewed(map: &mut HashMap<PathBuf, Viewed>, p: &Path) {
+    let used = Instant::now();
+    if let Some(v) = map.get_mut(p) {
+        v.used = used;
+        return;
+    }
+    if map.len() >= MAX_VIEWED {
+        let oldest = map.iter().min_by_key(|(_, v)| v.used);
+        if let Some(old) = oldest.map(|(p, _)| p.clone()) {
+            map.remove(&old);
+        }
+    }
+    map.insert(
+        p.to_path_buf(),
+        Viewed {
+            seen: None,
+            before: None,
+            used,
+        },
+    );
+}
+
 /// A save whose bytes all went out but whose answer never came (link down, deadline).
 #[derive(Clone)]
 struct LostSave {
@@ -287,10 +348,12 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Shared {
     pub(crate) remote: Remote,
     roots: Mutex<Vec<RootInfo>>,
+    /// Folders the helper answered to be gone, or no folder any more, when they were opened.
+    gone_roots: Mutex<HashSet<PathBuf>>,
     docs: Mutex<HashMap<PathBuf, DocMeta>>,
-    /// The version last seen (`None`: absent) of each file `read_media` read. Only for
-    /// [`RemoteFs::changed_docs`]: never the version a save expects.
-    media: Mutex<HashMap<PathBuf, Option<Token>>>,
+    /// The files `read_media` read. Only for [`take_changed_away`]: never the version a save
+    /// expects.
+    media: Mutex<HashMap<PathBuf, Viewed>>,
     outside_ok: Mutex<HashSet<PathBuf>>,
     lost: Mutex<Vec<LostSave>>,
     cache: Cache,
@@ -408,7 +471,8 @@ impl Shared {
     }
 
     fn set_token(&self, p: &Path, token: Option<Token>, max_highlight: Option<u64>) {
-        // The file is held as text now: its text token is the one to compare.
+        // Held as text now: its text token is the one to compare, and a picture read still
+        // under way finds no entry to note its version in.
         lock(&self.media).remove(p);
         let mut docs = lock(&self.docs);
         let e = docs.entry(p.to_path_buf()).or_insert(DocMeta {
@@ -419,6 +483,23 @@ impl Shared {
         if let Some(m) = max_highlight {
             e.max_highlight = m;
         }
+    }
+
+    /// Keeps the version `live` gave of a file read as a picture or video ([`Viewed::note`]);
+    /// any other file is left alone.
+    fn note_viewed(&self, live: &Live, p: &Path, now: Option<Token>) -> bool {
+        let Ok((_, generation)) = &live.0 else {
+            return false;
+        };
+        lock(&self.media)
+            .get_mut(p)
+            .is_some_and(|v| v.note(*generation, now))
+    }
+
+    /// `p` lies in no open folder but in one that was gone when it was to be opened.
+    fn in_gone_root(&self, p: &Path) -> bool {
+        matches!(self.root_of(p), Err(Unplaced::NotInRoot))
+            && lock(&self.gone_roots).iter().any(|r| p.starts_with(r))
     }
 
     fn outside_allowed(&self, p: &Path) -> bool {
@@ -609,6 +690,7 @@ impl RemoteFs {
             sh: Arc::new(Shared {
                 remote,
                 roots: Mutex::new(Vec::new()),
+                gone_roots: Mutex::new(HashSet::new()),
                 docs: Mutex::new(HashMap::new()),
                 media: Mutex::new(HashMap::new()),
                 outside_ok: Mutex::new(HashSet::new()),
@@ -644,15 +726,20 @@ impl RemoteFs {
             path: path.as_os_str().as_bytes().to_vec(),
         };
         let live = self.sh.live();
+        let answer = live.call(req, self.sh.call_deadline());
+        if let Err(RemoteError::Rpc(RpcError::NotFound | RpcError::NotDir)) = &answer {
+            lock(&self.sh.gone_roots).insert(path.to_path_buf());
+        }
         let Response::Root {
             root,
             real,
             dev,
             ino,
-        } = live.call(req, self.sh.call_deadline())?
+        } = answer?
         else {
             return Err(RemoteError::Disconnected);
         };
+        lock(&self.sh.gone_roots).remove(path);
         let real = PathBuf::from(OsString::from_vec(real));
         if !normal_absolute(&real) {
             // Every file of the root is named below this path: a `..`, `.` or doubled slash
@@ -807,16 +894,17 @@ impl RemoteFs {
     /// a held save is left to that save's resend, which reports its own conflict.
     pub(crate) fn changed_docs(&self) -> Vec<PathBuf> {
         let held: HashSet<PathBuf> = lock(&self.sh.lost).iter().map(|l| l.path.clone()).collect();
-        let mut known: HashMap<PathBuf, Option<Token>> = lock(&self.sh.docs)
+        let mut known: Vec<(PathBuf, Token)> = lock(&self.sh.docs)
             .iter()
-            .filter_map(|(p, m)| m.token.map(|t| (p.clone(), Some(t))))
+            .filter(|(p, _)| !held.contains(*p))
+            .filter_map(|(p, m)| m.token.map(|t| (p.clone(), t)))
             .collect();
-        // Over the text's token, which stays old when an SVG goes on as a picture.
-        known.extend(lock(&self.sh.media).iter().map(|(p, t)| (p.clone(), *t)));
-        let known: Vec<(PathBuf, Option<Token>)> = known
-            .into_iter()
-            .filter(|(p, _)| !held.contains(p))
-            .collect();
+        {
+            // An SVG that went on as a picture still has its text's token here. Large files:
+            // hashing them now would hold back the lost saves and `Reconnected`.
+            let media = lock(&self.sh.media);
+            known.retain(|(p, _)| !media.contains_key(p));
+        }
         // A few hashes in flight at once: one by one, each a full round trip (and a read of the
         // file on the helper), many open files would hold `Reconnected` back for long.
         let next = AtomicUsize::new(0);
@@ -824,7 +912,7 @@ impl RemoteFs {
         let check = || {
             while let Some((p, seen)) = known.get(next.fetch_add(1, Ordering::Relaxed)) {
                 match self.hash(p) {
-                    Ok(now) if now == *seen => {}
+                    Ok(Some(now)) if now == *seen => {}
                     Ok(_) => lock(&changed).push(p.clone()),
                     // Not answerable now (link down again, root closed): the next check or
                     // save finds out.
@@ -849,13 +937,19 @@ impl RemoteFs {
 
     /// Reads `p` whole: its bytes and token. `allow` sets `allow_outside` on the request.
     fn read(&self, p: &Path, allow: bool) -> Result<(Vec<u8>, Token), DocError> {
-        self.read_max(p, allow, MAX_FILE)
+        self.read_max(&self.sh.live(), p, allow, MAX_FILE)
     }
 
-    /// [`Self::read`] of a file of at most `max` bytes; a larger one fails with `FileTooLarge`.
-    fn read_max(&self, p: &Path, allow: bool, max: u64) -> Result<(Vec<u8>, Token), DocError> {
-        let live = self.sh.live();
-        let (root, rel) = self.sh.locate(&live, p).map_err(|u| u.doc(p))?;
+    /// [`Self::read`] on `live` of a file of at most `max` bytes; a larger one fails with
+    /// `FileTooLarge`.
+    fn read_max(
+        &self,
+        live: &Live,
+        p: &Path,
+        allow: bool,
+        max: u64,
+    ) -> Result<(Vec<u8>, Token), DocError> {
+        let (root, rel) = self.sh.locate(live, p).map_err(|u| u.doc(p))?;
         let mut st = live
             .open(Request::Read {
                 root,
@@ -891,8 +985,11 @@ impl RemoteFs {
 
     /// `Hash` of `p`: its token now, `None` when it does not exist.
     fn hash(&self, p: &Path) -> Result<Option<Token>, DocError> {
-        let live = self.sh.live();
-        let (root, rel) = self.sh.locate(&live, p).map_err(|u| u.doc(p))?;
+        self.hash_on(&self.sh.live(), p)
+    }
+
+    fn hash_on(&self, live: &Live, p: &Path) -> Result<Option<Token>, DocError> {
+        let (root, rel) = self.sh.locate(live, p).map_err(|u| u.doc(p))?;
         match live.call(Request::Hash { root, rel }, self.sh.deadline(MAX_FILE)) {
             Ok(Response::Token(t)) => Ok(Some(t)),
             Ok(_) => Err(doc_err(RemoteError::Disconnected, p)),
@@ -1204,15 +1301,15 @@ impl WorkspaceFs for RemoteFs {
     }
 
     fn seen(&self, path: &Path) -> Result<Seen, DocError> {
-        let now = self.hash(path)?;
-        if let Some(known) = lock(&self.sh.media).get_mut(path) {
-            *known = now;
-        }
+        CHANGED_AWAY.with(|c| c.set(false));
+        let live = self.sh.live();
+        let now = self.hash_on(&live, path)?;
+        CHANGED_AWAY.with(|c| c.set(self.sh.note_viewed(&live, path, now)));
         Ok(seen_of(now.as_ref()))
     }
 
     fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError> {
-        let (bytes, token) = self.read_max(path, false, max.min(MAX_FILE))?;
+        let (bytes, token) = self.read_max(&self.sh.live(), path, false, max.min(MAX_FILE))?;
         Ok((bytes, seen_of(Some(&token))))
     }
 
@@ -1225,9 +1322,15 @@ impl WorkspaceFs for RemoteFs {
         if allow_outside {
             self.allow_outside(path);
         }
+        if self.sh.in_gone_root(path) {
+            return Err(doc_err(RemoteError::Rpc(RpcError::NotFound), path));
+        }
         let allow = self.sh.outside_allowed(path);
-        let (bytes, token) = self.read_max(path, allow, max.min(MAX_FILE))?;
-        lock(&self.sh.media).insert(path.to_path_buf(), Some(token));
+        // Before the read: `set_token` drops the entry when the file becomes text meanwhile.
+        use_viewed(&mut lock(&self.sh.media), path);
+        let live = self.sh.live();
+        let (bytes, token) = self.read_max(&live, path, allow, max.min(MAX_FILE))?;
+        self.sh.note_viewed(&live, path, Some(token));
         Ok((bytes, seen_of(Some(&token))))
     }
 
@@ -1627,6 +1730,266 @@ mod tests {
                 .is_err()
         );
         assert_eq!(take_listed(), None, "a failed call gives nothing");
+    }
+
+    #[test]
+    fn fs_viewed_versions_are_capped_and_the_longest_unused_goes() {
+        let at = |n: usize| PathBuf::from(format!("/w/{n}.png"));
+        let mut map = HashMap::new();
+        for n in 0..MAX_VIEWED {
+            use_viewed(&mut map, &at(n));
+        }
+        // Read again, and asked for again: both count as used.
+        use_viewed(&mut map, &at(0));
+        map.get_mut(&at(1)).unwrap().note(0, Some(token(1)));
+        use_viewed(&mut map, &at(MAX_VIEWED));
+        assert_eq!(map.len(), MAX_VIEWED);
+        for (n, kept) in [(0, true), (1, true), (2, false), (3, true)] {
+            assert_eq!(map.contains_key(&at(n)), kept, "{n}");
+        }
+        assert!(map.contains_key(&at(MAX_VIEWED)));
+        assert!(map[&at(1)].seen.is_some(), "its version is kept");
+    }
+
+    /// A place on an in-process helper with the folder `ws` open.
+    #[cfg(feature = "testkit")]
+    struct Place {
+        fs: RemoteFs,
+        ws: PathBuf,
+        prefix: PathBuf,
+        links: Vec<(tempfile::TempDir, crate::testkit::ServerHandle)>,
+        /// A session still up when `replace_session` drops its last handle would report its
+        /// end under the lock of the link, and wait for that lock for ever.
+        replaced: Vec<Session>,
+        _tmp: tempfile::TempDir,
+    }
+
+    /// Runs `test` on a new place; one that waits for ever fails after a minute.
+    #[cfg(feature = "testkit")]
+    fn on_place(test: impl FnOnce(Place) + Send + 'static) {
+        let (running, ended) = std::sync::mpsc::channel::<()>();
+        let t = thread::spawn(move || {
+            let _running = running;
+            test(Place::new());
+        });
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            ended.recv_timeout(Duration::from_secs(60))
+        {
+            panic!("the test still waits after a minute");
+        }
+        if let Err(e) = t.join() {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[cfg(feature = "testkit")]
+    impl Place {
+        fn new() -> Place {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (ws, prefix) = (base.join("ws"), base.join("srv"));
+            let install = tempfile::tempdir().unwrap();
+            let (r, handle) = crate::testkit::remote_at(install.path(), &prefix);
+            let p = Place {
+                fs: RemoteFs::new(r),
+                ws,
+                prefix,
+                links: vec![(install, handle)],
+                replaced: Vec::new(),
+                _tmp: tmp,
+            };
+            std::fs::create_dir_all(p.served("")).unwrap();
+            assert_eq!(p.fs.open_root(&p.ws).unwrap(), p.ws);
+            p
+        }
+
+        fn at(&self, rel: &str) -> PathBuf {
+            self.ws.join(rel)
+        }
+
+        /// Where the helper finds `rel` on this machine.
+        fn served(&self, rel: &str) -> PathBuf {
+            self.prefix.join(self.at(rel).strip_prefix("/").unwrap())
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            std::fs::write(self.served(rel), bytes).unwrap();
+        }
+
+        fn view(&self, rel: &str) -> Result<Vec<u8>, DocError> {
+            let read = self.fs.read_media(&self.at(rel), 1 << 20, false);
+            read.map(|(bytes, _)| bytes)
+        }
+
+        /// `seen` of `rel` and what `take_changed_away` tells of it.
+        fn changed_away(&self, rel: &str) -> bool {
+            self.fs.seen(&self.at(rel)).unwrap();
+            take_changed_away()
+        }
+
+        /// Goes on with a new helper as the supervisor does; the old link stays up, so a
+        /// request already on it is still answered.
+        fn reconnect(&mut self) {
+            let install = tempfile::tempdir().unwrap();
+            let (r, handle) = crate::testkit::remote_at(install.path(), &self.prefix);
+            let session = r.session().unwrap();
+            let req = Request::OpenRoot {
+                path: self.ws.as_os_str().as_bytes().to_vec(),
+            };
+            let Ok(Response::Root { root, .. }) = session.call(req, CALL_DEADLINE) else {
+                panic!("the folder did not open again");
+            };
+            self.fs.adopt_root_ids(&[(self.ws.clone(), root)]);
+            self.replaced.push(self.fs.remote().session().unwrap());
+            self.fs.remote().replace_session(session);
+            self.links.push((install, handle));
+        }
+
+        /// Runs `meanwhile` while a picture read of `rel`, already bound to its link, waits to
+        /// be sent; the bytes that read then gave.
+        fn view_during(&mut self, rel: &str, meanwhile: impl FnOnce(&mut Place)) -> Vec<u8> {
+            let (at_seam, reached) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            self.fs.set_locate_hook(move |_| {
+                if thread::current().name() == Some("held-read") {
+                    let _ = at_seam.send(());
+                    let _ = lock(&wait).recv();
+                }
+            });
+            let (fs, at) = (self.fs.clone(), self.at(rel));
+            let read = thread::Builder::new()
+                .name("held-read".into())
+                .spawn(move || fs.read_media(&at, 1 << 20, false).unwrap().0)
+                .unwrap();
+            reached.recv().unwrap();
+            meanwhile(self);
+            go.send(()).unwrap();
+            read.join().unwrap()
+        }
+    }
+
+    #[cfg(feature = "testkit")]
+    #[test]
+    fn fs_a_change_while_the_link_was_lost_is_told_also_after_a_newer_read() {
+        on_place(|mut p| {
+            for f in ["same.png", "read.png", "hidden.png", "gone.png"] {
+                p.write(f, b"one");
+                assert_eq!(p.view(f).unwrap(), b"one");
+            }
+            p.write("live.png", b"one");
+            p.view("live.png").unwrap();
+            p.write("live.png", b"while connected");
+            assert!(!p.changed_away("live.png"), "the link was not lost");
+
+            for f in ["read.png", "hidden.png"] {
+                p.write(f, b"changed");
+            }
+            std::fs::remove_file(p.served("gone.png")).unwrap();
+            p.reconnect();
+            assert_eq!(p.fs.changed_docs(), Vec::<PathBuf>::new());
+            assert_eq!(p.view("read.png").unwrap(), b"changed");
+            for (f, changed) in [
+                ("same.png", false),
+                ("live.png", false),
+                ("read.png", true),
+                ("hidden.png", true),
+                ("gone.png", true),
+            ] {
+                assert_eq!(p.changed_away(f), changed, "{f}");
+            }
+
+            p.fs.seen(&p.at("read.png")).unwrap();
+            assert!(p.fs.seen(&p.ws.join("../x.png")).is_err());
+            assert!(!take_changed_away(), "a failed call tells nothing");
+
+            p.reconnect();
+            for f in ["read.png", "hidden.png", "gone.png"] {
+                assert!(!p.changed_away(f), "{f}: unchanged since the last link");
+            }
+        });
+    }
+
+    #[cfg(feature = "testkit")]
+    #[test]
+    fn fs_a_picture_that_was_text_is_not_asked_for_before_the_saves() {
+        on_place(|mut p| {
+            for f in ["a.svg", "b.txt"] {
+                p.write(f, b"one");
+                p.fs.open_doc(&p.at(f), 1 << 20, false).unwrap();
+                p.write(f, b"changed");
+            }
+            p.view("a.svg").unwrap();
+            p.reconnect();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let log = asked.clone();
+            p.fs.set_locate_hook(move |f| lock(&log).push(f.to_path_buf()));
+            assert_eq!(p.fs.changed_docs(), [p.at("b.txt")]);
+            assert_eq!(*lock(&asked), [p.at("b.txt")]);
+        });
+    }
+
+    #[cfg(feature = "testkit")]
+    #[test]
+    fn fs_an_answer_of_an_older_link_does_not_replace_a_newer_version() {
+        on_place(|mut p| {
+            p.write("a.png", b"one");
+            p.view("a.png").unwrap();
+            let late = p.view_during("a.png", |p| {
+                p.reconnect();
+                p.write("a.png", b"two");
+                assert!(p.changed_away("a.png"));
+                p.write("a.png", b"three");
+            });
+            assert_eq!(late, b"three", "answered by the older link");
+            assert!(p.changed_away("a.png"));
+        });
+    }
+
+    #[cfg(feature = "testkit")]
+    #[test]
+    fn fs_a_picture_read_that_ends_after_the_file_became_text_notes_no_version() {
+        on_place(|mut p| {
+            p.write("a.svg", b"one");
+            p.view_during("a.svg", |p| {
+                p.fs.open_doc(&p.at("a.svg"), 1 << 20, false).unwrap();
+            });
+            p.write("a.svg", b"changed");
+            assert_eq!(p.fs.changed_docs(), [p.at("a.svg")]);
+        });
+    }
+
+    #[cfg(feature = "testkit")]
+    #[test]
+    fn fs_a_picture_below_a_folder_found_gone_is_not_found() {
+        on_place(|p| {
+            p.write("a.png", b"one");
+            p.fs.close_root(&p.ws);
+            let kind = || match p.view("a.png") {
+                Err(DocError::Io(e)) => e.kind(),
+                r => panic!("{r:?}"),
+            };
+            assert_eq!(kind(), io::ErrorKind::PermissionDenied, "closed, not gone");
+
+            std::fs::remove_dir_all(p.served("")).unwrap();
+            assert!(p.fs.open_root(&p.ws).is_err());
+            assert_eq!(kind(), io::ErrorKind::NotFound);
+            assert!(
+                matches!(p.fs.seen(&p.at("a.png")), Err(DocError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+
+            std::fs::create_dir_all(p.served("")).unwrap();
+            p.write("a.png", b"back");
+            p.fs.open_root(&p.ws).unwrap();
+            assert_eq!(p.view("a.png").unwrap(), b"back");
+            p.fs.close_root(&p.ws);
+            assert_eq!(kind(), io::ErrorKind::PermissionDenied, "back, then closed");
+
+            std::fs::remove_dir_all(p.served("")).unwrap();
+            std::fs::write(p.served(""), b"a file now").unwrap();
+            assert!(p.fs.open_root(&p.ws).is_err());
+            assert_eq!(kind(), io::ErrorKind::NotFound);
+        });
     }
 
     #[test]
