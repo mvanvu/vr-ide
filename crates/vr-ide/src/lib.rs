@@ -90,6 +90,8 @@ mod language_snapshot_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]
+mod media_notice_tests;
+#[cfg(test)]
 mod media_reconnect_tests;
 #[cfg(test)]
 mod media_svg_tests;

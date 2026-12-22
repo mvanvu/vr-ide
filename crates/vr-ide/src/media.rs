@@ -748,10 +748,7 @@ pub(crate) fn checked(app: &mut App, i: usize, gone: bool, quiet: bool) {
             tab.read_again();
         }
         if before != state && !quiet {
-            let name = name(app, i);
-            let place = app.views[i].place;
-            let text = crate::remote::lifecycle::kept_notice(app, place, &name, true);
-            app.warn(text);
+            app.warn(deleted_notice(app, i));
         }
         return;
     }
@@ -765,6 +762,28 @@ pub(crate) fn checked(app: &mut App, i: usize, gone: bool, quiet: bool) {
         if tab.kind == Kind::Video && !matches!(tab.body, Body::Failed(_)) {
             tab.retry_at = Some(now + RETRY);
         }
+    }
+}
+
+/// The notice for the deleted file of media tab `i`.
+fn deleted_notice(app: &App, i: usize) -> String {
+    let name = name(app, i);
+    let place = app.views[i].place;
+    let pictured = tab(app, i).is_some_and(|t| t.picture().is_some());
+    let local: [(&str, &dyn std::fmt::Display); 1] = [("name", &name)];
+    if place.is_local() {
+        return if pictured {
+            app.tf("media.deleted", &local)
+        } else {
+            app.tf("media.deleted_bare", &local)
+        };
+    }
+    let host = crate::remote::host(app, place);
+    let remote: [(&str, &dyn std::fmt::Display); 2] = [("name", &name), ("host", &host)];
+    if pictured {
+        app.tf("media.deleted_remote", &remote)
+    } else {
+        app.tf("media.deleted_bare_remote", &remote)
     }
 }
 
@@ -787,7 +806,10 @@ pub fn refuse(app: &mut App, i: usize) -> bool {
     let Some(text) = refusal(app, i) else {
         return false;
     };
-    app.warn(text);
+    // Every key asks again: pushing each time would queue one Esc per key.
+    if !app.notices.iter().any(|n| n.text == text) {
+        app.warn(text);
+    }
     true
 }
 
