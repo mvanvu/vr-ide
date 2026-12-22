@@ -41,4 +41,7 @@
 - 10:48 FX2: USER-20 fail — leader brief told the developer to run cargo test/clippy per task; rule allows one cargo check. Cause: brief misquoted USER-20.
 - 2026-12-18 14:34 TD-1 developer (opus) spawned 4 sub-agents to split the task by crate — BASE-18 (hub-and-spoke: only the leader starts agents). Effect: work spread over 4 contexts, hand-back before any compile; consolidation needs a fresh developer.
 - 12:02 MP-5: SEC-MP-1 / BASE-9 / BASE-16 fail — unbounded hash of a zero-size endless file; third copy of the regular-file guard. Fixed in round: 1 (pending)
-- 12:27 MP-2: SEC-MP-2 / BASE-9 / AC-8 / BASE-16 fail — container formats' inner sizes and compressed metadata trusted (ICO, WebP, GIF). Fixed in round: 1 (open)
+- 12:27 MP-2: SEC-MP-2 / BASE-9 / AC-8 / BASE-16 fail — container formats' inner sizes and compressed metadata trusted (ICO, WebP, GIF). Fixed in round: 1 (done)
+- 12:36 MP-3: BASE-16 / BASE-23 / BASE-47 / AC-10 / AC-13 / USER-25 fail — readers of the document missed (go to line, find box, replace preview, mouse release), a link drop leaves the picture stuck. Fixed in round: 1 (done)
+- 12:39 MP-4A: SEC-MP-10 / SEC-MP-12 fail — sweep not limited to the store's own files; child not reaped when the waiting thread cannot start. Fixed in round: 1 (done)
+- 12:49 MP-2: SEC-MP-2 / BASE-9 fail — a chunk's name trusted to say how the decoder reads it (WebP ALPH). Fixed in round: 2 (done)

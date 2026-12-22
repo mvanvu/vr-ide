@@ -1,31 +1,31 @@
 # Review MP-2 (commit 79b84b6b)
 
-CHANGES_REQUESTED MP-2 (round 1)
+APPROVED MP-2 (round 2)
 
-First review (commit 79b84b6b): changes requested, findings F1-F4. Round 1: see the end of this file.
+First review (commit 79b84b6b): changes requested, F1-F4. Round 1 (commit 0b6172fe): changes requested, F5 and F6. Round 2 (commit 833aec22): see the end of this file.
 
 Tools used: Skill, Bash, SubagentHandback. No cargo command and no test run: results are a code reading of the crate and of the locked library sources. Two standalone `rustc` probes ran through `run-heavy.sh` (`qa-artifacts/MP-2-review/`, output in `probe.log`): the locked `gif` and `fdeflate` crates, not vr-media itself.
 
 ## Findings
 
-### F1 [major / high] crates/vr-media/src/raster.rs:58 — CWE-409, SEC-2 (SEC-MP-2): a PNG inside an ICO is decoded without any memory limit
+### F1 [fixed in round 1, was major / high] crates/vr-media/src/raster.rs:58 — CWE-409, SEC-2 (SEC-MP-2): a PNG inside an ICO is decoded without any memory limit
 Data path: `x.ico` -> `IcoDecoder::new` -> `PngDecoder::new` = `with_limits(Limits::no_limits())` (image 0.25.10 `codecs/ico/decoder.rs`, `codecs/png.rs:43`) -> `parse_iccp_raw` -> `fdeflate::decompress_to_vec_bounded(buf, usize::MAX)` (png 0.18.1 `decoder/stream.rs:1726`).
 Scenario: a small ICO holds a valid 16 x 16 PNG with an `iCCP` chunk of packed zeros. Measured: 1.0 MB of iCCP data from a plain compressor unpacks to 200 MiB with the limit png gets here (206 to 1; the deflate format allows about 1000 to 1). So a file of 64 MiB asks for 13 GiB or more, inside `IcoDecoder::new` and before `check_output`. The memory is written, so the IDE is killed for lack of memory or aborts. `catch_unwind` catches neither. `claimed_size` looks only at IHDR, which is harmless here.
 Fix: pick the entry in raster.rs with the decoder's own rule (highest bit depth, then area). When it is a PNG, decode that slice through `PngDecoder::with_limits(.., limits())` and keep the format name "ICO"; leave only bitmap entries to `IcoDecoder`. Checking the entry with a limited decoder first does not help: png ignores the error of an oversized iCCP.
 Test: extend `a_header_that_claims_too_much_*` with an ICO whose PNG entry has an iCCP chunk that unpacks to more than 512 MiB; the largest allocation must stay under the limit.
 
-### F2 [major / medium] crates/vr-media/src/raster.rs:120, 199-213 — CWE-789, SEC-2 (SEC-MP-2): sizes inside a WebP container are trusted
+### F2 [fixed in round 2, was major / medium] crates/vr-media/src/raster.rs:120, 199-213 — CWE-789, SEC-2 (SEC-MP-2): sizes inside a WebP container are trusted
 Scenario A: a WebP of under 100 bytes has a VP8X header, a small picture chunk and an `EXIF` chunk header that claims 4 GiB. `decoder.orientation()` runs `vec![0; claimed]` (image-webp 0.2.5 `decoder.rs` `read_chunk`; its memory limit is `usize::MAX` and `image` does not expose it). Where the kernel refuses 4 GiB (strict overcommit, an address-space limit, or a machine with less memory and swap than that), the allocation failure aborts the IDE and is not catchable. Elsewhere the memory is reserved but not touched.
 Scenario B: VP8X claims 1 x 1, the inner `VP8 ` chunk (still or first ANMF frame) claims 16 383 x 16 383. `claimed_size` sees only the canvas. The lossy decoder reserves about 400 MB and decodes 268 million pixels before it compares the sizes: four times the pixel limit, over the 256 MiB limit.
 Fix: walk the RIFF chunks in `claimed_size`. Run `check_size` on every inner VP8 / VP8L header, also inside ANMF, and read the orientation only when the EXIF chunk ends inside the file.
 Test: both files in the header test (`largest < 4 << 20`).
 
-### F3 [major / medium] crates/vr-media/src/raster.rs:139-158 — CWE-400, AC-8, SEC-2: GIF frames larger than the canvas are not counted, and nothing ends the decode
+### F3 [fixed in round 1, was major / medium] crates/vr-media/src/raster.rs:139-158 — CWE-400, AC-8, SEC-2: GIF frames larger than the canvas are not counted, and nothing ends the decode
 Scenario: a GIF with a 1 x 1 canvas and frames of 11 500 x 11 500 pixels. `image` accepts each frame (its check is 512 MiB per frame) and decodes it whole, but `bytes` grows by only 4 per frame. Measured with the locked `gif` crate: such a frame packs into 51 KB and takes 0.49 s, and 1 308 of them fit in 64 MiB, so one file takes over 10 minutes of a full core (extrapolated from 5 frames) and holds over 600 MB. `decode_image` has no cancel, so closing the tab does not stop it. Two such files take both decode places (SEC-MP-3), and no other picture loads meanwhile.
 Fix: a wall-clock limit in the `animation` loop (for example `RUN_TIME`), ending as `truncated` with the first frame like the other limits. Checking between frames is enough.
 Test: the loop with an injected deadline that has passed after the first frame.
 
-### F4 [minor] crates/vr-media/src/video.rs:54-66 — BASE-16: third copy of the safe PATH lookup
+### F4 [fixed in round 1, was minor] crates/vr-media/src/video.rs:54-66 — BASE-16: third copy of the safe PATH lookup
 Scenario: `vr_git::find_git`, `vr_remote::fetch::find_curl` and `Tools::find_in` each hold the rule "absolute entries, regular, executable". The notes list only the first, and MP-4 needs the same for `xdg-open`. A later fix to the rule can miss a copy.
 Fix: one `find_in_path(path, name)` in vr-core, used here and by MP-4; the two older callers can follow in their own task.
 
@@ -103,14 +103,14 @@ Commit 0b6172fe. Tools used: Skill, Bash, SubagentHandback. No cargo command and
 
 ### New findings
 
-#### F5 [major / medium] crates/vr-media/src/raster/container.rs:178-180 — CWE-789, BASE-9, SEC-2 (SEC-MP-2): the picture after an alpha chunk is checked only when it is named "VP8 "
+#### F5 [fixed in round 2, was major / medium] crates/vr-media/src/raster/container.rs:178-180 — CWE-789, BASE-9, SEC-2 (SEC-MP-2): the picture after an alpha chunk is checked only when it is named "VP8 "
 This is the rest of F2, scenario B.
 Data path: frame with `ALPH` -> `image_webp::WebPDecoder::read_frame` (decoder.rs:825-832) reads the next chunk header and gives the content to `Vp8Decoder` without looking at its name. `second.check()` goes by the name: any other name has no size, and "VP8L" is read with the wrong layout.
 Scenario: animated WebP, canvas 1 x 1, one frame with a small `ALPH` and then a chunk `JUNK` that holds a lossy picture of 16 383 x 16 383. Measured with a file of 4.7 MB: `check_webp` = Ok, the decoder reaches a peak of 420 MiB before it fails after 0.8 s. The same file with the name "VP8 " is refused. As in F2, where such an allocation is refused the IDE aborts, and `catch_unwind` does not help.
 Fix: when `first.name` is `ALPH`, check the second chunk as "VP8 " whatever its name. Only then: `data` runs to the end of the file, so after a plain picture the "second chunk" is the next frame, and reading that as a picture would refuse good files.
 Test: one more case in `a_header_that_claims_too_much_*`: `animated(&[anmf(&[(b"ALPH", vec![0; 3]), (b"JUNK", huge_lossy().1)])])`. Without the fix it is Broken with an allocation far over 4 MiB.
 
-#### F6 [minor] crates/vr-media/src/raster/container.rs:42-45 — the JPEG walk takes a marker where the decoder does not
+#### F6 [fixed in round 2, was minor] crates/vr-media/src/raster/container.rs:42-45 — the JPEG walk takes a marker where the decoder does not
 Scenario: stray bytes `FF 00 41 42 43` between two segments. zune-jpeg 0.5.15 (decoder.rs:444-462) accepts a marker only when the last filling byte is FF, so it goes on searching and shows the picture. The walk takes 41 as a marker and skips 16 963 bytes, tables included: such a damaged file was shown before this round and is Broken now. No limit is affected, the decoder's own sizes are still checked. The comment in line 42 is wrong for a zero.
 Fix: after the inner loop, `continue` when `bytes[at - 1] != 0xff`, and correct the comment. Add those bytes to the `noisy` sample.
 
@@ -162,4 +162,50 @@ SEC-n is SEC-MP-n. Tests were not run (batch mode).
 | SEC-3 | pass | `contain` unchanged around the whole decode, raster.rs:39-46 |
 | SEC-7 | pass | program.rs:10-18: absolute entries, regular and executable |
 
-CHANGES_REQUESTED MP-2 (round 1)
+## Re-check round 2
+
+Commit 833aec22. Tools used: Skill, Bash, SubagentHandback. No cargo command, no test run and no new probe: results come from reading the commit, image-webp 0.2.5 and zune-jpeg 0.5.15, and from the source and log of the developer's probe.
+
+| Finding | State | Evidence |
+|---|---|---|
+| F5 (rest of F2) | fixed | container.rs `check_webp`: after `ALPH` the next chunk is read as "VP8 " whatever its name. `next + 8 <= frame.size` is `chunk_size_rounded + 32 <= anmf_size`, exactly the opposite of the decoder's error in decoder.rs:815. The decoder's second test (line 828) only refuses more. Probe log: 825 of 300 000 files passed the check and allocated over 4 MiB before, 0 after |
+| F6 | fixed | container.rs `jpeg_picture`: a marker counts only when the last filling byte is FF, the same as `last_byte` in decoder.rs:444-462; the comment is right now. `at` is at least 3 there and always moves on. Probe log: 1 832 of 19 053 files lost before, 0 after, no pixel differs |
+
+### The developer's table against image-webp 0.2.5
+Every read of a chunk header and every use of the chunk map in decoder.rs was compared. The table is complete and right for what F5 was about: line 827 is the only place where content is decoded by position alone.
+- The second chunk after a first one that is not `ALPH` is no longer checked. That is safe: `read_frame` reads nothing more there. In a still file with an `ANMF`, only a `VP8L` from there can become the picture, and `LosslessDecoder::decode_frame` compares its size with the canvas before it reserves tables.
+- Good files still open: the walk refuses only a size of 0 or over the limits, at places where a valid file holds a real picture or canvas. A frame with alpha only no longer makes the next frame count as a picture. The new test covers both.
+- The 545 files the probe reports as refused although a picture shows carry such a size in a damaged part. Accepted, same as in round 1.
+
+### New findings
+None.
+
+### Tests (by reading)
+- `short_frame[48]` is the low byte of the frame size (12 + 18 + 14 + 4). With 45 bytes the decoder still decodes the picture, so the case tests what its name says.
+- All three new header cases answer Broken without the fix. The frame with alpha only (32 bytes) ends the animation in the decoder with one frame, `truncated` false.
+- The bytes added to `noisy` fail without the F6 fix.
+
+### Files read
+| File | State |
+|---|---|
+| .ai-dev-team/workspace/04_dev_MP-2.md | read (Fix round 2) |
+| .ai-dev-team/workspace/review_MP-2.md | read (own report) |
+| .ai-dev-team/workspace/review_MP-3.md | not read, report of another task |
+| .ai-dev-team/workspace/review_MP-4A.md | not read, report of another task |
+| crates/vr-media/src/raster/container.rs | read |
+| crates/vr-media/src/raster/tests.rs | read (diff) |
+
+### Rule check MP-2, round 2
+SEC-n is SEC-MP-n. Tests were not run (batch mode).
+
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-1 | pass | two conditions in container.rs and their tests, no other code |
+| BASE-3 | pass | each fix has a case that fails without it (reasoned) |
+| BASE-6 | pass | new comments: English, at most 2 lines, each names a trap, no history |
+| BASE-9 | pass | every picture size image-webp decodes by is checked first; F5 closed |
+| BASE-56 | pass | one condition for each finding, no new helper or option |
+| AC-8 | pass | crate half: the F5 files answer TooLarge at once; the damaged JPEG of F6 is shown again |
+| SEC-2 | pass | F1, F2 with F5, and F3 closed; the lossless tables stay as the known limit D-MP-10, which names 1.25 GiB now |
+
+APPROVED MP-2 (round 2)

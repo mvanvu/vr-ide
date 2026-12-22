@@ -798,3 +798,5 @@ The user meant VS Code's card look: each panel has lightly rounded corners and a
 - 11:55 D-MP-7 (leader, away): threat model contract changes accepted; new row MP-5 for vr-core / vr-fs / vr-remote.
 - 12:07 D-MP-8 (leader, away): the ffprobe call also reads the rotation number, so portrait phone videos get a correct cover; only a number is parsed, no new input reaches the tool.
 - 12:09 D-MP-9 (leader, away): a decode already running when its tab is hidden may finish (decode_image has no cancel); no new decode starts for a hidden tab.
+- 12:40 D-MP-10 (leader, away; confirm-on-return): a crafted lossless WebP can make the decoder hold up to about 1.25 GiB of tables for the time of one decode (scaled from a measured 79 MiB) (capped by the format, freed afterwards); accepted as a known limit, since closing it needs an own bit-stream parser. The re-check reviewer judges it.
+- 12:57 D-MP-11 (leader, away; confirm-on-return): in --tui a SIGTERM ends vr-ide at once as before, so private video copies stay (folder private to the user) until the next start sweeps them; no new signal handler. The window removes them on SIGTERM.
