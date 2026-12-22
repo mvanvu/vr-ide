@@ -120,7 +120,8 @@ pub struct Media {
     next_job: u64,
     /// The last cell of a pan by mouse.
     pub(crate) drag: Option<(u16, u16)>,
-    /// The last left press on something in front of the tabs (a dialog, a menu, the palette).
+    /// The last left press on something in front of the tabs (a dialog, a menu, the palette) or
+    /// in the terminal panel, which a press can hide.
     pub(crate) overlay_press: Option<Instant>,
     /// The picture of the last frame, for the window to draw over its cells.
     pub(crate) placed: Option<Placed>,
@@ -1695,6 +1696,12 @@ pub(crate) mod testing {
 
     pub(crate) fn working(app: &App, i: usize) -> bool {
         tab(app, i).is_some_and(|t| t.job.is_some())
+    }
+
+    /// Whether the worker of tab `i` was told to stop; `None` without a worker.
+    pub(crate) fn cancelled(app: &App, i: usize) -> Option<bool> {
+        let job = tab(app, i)?.job.as_ref()?;
+        Some(job.cancel.load(Ordering::SeqCst))
     }
 
     pub(crate) fn frame(app: &App, i: usize) -> usize {

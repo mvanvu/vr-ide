@@ -2000,7 +2000,8 @@ impl App {
             || self.folder_picker.is_some()
             || self.explorer.menu.is_some()
             || self.palette.is_some()
-            || inside(self.layout.notice);
+            || inside(self.layout.notice)
+            || inside(self.layout.terminal);
         if overlay && ev.kind == MouseEventKind::Down(MouseButton::Left) {
             self.media.overlay_press = Some(self.now());
         }

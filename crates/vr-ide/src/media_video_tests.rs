@@ -22,6 +22,7 @@ use vr_core::{DiskState, FsEvent};
 use vr_media::{Cover, Frame, MediaError};
 use vr_remote::fs::RemoteFs;
 use vr_remote::testkit::{self, ServerHandle};
+use vr_term::TermStatus;
 
 use crate::app::{App, ENTER_REPEAT_GAP, Focus};
 use crate::app_tests::test_app;
@@ -30,17 +31,19 @@ use crate::commands::palette::{self, PaletteItem};
 use crate::folder_picker::DOUBLE_CLICK;
 use crate::media;
 use crate::media::testing::{
-    cover_with, decode_with, has_picture, image, kept_tabs, opening, play_with, set_end_wait,
-    settle, started, working,
+    cancelled, cover_with, decode_with, has_picture, image, kept_tabs, opening, play_with,
+    set_end_wait, settle, started, working,
 };
 use crate::media_copy::Store;
 use crate::media_player::{self, LaunchError};
 use crate::place_jobs;
 use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
+use crate::terminal_tests::fake_tab;
 use crate::theme::{ColorDepth, Theme};
 use crate::ui::dialog::DialogWidget;
 use crate::ui::safe_text::is_unsafe_char;
+use crate::ui::terminal_view::tab_bar;
 
 const MP4: &[u8] = b"\0\0\0\x20ftypisom\0\0\x02\0";
 /// The same length with another content.
@@ -467,19 +470,19 @@ fn the_second_press_of_a_double_click_that_opened_the_tab_starts_no_player() {
     }
 }
 
-/// The video was opened long before; the first press took what was in front of it.
+/// The video was opened long before; the first press took away what covered part of its place.
 #[test]
 fn the_second_press_of_a_double_click_that_uncovered_the_tab_starts_no_player() {
-    for by_dialog in [false, true] {
+    for front in ["dialog", "palette", "terminal"] {
         let mut fx = local("a.mp4", MP4);
         cover_with(&mut fx.app, |_, _| Ok(cover((40, 20), None)));
         let played = note_plays(&mut fx.app);
         fx.open_note();
         fx.open("a.mp4");
         let app = &mut fx.app;
-        app.set_active(0);
         let now = Instant::now() + Duration::from_secs(60);
-        if by_dialog {
+        if front == "dialog" {
+            app.set_active(0);
             app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
             app.run_command("file.close", CmdArgs::None);
             draw(app);
@@ -489,9 +492,21 @@ fn the_second_press_of_a_double_click_that_uncovered_the_tab_starts_no_player() 
             let discard = middle(d.button_areas[1]);
             mouse_at(app, PRESS, discard, now);
             assert!(app.dialog.is_none() && app.docs.len() == 1);
-        } else {
+        } else if front == "palette" {
+            app.set_active(0);
             press_row(app, "tab.next", None, now);
             assert_eq!(app.active, 1);
+        } else {
+            // An ended shell: its x asks nothing.
+            let tab = fake_tab("sh", TermStatus::Exited(0));
+            app.terminal.tabs.push(tab);
+            app.terminal.visible = true;
+            draw(app);
+            let panel = app.layout.terminal;
+            let bar = tab_bar(app, panel.width);
+            let x = panel.x + bar.tabs[0].x + bar.tabs[0].close.unwrap();
+            mouse_at(app, PRESS, (x, panel.y), now);
+            assert!(app.terminal.tabs.is_empty() && !app.terminal.visible);
         }
         show(app);
         let [cover, link] = app.media.play_at[..] else {
@@ -499,12 +514,12 @@ fn the_second_press_of_a_double_click_that_uncovered_the_tab_starts_no_player() 
         };
         for part in [cover, link] {
             mouse_at(app, PRESS, middle(part), now + Duration::from_millis(200));
-            assert!(!opening(app, app.active), "{by_dialog}: {part:?}");
+            assert!(!opening(app, app.active), "{front}: {part:?}");
         }
         let after = now + DOUBLE_CLICK + Duration::from_millis(1);
         mouse_at(app, PRESS, middle(cover), after);
         landed(app);
-        assert_eq!(plays(&played), 1, "{by_dialog}");
+        assert_eq!(plays(&played), 1, "{front}");
     }
 }
 
@@ -868,7 +883,7 @@ fn the_exit_ends_the_cover_and_deletes_the_copies_whatever_ended_the_loop() {
         fx.app.run_command("app.quit", CmdArgs::None);
         assert!(fx.app.dialog.is_some() && !fx.app.quit);
         assert_eq!(fx.copied().len(), 1);
-        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        assert_eq!(cancelled(&fx.app, 0), Some(false));
         let result = if failed {
             Err(anyhow::anyhow!("the terminal went away"))
         } else {
