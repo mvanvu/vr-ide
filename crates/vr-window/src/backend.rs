@@ -17,6 +17,7 @@ use crate::canvas::{Canvas, PixelRect, blend};
 use crate::card::{BORDER_ALPHA, Card, CardStyle, Geometry, Part};
 use crate::font::{CellMetrics, FontConfig, FontError, FontSet, GlyphStyle};
 use crate::palette::{Palette, Rgb};
+use crate::picture::PlacedPicture;
 
 /// How the cursor is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,8 +134,10 @@ pub struct PixelBackend {
     damage_full: bool,
     cards: Vec<Card>,
     card_style: Option<CardStyle>,
-    /// Cells of popups drawn over the cards: no card part is painted on them.
+    /// Cells of popups drawn over the cards: no card part or picture is painted on them.
     popups: Vec<Rect>,
+    /// Pictures over the cells, the last one on top.
+    pictures: Vec<PlacedPicture>,
 }
 
 impl PixelBackend {
@@ -163,6 +166,7 @@ impl PixelBackend {
             cards: Vec::new(),
             card_style: None,
             popups: Vec::new(),
+            pictures: Vec::new(),
         };
         backend.relayout(width, height);
         backend
@@ -286,17 +290,19 @@ impl PixelBackend {
             self.restore(col, row);
         }
         for (col, row, cell) in &preedit_cells {
-            self.paint(*col, *row, cell, None);
+            self.paint_layers(*col, *row, cell, None, false);
             for c in *col..(*col + cell_width(cell)).min(self.layout.cols) {
                 self.overlay_cells.push((c, *row));
             }
         }
         if let Some((col, row, shape)) = wanted.cursor {
-            let cell = preedit_cells
+            let composing = preedit_cells
                 .into_iter()
-                .find(|(c, r, _)| (*c, *r) == (col, row))
-                .map_or_else(|| self.slot(col, row).cell.clone(), |(_, _, cell)| cell);
-            self.paint(col, row, &cell, Some(shape));
+                .find(|(c, r, _)| (*c, *r) == (col, row));
+            let on_grid = composing.is_none();
+            let cell =
+                composing.map_or_else(|| self.slot(col, row).cell.clone(), |(_, _, cell)| cell);
+            self.paint_layers(col, row, &cell, Some(shape), on_grid);
             self.overlay_cells.push((col, row));
             if cell_width(&cell) == 2 && col + 1 < self.layout.cols {
                 self.overlay_cells.push((col + 1, row));
@@ -384,8 +390,17 @@ impl PixelBackend {
             self.repaint_grid();
         } else {
             self.grid = vec![EMPTY_SLOT; self.layout.cols as usize * self.layout.rows as usize];
-            self.damage_full = true;
-            self.reset_overlays();
+            self.wiped();
+        }
+    }
+
+    /// The canvas holds the background only. Nobody redraws the blank cells after this, so the
+    /// pictures over them are painted again here.
+    fn wiped(&mut self) {
+        self.damage_full = true;
+        self.reset_overlays();
+        if !self.pictures.is_empty() {
+            self.repaint_grid();
         }
     }
 
@@ -479,8 +494,21 @@ impl PixelBackend {
         }
     }
 
-    /// Paints a cell: background, glyph, decorations, and a cursor if asked.
+    /// Paints a cell and the pictures over it.
     fn paint(&mut self, col: u16, row: u16, cell: &Cell, cursor: Option<CursorShape>) {
+        self.paint_layers(col, row, cell, cursor, true);
+    }
+
+    /// Paints a cell: background, glyph, decorations, the pictures over them if `pictures` (the
+    /// IME preedit lies above them), and a cursor if asked.
+    fn paint_layers(
+        &mut self,
+        col: u16,
+        row: u16,
+        cell: &Cell,
+        cursor: Option<CursorShape>,
+        pictures: bool,
+    ) {
         let width = cell_width(cell);
         let rect = self.layout.cell_rect(col, row, width);
         if rect.is_empty() {
@@ -539,6 +567,9 @@ impl PixelBackend {
         if modifier.contains(Modifier::CROSSED_OUT) {
             self.canvas.fill_rect(line(m.strike), fg);
         }
+        if pictures && cursor != Some(CursorShape::Block) {
+            self.draw_pictures(col, row, width, cell_bg);
+        }
         match cursor {
             Some(CursorShape::Bar) => {
                 let bar = PixelRect::new(rect.x, rect.y, (m.line * 2).min(rect.width), rect.height);
@@ -579,26 +610,90 @@ impl PixelBackend {
         self.repaint_grid();
     }
 
-    /// The cells of the popups drawn over the panels (palette, menus, dialogs): no card part is
-    /// painted on them. A change repaints the cells that were or are now under one.
+    /// The cells of the popups drawn over the panels (palette, menus, dialogs): no card part or
+    /// picture is painted on them. A change repaints the cells that were or are now under one.
     pub fn set_popups(&mut self, popups: Vec<Rect>) {
         if self.popups == popups {
             return;
         }
         let old = std::mem::replace(&mut self.popups, popups);
-        if self.card_style.is_none() || self.cards.is_empty() {
+        if self.cards.is_empty() && self.pictures.is_empty() {
             return;
         }
         let grid = Rect::new(0, 0, self.layout.cols, self.layout.rows);
-        let mut leads = Vec::new();
-        for rect in old.iter().chain(&self.popups) {
-            let rect = rect.intersection(grid);
-            for row in rect.top()..rect.bottom() {
-                for col in rect.left()..rect.right() {
-                    leads.push(self.lead_cell(col, row));
-                }
+        let cells = old
+            .iter()
+            .chain(&self.popups)
+            .flat_map(|rect| rect.intersection(grid).positions())
+            .collect();
+        self.repaint_cells(cells);
+    }
+
+    /// Draws `pictures` with real pixels over the cells, the last one on top: below popups,
+    /// card borders, gaps, the cursor and the IME preedit. Only the cells a changed picture
+    /// covered or covers are repainted.
+    pub fn set_pictures(&mut self, pictures: Vec<PlacedPicture>) {
+        let old = std::mem::replace(&mut self.pictures, pictures);
+        let new = &self.pictures;
+        let head = old.iter().zip(new).take_while(|(a, b)| a.same(b)).count();
+        let tail = old[head..]
+            .iter()
+            .rev()
+            .zip(new[head..].iter().rev())
+            .take_while(|(a, b)| a.same(b))
+            .count();
+        let cells = old[head..old.len() - tail]
+            .iter()
+            .chain(&new[head..new.len() - tail])
+            .flat_map(|p| p.cells(&self.layout).positions())
+            .filter(|&at| self.shows_pictures(at))
+            .collect();
+        self.repaint_cells(cells);
+    }
+
+    /// Whether a picture may cover the cell: not under a popup, and not in a gap next to a card.
+    fn shows_pictures(&self, at: Position) -> bool {
+        if self.popups.iter().any(|popup| popup.contains(at)) {
+            return false;
+        }
+        let mut in_gap = false;
+        for card in &self.cards {
+            if Rect::new(card.col, card.row, card.cols, card.rows).contains(at) {
+                return true;
+            }
+            let near = |p: u16, first: u16, count: u16, before: bool, after: bool| {
+                let end = u32::from(first) + u32::from(count) + u32::from(after);
+                p >= first.saturating_sub(u16::from(before)) && u32::from(p) < end
+            };
+            let gaps = card.gaps;
+            in_gap |= near(at.x, card.col, card.cols, gaps.left, gaps.right)
+                && near(at.y, card.row, card.rows, gaps.top, gaps.bottom);
+        }
+        !in_gap
+    }
+
+    /// Draws the pictures over the `width` cells from (col, row); `under` is their background.
+    fn draw_pictures(&mut self, col: u16, row: u16, width: u16, under: Rgb) {
+        if self.pictures.is_empty() {
+            return;
+        }
+        for col in col..(col + width).min(self.layout.cols) {
+            if !self.shows_pictures(Position::new(col, row)) {
+                continue;
+            }
+            let clip = self.layout.cell_rect(col, row, 1);
+            for picture in &self.pictures {
+                picture.draw(&self.layout, clip, under, &mut self.canvas);
             }
         }
+    }
+
+    /// Repaints each of `cells` once, a wide cell for either half.
+    fn repaint_cells(&mut self, cells: Vec<Position>) {
+        let mut leads: Vec<(u16, u16)> = cells
+            .into_iter()
+            .map(|at| self.lead_cell(at.x, at.y))
+            .collect();
         leads.sort_unstable_by_key(|&(col, row)| (row, col));
         leads.dedup();
         for (col, row) in leads {
@@ -944,8 +1039,7 @@ impl Backend for PixelBackend {
     fn clear(&mut self) -> io::Result<()> {
         self.canvas.fill(self.palette.background);
         self.grid.fill(EMPTY_SLOT);
-        self.damage_full = true;
-        self.reset_overlays();
+        self.wiped();
         Ok(())
     }
 

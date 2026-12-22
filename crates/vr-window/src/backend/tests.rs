@@ -1282,3 +1282,5 @@ fn closing_a_popup_gives_the_cards_back_under_it() {
         "the cards are whole again where the popup was"
     );
 }
+
+mod pictures;

@@ -10,6 +10,7 @@ mod font;
 pub mod icons;
 pub mod input;
 mod palette;
+mod picture;
 
 pub use backend::{
     CursorShape, DIVIDER_H_HOT, DIVIDER_V_HOT, GridLayout, HOT_LINES, PixelBackend, Preedit,
@@ -20,3 +21,4 @@ pub use font::{
     CellMetrics, FontConfig, FontError, FontSet, GlyphImage, GlyphStyle, system_font_system,
 };
 pub use palette::{Palette, Rgb, rgb};
+pub use picture::{Picture, PlacedPicture};

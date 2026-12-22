@@ -127,6 +127,12 @@ impl Canvas {
         }
     }
 
+    /// `width` pixels of row `y` from column `x`; the run must lie inside the canvas.
+    pub(crate) fn row_mut(&mut self, x: u32, y: u32, width: u32) -> &mut [u32] {
+        let start = y as usize * self.width as usize + x as usize;
+        &mut self.pixels[start..start + width as usize]
+    }
+
     /// Draws a glyph image whose origin is `(ox, oy)`, only inside `clip`.
     pub(crate) fn draw_glyph(
         &mut self,
