@@ -132,7 +132,7 @@ fn launch_seed() -> usize {
 }
 
 /// Per-tab scroll state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     /// First visible line.
     pub top: usize,
@@ -151,6 +151,9 @@ pub struct View {
     /// The user's last "Open as Picture" on this tab ([`crate::place_jobs::open_as_picture`]);
     /// 0 once the text was asked for later. An answer of an older choice changes nothing.
     pub picture_ask: u64,
+    /// The sha256 and the revision of the texts sent to the tab's server file that got no answer
+    /// since the last one that did: any of them may be, or still come to be, on the server.
+    pub(crate) unanswered: Vec<([u8; 32], u64)>,
 }
 
 impl Default for View {
@@ -163,6 +166,7 @@ impl Default for View {
             media: false,
             place: vr_core::place::PlaceId::LOCAL,
             picture_ask: 0,
+            unanswered: Vec::new(),
         }
     }
 }
