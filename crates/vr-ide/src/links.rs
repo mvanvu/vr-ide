@@ -65,6 +65,9 @@ pub struct Links {
     /// modifier-only pointer update finds its pane here.
     term_grid: Cell<Option<Rect>>,
     ssh_grid: Cell<Option<Rect>>,
+    /// [`click_target`]'s last cell and answer: a lookup reads `/proc` and the disk, and the
+    /// pointer is asked on every step of the event loop.
+    asked: Cell<Option<(Position, bool)>>,
 }
 
 impl Links {
@@ -275,6 +278,7 @@ pub(crate) fn underline(
 pub(crate) fn frame_start(links: &Links) {
     links.term_grid.set(None);
     links.ssh_grid.set(None);
+    links.asked.set(None);
     if let Some(h) = &links.hover {
         h.line.borrow_mut().take();
     }
@@ -331,17 +335,25 @@ pub(crate) fn click_target(app: &App, column: u16, row: u16, mods: KeyModifiers)
     if !mods.contains(KeyModifiers::CONTROL) {
         return false;
     }
+    let at = Position::new(column, row);
+    if let Some((cell, found)) = app.links.asked.get()
+        && cell == at
+    {
+        return found;
+    }
     let ev = MouseEvent {
         kind: MK::Down(MB::Left),
         column,
         row,
         modifiers: mods,
     };
-    [Pane::Terminal, Pane::Ssh].into_iter().any(|pane| {
+    let found = [Pane::Terminal, Pane::Ssh].into_iter().any(|pane| {
         app.links
             .grid_rect(pane)
-            .is_some_and(|r| r.contains((column, row).into()) && hit(app, pane, &ev, r).is_some())
-    })
+            .is_some_and(|r| r.contains(at) && hit(app, pane, &ev, r).is_some())
+    });
+    app.links.asked.set(Some((at, found)));
+    found
 }
 
 /// `target` cut to what fits a row of `width` cells beside the " → " marker: the scheme and host

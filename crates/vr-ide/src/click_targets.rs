@@ -5,6 +5,7 @@
 use crossterm::event::KeyModifiers;
 
 use crate::app::App;
+use crate::ui::tabs::Part;
 use crate::{commands, links, media};
 
 impl App {
@@ -57,7 +58,16 @@ impl App {
         }
         if l.tabs.contains(at) {
             let strip = l.tabs_strip().width;
-            return crate::ui::tabs::hit_part(self, column - l.tabs.x, strip).is_some();
+            return match crate::ui::tabs::hit_part(self, column - l.tabs.x, strip) {
+                // An open rename field is text, not a button.
+                Some(Part::Label(i)) => {
+                    !commands::terminal::strip_terminal(self, i).is_some_and(|k| {
+                        let id = self.terminal.editor[k].id();
+                        self.terminal.rename_field(id).is_some()
+                    })
+                }
+                part => part.is_some(),
+            };
         }
         crate::ui::welcome::visible(self)
             && l.editor.contains(at)

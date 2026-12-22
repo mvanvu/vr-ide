@@ -16,6 +16,7 @@ use crate::divider::OFF_WINDOW;
 use crate::frontend::Pointer;
 use crate::terminal_tests::{draw, snapshot_app};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
+use vr_term::TermStatus;
 
 const HAND: Pointer = Pointer::Hand;
 const TEXT: Pointer = Pointer::Text;
@@ -462,4 +463,136 @@ fn the_open_as_text_label_of_an_svg_is_a_hand() {
 #[test]
 fn the_hand_reaches_a_terminal_as_osc22() {
     assert_eq!(Pointer::Hand.osc_name(), "pointer");
+}
+
+/// An SSH terminal tab in the editor strip, shown in the editor area.
+fn show_ssh_tab(app: &mut App) {
+    use crate::commands::terminal::{self as term, TermTab};
+    let conn = crate::ssh_conn::model::ConnId([7; 16]);
+    let strip = TermTab::fake_editor(conn, "web", vr_core::place::PlaceId::LOCAL);
+    app.terminal.editor.push(strip);
+    term::show_editor_tab(app, 0);
+}
+
+#[test]
+fn the_rename_field_of_an_ssh_tab_keeps_the_i_beam() {
+    let (_d, _p, mut app, _) = app_with_file("x\n");
+    show_ssh_tab(&mut app);
+    let t = draw(&mut app, 100, 30);
+    let tab = cell(&t, row_of(app.layout.tabs), "web");
+    assert_eq!(shape(&mut app, tab), HAND);
+    let id = app.terminal.editor[0].id();
+    crate::commands::terminal::start_rename(&mut app, id);
+    draw(&mut app, 100, 30);
+    assert_eq!(shape(&mut app, tab), TEXT);
+}
+
+#[test]
+fn the_tab_bar_of_a_full_screen_ssh_tab_is_a_hand() {
+    let (_d, _p, mut app, _) = app_with_file("x\n");
+    show_ssh_tab(&mut app);
+    draw(&mut app, 100, 30);
+    run(&mut app, "terminal.full_screen");
+    let t = draw(&mut app, 100, 30);
+    assert!(!app.terminal.visible, "the panel stays hidden");
+    let bar = row_of(app.layout.terminal);
+    let tab = cell(&t, bar, "web");
+    table(
+        &mut app,
+        &[("tab", tab, HAND), ("grid", (3, bar.y + 3), TEXT)],
+    );
+}
+
+#[test]
+fn a_guarded_button_is_a_hand_only_after_its_guard() {
+    let mut app = empty_app();
+    let now = std::time::Instant::now();
+    let span = std::time::Duration::from_secs(600);
+    for (opened, want) in [(now, TEXT), (now - span, HAND)] {
+        app.dialog = None;
+        let dialog =
+            ConfirmDialog::new("Title", "Message", &["Proceed", "Stop"]).guarded(0, span, opened);
+        app.open_dialog(
+            DialogWidget::Confirm(dialog),
+            crate::commands::dialog::DialogAction::Reload,
+        );
+        let t = draw(&mut app, 100, 30);
+        let button = cell(&t, Rect::new(0, 0, 100, 30), "Proceed");
+        table(&mut app, &[("button", button, want)]);
+    }
+}
+
+#[test]
+fn project_search_results_are_hands() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("b.txt"), "alpha\n").unwrap();
+    let (mut app, _) = test_app(d.path());
+    run(&mut app, "search.project");
+    for c in "alpha".chars() {
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char(c),
+            NONE,
+        ));
+    }
+    press(&mut app, "enter");
+    let start = std::time::Instant::now();
+    while app.search.running() || app.search.busy() {
+        assert!(start.elapsed().as_secs() < 20, "search did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.drain_search();
+    }
+    assert!(!app.search.rows().is_empty());
+    draw(&mut app, 100, 30);
+    let list = app.search.list_area;
+    table(
+        &mut app,
+        &[
+            ("result", (list.x + 2, list.y), HAND),
+            ("below the results", (list.x + 2, list.bottom() - 1), TEXT),
+        ],
+    );
+}
+
+/// The lookup reads the disk, so a still pointer keeps its answer until the grid is drawn again.
+#[test]
+fn a_link_is_looked_up_again_only_after_a_redraw() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = |line: &str| crate::links_tests::grid(80, 9, &[line]);
+    let link = grid("$ curl https://example.com/x");
+    let mut app = crate::links_tests::term_fake_app(dir.path(), link);
+    let t = draw(&mut app, 80, 24);
+    let at = crate::links_tests::find(&t, "example.com");
+    mouse(&mut app, MK::Moved, at, KeyModifiers::CONTROL);
+    assert_eq!(app.pointer(), HAND);
+    app.terminal.tabs[0].show_grid(grid("$ nothing to open here"));
+    assert_eq!(app.pointer(), HAND, "not drawn yet: no second lookup");
+    draw(&mut app, 80, 24);
+    assert_eq!(app.pointer(), TEXT, "the new grid under the still pointer");
+}
+
+#[test]
+fn a_kept_link_answer_follows_the_cell_and_the_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = |line: &str| crate::links_tests::grid(80, 9, &[line]);
+    let link = grid("$ curl https://example.com/x");
+    let mut app = crate::links_tests::term_fake_app(dir.path(), link);
+    let other = grid("$ nothing to open here");
+    let tab = crate::commands::terminal::TermTab::fake(other, "two", TermStatus::Running);
+    app.terminal.tabs.push(tab);
+    app.terminal.active = 0;
+    let t = draw(&mut app, 80, 24);
+    let at = crate::links_tests::find(&t, "example.com");
+    mouse(&mut app, MK::Moved, at, KeyModifiers::CONTROL);
+    assert_eq!(app.pointer(), HAND);
+    mouse(&mut app, MK::Moved, (at.0, at.1 + 1), KeyModifiers::CONTROL);
+    assert_eq!(
+        app.pointer(),
+        TEXT,
+        "another cell, nothing drawn in between"
+    );
+    mouse(&mut app, MK::Moved, at, KeyModifiers::CONTROL);
+    assert_eq!(app.pointer(), HAND);
+    run(&mut app, "terminal.next");
+    draw(&mut app, 80, 24);
+    assert_eq!(app.pointer(), TEXT, "the other tab under the still pointer");
 }
