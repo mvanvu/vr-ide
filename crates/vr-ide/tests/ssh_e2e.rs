@@ -10,8 +10,9 @@
 //! - a forced panic on the main thread with the password in the add form (product panic hook);
 //! - no insta snapshot holds a canary (SEC-S2-27);
 //! - unknown host key asks with the fingerprint (Cancel changes nothing, Accept writes
-//!   known_hosts through ssh), a changed host key blocks with the `ssh-keygen -R` hint
-//!   (AC-4, AC-5);
+//!   known_hosts through ssh), a changed host key blocks (AC-4, AC-5): with no removal command
+//!   when the key is in a custom known_hosts file, with a working `ssh-keygen -R` when it is
+//!   in `~/.ssh/known_hosts` (a child process of the test with a private `HOME`);
 //! - `kill -9` of `vr-ide --tui` leaves no ssh or askpass process within 2 s (SEC-S2-22), both
 //!   while its master waits on a host key question and once it is connected (no askpass child:
 //!   only the master's parent-death signal ends it).
@@ -1704,10 +1705,30 @@ fn no_snapshot_holds_a_canary() {
 
 // --------------------------------------------------------------------------- AC-4, AC-5
 
-/// AC-4, AC-5 on the real server: an unknown host key asks with host and ssh's SHA256
-/// fingerprint; Cancel aborts and known_hosts stays as it was; Accept connects and ssh wrote the
-/// key; a changed key fails with "host key changed" and the `ssh-keygen -R` hint, never asks,
-/// and known_hosts is not touched.
+/// The end of a changed key kept in another file than `~/.ssh/known_hosts`, where
+/// `ssh-keygen -R` would not look: the blocking class with no hint, and a Details that explains
+/// it and offers no command.
+fn changed_key_without_a_command(w: &mut World, id: ConnId, sshd: &RealSshd) {
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyChanged { hint },
+            ..
+        }) => assert_eq!(hint, "", "a command for a file it does not edit"),
+        other => panic!("not host key changed: {other:?}; sshd log {}", sshd.log()),
+    }
+    w.menu(SshAction::Details, id);
+    let shown = w.message().expect("the Details dialog");
+    assert!(shown.contains("is not the one saved for it"), "{shown}");
+    assert!(!shown.contains("ssh-keygen"), "{shown}");
+    assert!(!shown.contains("known_hosts"), "{shown}");
+    assert_eq!(w.buttons().len(), 1, "{shown}");
+    let close = w.button("Close");
+    w.choose(close);
+}
+
+/// AC-4, AC-5 on the real server: an unknown host key asks with ssh's SHA256 fingerprint; Cancel
+/// writes nothing, Accept connects and ssh writes the key. A changed key fails without asking,
+/// known_hosts untouched, and no removal command: that file is a custom one.
 #[test]
 fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
     let test = "real_sshd_unknown_host_key_asks_and_changed_key_blocks";
@@ -1776,7 +1797,7 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
     assert!(sshd.known(), "ssh remembered the accepted key");
     w.disconnect(id);
 
-    // Changed: blocking error with the hint, no question, known_hosts untouched.
+    // Changed: blocking error, no question, known_hosts untouched.
     sshd.trust_other_key();
     let before = fs::read(&sshd.known_hosts).unwrap();
     w.menu(SshAction::Connect, id);
@@ -1791,18 +1812,114 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
         },
         |w| matches!(w.state(id), Some(ConnState::Failed { .. })),
     );
-    match w.state(id) {
-        Some(ConnState::Failed {
-            fail: Fail::HostKeyChanged { hint },
-            ..
-        }) => assert!(hint.contains("ssh-keygen -R"), "{hint}"),
-        other => panic!("not host key changed: {other:?}; sshd log {}", sshd.log()),
-    }
+    changed_key_without_a_command(&mut w, id, &sshd);
     assert_eq!(
         fs::read(&sshd.known_hosts).unwrap(),
         before,
         "known_hosts untouched"
     );
+    assert!(
+        common::wait_for(common::T, || masters_of(&w.state).is_empty()),
+        "no master left"
+    );
+}
+
+/// Set in the child process of the test below, whose `HOME` is its own.
+const OWN_HOME: &str = "VR_E2E_OWN_HOME";
+
+/// AC-5, key in `~/.ssh/known_hosts`: the command offered removes the old key and no other, and
+/// the next connect asks about the new one. vr-ide finds that file through `HOME`, so the case
+/// runs in a child process of this test binary with a private one.
+#[test]
+fn real_sshd_changed_key_in_the_default_file_offers_a_command_that_works() {
+    let test = "real_sshd_changed_key_in_the_default_file_offers_a_command_that_works";
+    let _one = serial();
+    let Some(built) = can_run(test, false, true) else {
+        return;
+    };
+    if std::env::var_os(OWN_HOME).is_none() {
+        let home = tempfile::Builder::new().prefix("e2h-").tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env("HOME", home.path().canonicalize().unwrap())
+            .env(OWN_HOME, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
+    let dir = keys.path().canonicalize().unwrap();
+    let key = dir.join("id_example");
+    common::keygen(&key, "");
+    let sshd = RealSshd::start(&SshdSetup {
+        password: None,
+        authorized: vec![key.with_extension("pub")],
+        identity: Some(key.clone()),
+    });
+    let ssh_dir = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".ssh");
+    private_dir(&ssh_dir);
+    let file = ssh_dir.join("known_hosts");
+    let config = sshd.dir.join("ssh_config");
+    let text = fs::read_to_string(&config).unwrap();
+    let custom = sshd.known_hosts.display().to_string();
+    let moved = text.replace(&custom, &file.display().to_string());
+    assert_ne!(moved, text, "the client config names the known_hosts file");
+    fs::write(&config, moved).unwrap();
+    let other = dir.join("other_host_key");
+    common::keygen(&other, "");
+    let old = fs::read_to_string(other.with_extension("pub")).unwrap();
+    let kept = format!("other.example {old}");
+    fs::write(&file, format!("[127.0.0.1]:{} {old}{kept}", sshd.port)).unwrap();
+
+    let mut w = World::new(&sshd, built.as_ref());
+    let id = w.saved(
+        entry_draft("srv-home", sshd.port, AuthChoice::Default, None),
+        None,
+    );
+    w.menu(SshAction::Connect, id);
+    w.until("host key changed", |w| {
+        matches!(w.state(id), Some(ConnState::Failed { .. }))
+    });
+    let command = format!("ssh-keygen -R '[127.0.0.1]:{}'", sshd.port);
+    match w.state(id) {
+        Some(ConnState::Failed {
+            fail: Fail::HostKeyChanged { hint },
+            ..
+        }) => assert_eq!(hint, command),
+        other => panic!("not host key changed: {other:?}; sshd log {}", sshd.log()),
+    }
+    w.menu(SshAction::Details, id);
+    let shown = w.message().expect("the Details dialog");
+    assert!(shown.contains(&command), "{shown}");
+    let copy = w.button("Copy Command");
+    w.choose(copy);
+    assert_eq!(w.app.clipboard.get(), Some(command.clone()));
+
+    // `-f` because ssh-keygen takes its default file from the password database, not `HOME`.
+    let ran = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{command} -f '{}'", file.display()))
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), kept);
+
+    w.menu(SshAction::Retry, id);
+    w.until("the new key's question", |w| {
+        matches!(w.ask(), Some(SshAsk::HostKey { .. }))
+    });
+    w.choose(0);
+    w.until("connected", |w| {
+        matches!(w.state(id), Some(ConnState::Connected { .. }))
+    });
+    w.disconnect(id);
     assert!(
         common::wait_for(common::T, || masters_of(&w.state).is_empty()),
         "no master left"
@@ -2028,8 +2145,8 @@ fn real_sshd_sshfp_mismatch_is_refused_without_a_dialog() {
     );
 
     // known_hosts holds another key for the host and the SSHFP record does not match either:
-    // ssh prints its SSHFP block, then its changed-key block. That is a changed key (F6) with
-    // the `ssh-keygen -R` hint, still without a dialog.
+    // ssh prints its SSHFP block, then its changed-key block. That is a changed key (F6), still
+    // without a dialog.
     let other = sshd.dir.join("other_host_key");
     common::keygen(&other, "");
     let key = fs::read_to_string(other.with_extension("pub")).unwrap();
@@ -2060,13 +2177,7 @@ fn real_sshd_sshfp_mismatch_is_refused_without_a_dialog() {
             )
         },
     );
-    match w.state(id) {
-        Some(ConnState::Failed {
-            fail: Fail::HostKeyChanged { hint },
-            ..
-        }) => assert!(hint.contains("ssh-keygen -R"), "{hint}"),
-        other => panic!("not host key changed: {other:?}; sshd log {}", sshd.log()),
-    }
+    changed_key_without_a_command(&mut w, id, &sshd);
     assert_eq!(
         fs::read(&sshd.known_hosts).unwrap(),
         before,

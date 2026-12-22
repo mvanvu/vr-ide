@@ -115,7 +115,7 @@ jobs:
 
       # Every remote_guard case is named remote_guard_*; no other test is.
       - name: Unit and integration tests (without the remote_guard sweep)
-        run: cargo test --workspace --locked -- --skip remote_guard_
+        run: cargo test --workspace --locked --no-fail-fast -- --skip remote_guard_
 
   remote-guard:
     runs-on: ubuntu-24.04
