@@ -1344,8 +1344,8 @@ fn start_queued(app: &mut App) {
     }
 }
 
-/// Connects again after a failure. A connection whose reconnects gave up keeps its place: after
-/// a passing failure its supervisor runs one more cycle; after a stop that needs the user (a
+/// Connects again after a drop or a failure. The connection keeps its place: after a drop or a
+/// passing failure its supervisor runs one more cycle; after a stop that needs the user (a
 /// login, a host key, the keyring), an end its reconnects cannot get past (the server's helper
 /// version or protocol), or an Edit of its target or sign-in since it was made, its link ends,
 /// the place stays with its documents, and a new connect started by the user with the saved
@@ -1368,6 +1368,7 @@ pub fn retry(app: &mut App, id: ConnId) {
                     FailReason::Login(_) | FailReason::Version { .. } | FailReason::Protocol(_)
                 )
         }
+        Some(LinkState::Stalled) => edited,
         _ => false,
     };
     if !rebuild {
@@ -1391,7 +1392,7 @@ pub fn retry(app: &mut App, id: ConnId) {
 }
 
 /// Two entries reach the same server the same way: target (user, host, port) and sign-in.
-fn same_link(a: &SavedConnection, b: &SavedConnection) -> bool {
+pub(super) fn same_link(a: &SavedConnection, b: &SavedConnection) -> bool {
     let target = |e: &SavedConnection| super::store::target(e).map(|t| t.as_str().to_string());
     target(a) == target(b) && a.auth == b.auth
 }
@@ -1649,8 +1650,9 @@ pub fn tick(app: &mut App, now: Instant) {
 /// after a login stop left behind takes it again when it is on the same target, see
 /// [`leave_old_place`]); the place records the connection's id, the
 /// registry keeps the masters, the link and the lock, and the place's supervisor reconnects it
-/// after a drop through a [`Restarter`] (with the options of its own connect). A refused place
-/// ends the supervisor, the helper and the master on a worker and shows the failure.
+/// after a drop, once the user agrees, through a [`Restarter`] (with the options of its own
+/// connect). A refused place ends the supervisor, the helper and the master on a worker and shows
+/// the failure.
 fn place(app: &mut App, up: Up) {
     let Up {
         id,

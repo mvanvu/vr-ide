@@ -488,6 +488,11 @@ fn e2e_install_reconnect_into_another_install_sends_nothing() {
     set_mode(&home2, 0o700);
     fs::write(h.bin.join("home"), home2.as_os_str().as_encoded_bytes()).unwrap();
     h.kill_ssh();
+    common::until(&events, T, |e| {
+        *e == RemoteEvent::StateChanged(LinkState::Stalled)
+    });
+    // The user's yes to the reconnect.
+    sup.retry();
 
     let got = common::until(&events, T, |e| {
         matches!(e, RemoteEvent::StateChanged(LinkState::Failed(_)))

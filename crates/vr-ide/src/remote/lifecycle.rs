@@ -1,16 +1,19 @@
 //! The life of each SSH place after its connect (plan ssh-ws §2): its link's events become
-//! notices named by that place's target and file re-checks of that place; a link whose
-//! reconnects gave up leaves the place offline in its section. The status row segment shows the active
-//! place's link state. The close of one place (its section's x) asks once when something of it
-//! is still open, then ends only that place: its editors and terminals, its supervisor, its
-//! helper and, when vr-ide owns it, its ssh master.
+//! notices named by that place's target and file re-checks of that place. A drop shows the place
+//! offline in its section and asks once, Reconnect / Not now: nothing connects before the user
+//! says so, here or with Retry. The status row segment shows the active place's link state. The
+//! close of one place (its section's x) asks once when something of it is still open, then ends
+//! only that place: its editors and terminals, its supervisor, its helper and, when vr-ide owns
+//! it, its ssh master.
 //!
 //! Everything the user reads about a server here names it by the target the one validator
 //! accepted at the connect (SEC-R10, SEC-R21, SEC-S8), never by what the helper or a remote
 //! program reports. The reconnect itself is vr-remote's supervisor; this file starts it for
-//! the place, reads its events on the UI thread ([`tick`]) and stops it with the place.
+//! the place, passes it the user's yes, reads its events on the UI thread ([`tick`]) and stops
+//! it with the place.
 
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use vr_remote::fs::RemoteFs;
 use vr_remote::remote::{FailReason, LinkState, RemoteEvent};
@@ -31,12 +34,30 @@ pub struct Life {
     supervisor: Option<Supervisor>,
     /// A drop was told and no reconnect since: the next drop state says nothing new.
     down: bool,
+    /// The question about a drop is still to be asked.
+    ask: bool,
     /// The link-state notices of this place shown so far: a newer state replaces them, so a
     /// stale "lost" never stays behind "reconnected". Another place's notices stay.
     said: Vec<String>,
 }
 
 impl Life {
+    /// The life of `remote`, whose events were subscribed before its state is read here: a link
+    /// that dropped earlier is asked about too.
+    fn new(
+        remote: &vr_remote::remote::Remote,
+        events: Receiver<RemoteEvent>,
+        supervisor: Option<Supervisor>,
+    ) -> Life {
+        Life {
+            events,
+            ask: supervisor.is_some() && remote.state() == LinkState::Stalled,
+            supervisor,
+            down: false,
+            said: Vec::new(),
+        }
+    }
+
     /// Whether a reconnect supervisor runs for the place.
     pub fn supervised(&self) -> bool {
         self.supervisor.is_some()
@@ -50,7 +71,7 @@ impl Life {
 
 /// The link of an SSH place the connect just added (plan ssh-ws §2 Connect step 3): its
 /// events are subscribed before the supervisor starts, and with a connector the supervisor
-/// reconnects it after a drop (only the connect the user made, SEC-R17). The place keeps it
+/// reconnects it after a drop, once the user agrees (SEC-R17). The place keeps it
 /// ([`crate::places::Live::life`]); the place's close stops it.
 pub(crate) fn life_of(
     remote: &vr_remote::remote::Remote,
@@ -59,30 +80,22 @@ pub(crate) fn life_of(
 ) -> Life {
     let events = remote.events();
     let supervisor = connector.map(|c| Supervisor::start(fs, c, Box::new(SystemClock)));
-    Life {
-        events,
-        supervisor,
-        down: false,
-        said: Vec::new(),
-    }
+    Life::new(remote, events, supervisor)
 }
 
 /// A place's [`Life`] with a supervisor the caller started (tests drive their own connector
 /// and clock).
 #[cfg(test)]
 pub(crate) fn life_with(remote: &vr_remote::remote::Remote, sup: Option<Supervisor>) -> Life {
-    Life {
-        events: remote.events(),
-        supervisor: sup,
-        down: false,
-        said: Vec::new(),
-    }
+    Life::new(remote, remote.events(), sup)
 }
 
-/// The events that came since the last tick, applied in order (from `remote::tick`).
-pub fn tick(app: &mut App) {
+/// The events that came since the last tick, applied in order, then the question about a drop
+/// (from `remote::tick`).
+pub fn tick(app: &mut App, now: Instant) {
     drain_places(app);
     leave_when_saved(app);
+    ask_reconnect(app, now);
 }
 
 /// Every SSH place's link events, each applied to its own place only.
@@ -96,6 +109,14 @@ fn drain_places(app: &mut App) {
         .collect();
     for (id, ev) in events {
         apply(app, id, ev);
+    }
+    // A link that was down before its events were subscribed sent no report of the drop.
+    let untold: Vec<PlaceId> = asking(app)
+        .filter(|(_, life)| !life.down)
+        .map(|(id, _)| id)
+        .collect();
+    for id in untold {
+        apply(app, id, RemoteEvent::StateChanged(LinkState::Stalled));
     }
 }
 
@@ -127,11 +148,10 @@ fn set_down(app: &mut App, id: PlaceId, down: bool) -> bool {
     life_mut(app, id).is_some_and(|l| std::mem::replace(&mut l.down, down))
 }
 
-/// Whether a link in `state` will not come back without the user (its supervisor gave up, the
-/// reconnect was refused or stopped for the user, or it was closed): its section shows
-/// the place disconnected, and Enter on its header retries ([`retry_place`]).
-pub(crate) fn link_given_up(state: &LinkState) -> bool {
-    matches!(state, LinkState::Failed(_) | LinkState::Closed)
+/// Whether a link in `state` answers. With any other state the place's section shows it
+/// disconnected, and Enter on its header retries ([`retry_place`]).
+pub(crate) fn link_up(state: &LinkState) -> bool {
+    *state == LinkState::Connected
 }
 
 /// Applies one link event of SSH place `id` to that place only (plan ssh-ws §2 Drop: only its
@@ -143,11 +163,17 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
     app.dirty = true;
     let target = host(app, id);
     match ev {
-        RemoteEvent::StateChanged(LinkState::Stalled | LinkState::Reconnecting { .. }) => {
+        RemoteEvent::StateChanged(LinkState::Stalled) => {
             if !set_down(app, id, true) {
                 let text = app.tf("rlife.lost", &[("target", &target)]);
                 say(app, id, NoticeLevel::Warning, text);
             }
+            let asked = asked_about(app) == Some(id);
+            if let Some(life) = life_mut(app, id) {
+                life.ask = life.supervised() && !asked;
+            }
+            // Its documents, held saves and link stay for a reconnect.
+            crate::commands::explorer::sync_places(app);
         }
         RemoteEvent::StateChanged(LinkState::Failed(why)) => {
             set_down(app, id, true);
@@ -169,12 +195,18 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
                 ask_not_same(app, id, &why);
             }
         }
-        RemoteEvent::StateChanged(LinkState::Connected | LinkState::Closed) => {}
+        RemoteEvent::StateChanged(
+            LinkState::Connected | LinkState::Reconnecting { .. } | LinkState::Closed,
+        ) => {}
+        // Dropped again meanwhile: that drop has its own report.
+        RemoteEvent::Reconnected if link_state(app, id) == Some(LinkState::Stalled) => {}
         RemoteEvent::Reconnected => {
             set_down(app, id, false);
+            // The drop and this may come in one pass: nothing is left to ask about.
+            set_ask(app, id, false);
             let text = app.tf("rlife.reconnected", &[("target", &target)]);
             say(app, id, NoticeLevel::Info, text);
-            // A place that had given up and was retried is live in its section again.
+            // The place is live in its section again.
             crate::commands::explorer::sync_places(app);
             crate::place_jobs::recheck_media_tabs(app, id);
         }
@@ -226,6 +258,18 @@ pub struct Segment {
     pub tone: Tone,
 }
 
+/// The name of the saved connection place `id` was made from, as everywhere else; `None` for a
+/// place made without one, which is named by its target.
+fn saved_name(app: &App, id: PlaceId) -> Option<String> {
+    let conn = app.places.ssh(id)?.conn?;
+    let list = crate::ssh_conn::registry::list(app);
+    let view = list.iter().find(|v| v.entry.id == conn)?;
+    Some(crate::ui::tabs::truncate(
+        &sanitize(&view.entry.name),
+        crate::ui::tabs::TAG_WIDTH,
+    ))
+}
+
 /// The status segment of the active place while it is an SSH place with a live link: its
 /// validated target (`root@host` when the helper runs as root and the target names no user,
 /// the spec's `SSH: root@host`), made safe to show, and its link state. `None` while LOCAL is
@@ -237,17 +281,7 @@ pub fn segment(app: &App) -> Option<Segment> {
         return None;
     }
     let remote = &s.live()?.remote;
-    // A saved connection is named as everywhere else (its name); a place made without one by
-    // its target.
-    let saved = s.conn.and_then(|c| {
-        let list = crate::ssh_conn::registry::list(app);
-        let view = list.iter().find(|v| v.entry.id == c)?;
-        Some(crate::ui::tabs::truncate(
-            &sanitize(&view.entry.name),
-            crate::ui::tabs::TAG_WIDTH,
-        ))
-    });
-    let shown = if let Some(name) = saved {
+    let shown = if let Some(name) = saved_name(app, place) {
         name
     } else if remote.info().uid == 0 && !s.target.contains('@') {
         sanitize(&format!("root@{}", s.target))
@@ -345,6 +379,108 @@ pub fn kept_notice(app: &App, place: PlaceId, name: &str, deleted: bool) -> Stri
     }
 }
 
+// ---- the question after a drop ----------------------------------------------------------------
+
+/// The question opens once nothing was typed or clicked and no mouse button was held for this
+/// long, so neither a key meant for the text or a terminal nor the release of a drag reaches it.
+const QUIET: Duration = Duration::from_secs(1);
+
+/// The places whose question about a drop is still to be asked.
+fn asking(app: &App) -> impl Iterator<Item = (PlaceId, &Life)> {
+    (app.places.all().iter())
+        .filter_map(|s| Some((s.id(), s.live()?.life.as_ref()?)))
+        .filter(|(_, life)| life.ask)
+}
+
+/// Whether a question about a drop opens soon: the event loop then looks again at once. Not
+/// while a button is held: a release the window never got must not keep the loop fast.
+pub(crate) fn question_due(app: &App) -> bool {
+    !app.modal_open() && app.mouse_held.is_none() && asking(app).next().is_some()
+}
+
+fn link_state(app: &App, id: PlaceId) -> Option<LinkState> {
+    Some(app.places.ssh(id)?.live()?.remote.state())
+}
+
+/// Whether place `id` is down and only the user's yes is missing for its reconnect.
+fn waits(app: &App, id: PlaceId) -> bool {
+    let supervised = (app.places.ssh(id))
+        .and_then(|s| s.live()?.life.as_ref())
+        .is_some_and(Life::supervised);
+    supervised && link_state(app, id) == Some(LinkState::Stalled)
+}
+
+/// The place the open dialog asks about a reconnect of.
+fn asked_about(app: &App) -> Option<PlaceId> {
+    match app.dialog.as_ref()?.action {
+        DialogAction::Reconnect(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Closes the open question of a place that is gone, up again or already reconnecting.
+fn close_stale_question(app: &mut App) {
+    if asked_about(app).is_some_and(|id| !waits(app, id)) {
+        app.dialog = None;
+        app.dirty = true;
+    }
+}
+
+/// Asks about the first dropped place not asked about yet, one question at a time: never over
+/// another dialog, form, menu or palette, and never while the user types or drags.
+fn ask_reconnect(app: &mut App, now: Instant) {
+    close_stale_question(app);
+    if app.remote_ui.input_seen.0 != app.input_count || app.mouse_held.is_some() {
+        app.remote_ui.input_seen = (app.input_count, Some(now));
+    }
+    let due: Vec<PlaceId> = asking(app).map(|(id, _)| id).collect();
+    let (due, stale): (Vec<_>, Vec<_>) = due.into_iter().partition(|&id| waits(app, id));
+    for id in stale {
+        set_ask(app, id, false);
+    }
+    let Some(&id) = due.first() else {
+        return;
+    };
+    let typing = (app.remote_ui.input_seen.1).is_some_and(|t| now < t + QUIET);
+    if app.modal_open() || app.composing || typing {
+        return;
+    }
+    set_ask(app, id, false);
+    let target = saved_name(app, id).unwrap_or_else(|| host(app, id));
+    let dialog = ConfirmDialog::new(
+        app.t("rleave.reconnect_title"),
+        app.tf("rleave.reconnect_ask", &[("target", &target)]),
+        &[app.t("rleave.reconnect"), app.t("rleave.not_now")],
+    )
+    .starting_on(1)
+    .guarded(0, ssh_dialogs::HOST_KEY_GUARD, app.now());
+    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::Reconnect(id));
+}
+
+fn set_ask(app: &mut App, id: PlaceId, ask: bool) {
+    if let Some(life) = life_mut(app, id) {
+        life.ask = ask;
+    }
+}
+
+/// Called before another dialog takes the screen: an open question about a drop is asked again
+/// after it.
+pub(crate) fn hold_question(app: &mut App) {
+    if let Some(id) = asked_about(app) {
+        app.dialog = None;
+        set_ask(app, id, true);
+    }
+}
+
+/// Reconnect chosen for place `id`: the cycle of its own link, to the server that dropped, also
+/// when its saved connection was edited meanwhile (the row's Retry would leave that server).
+/// Nothing starts when the place went away or came up while the question was open.
+pub fn answer_reconnect(app: &mut App, id: PlaceId) {
+    if waits(app, id) {
+        retry_place(app, id);
+    }
+}
+
 // ---- R29b: retry, the fence question, the close question, disconnect -------------------------
 
 /// Whether the supervisor takes a Retry after this failure (a fence refusal, a protocol break
@@ -386,13 +522,9 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
     );
 }
 
-/// SSH place `id` is retried (plan ssh-ws §2 Drop: Enter on its header, or the Retry action),
-/// decided by code: one more reconnect cycle of its own link after the tries ran out or a
-/// launch failed, while that link can take one. Another server or folder keeps its question
-/// ([`ask_not_same`]); a link that ended for good (a protocol break, another helper version, no
-/// supervisor to retry) says why again; a link that is
-/// up or already trying says so; a place not in the window, without a connection or with a
-/// closed link, says it is not connected. Nothing here starts a new connect.
+/// Retry of SSH place `id` (Enter on its header, the row, Reconnect in the question): one cycle of
+/// its own link while that link can take one; every other state says why not, and another server
+/// or folder keeps its question ([`ask_not_same`]). Nothing here starts a new connect.
 pub fn retry_place(app: &mut App, id: PlaceId) {
     let target = host(app, id);
     let a: [(&str, &dyn std::fmt::Display); 1] = [("target", &target)];
@@ -401,15 +533,11 @@ pub fn retry_place(app: &mut App, id: PlaceId) {
         (l.remote.state(), supervised)
     });
     let (level, text) = match link {
-        None | Some((LinkState::Closed, _)) => {
+        None | Some((LinkState::Closed, _) | (LinkState::Stalled, false)) => {
             (NoticeLevel::Warning, app.t("rleave.not_remote").to_string())
         }
-        Some((LinkState::Failed(why), true)) if retryable(&why) => {
-            if let Some(sup) = life_mut(app, id).and_then(|l| l.supervisor.as_ref()) {
-                sup.retry();
-            }
-            (NoticeLevel::Info, app.tf("rleave.retrying", &a))
-        }
+        Some((LinkState::Stalled, true)) => retry_link(app, id),
+        Some((LinkState::Failed(why), true)) if retryable(&why) => retry_link(app, id),
         Some((LinkState::Failed(why), _))
             if matches!(
                 why,
@@ -427,11 +555,23 @@ pub fn retry_place(app: &mut App, id: PlaceId) {
         Some((LinkState::Connected, _)) => {
             (NoticeLevel::Info, app.tf("rleave.retry_connected", &a))
         }
-        Some((LinkState::Stalled | LinkState::Reconnecting { .. }, _)) => {
+        Some((LinkState::Reconnecting { .. }, _)) => {
             (NoticeLevel::Info, app.tf("rleave.retry_busy", &a))
         }
     };
     app.notify(level, text);
+}
+
+/// The user's yes to one reconnect cycle of place `id`, and what is said about it.
+fn retry_link(app: &mut App, id: PlaceId) -> (NoticeLevel, String) {
+    if let Some(life) = life_mut(app, id) {
+        life.ask = false;
+        if let Some(sup) = &life.supervisor {
+            sup.retry();
+        }
+    }
+    let text = app.tf("rleave.retrying", &[("target", &host(app, id))]);
+    (NoticeLevel::Info, text)
 }
 
 /// What a close question is about.
@@ -727,6 +867,7 @@ fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>)
             crate::commands::terminal::close_tab(app, i);
         }
     }
+    close_stale_question(app);
     if app.remote_ui.leaving == Some(Leave::Place(id)) {
         app.remote_ui.leaving = None;
     }

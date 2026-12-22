@@ -350,7 +350,7 @@ pub enum Refusal {
     WrongSecret,
     /// The attempt already had a secret prompt.
     SecondSecret,
-    /// A host-key question in an attempt the user did not start (automatic reconnect).
+    /// A host-key question while a link reconnects after a drop.
     HostKeyNotUserStarted,
     /// A host-key question after a secret prompt of the same attempt.
     HostKeyAfterSecret,
@@ -375,7 +375,7 @@ pub struct Grants {
 
 impl Grants {
     /// A new attempt on a connection that logs in with `auth`; `user_started` for Connect,
-    /// Test connection and Retry, false for automatic reconnects.
+    /// Test connection and a new connect by Retry, false for a reconnect after a drop.
     pub fn new(auth: &AuthKind, user_started: bool) -> Grants {
         Grants {
             secret: match auth {

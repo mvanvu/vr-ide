@@ -1342,6 +1342,7 @@ fn snapshot_details_every_class() {
         ("other_window", Fail::OtherWindow),
         ("needs_input", Fail::NeedsInput { jump: false }),
         ("needs_input_jump", Fail::NeedsInput { jump: true }),
+        ("edited", Fail::Edited),
         ("unreachable", Fail::Unreachable),
         ("no_keyring", Fail::NoKeyring),
         (
@@ -1381,6 +1382,7 @@ fn a_details_body_is_never_its_title_reason_again() {
         Fail::KeyringLocked,
         Fail::SecretMismatch(SecretKind::Password),
         Fail::InvalidEntry,
+        Fail::Edited,
         Fail::OtherWindow,
         Fail::ServerNotSupported { detail: None },
         Fail::HelperFailed { detail: None },

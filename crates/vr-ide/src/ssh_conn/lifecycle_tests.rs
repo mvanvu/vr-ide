@@ -553,6 +553,38 @@ fn pids(masters: &Masters) -> Vec<i32> {
         .collect()
 }
 
+/// The state of connection A's own link.
+fn link_of(w: &World) -> Option<LinkState> {
+    let v = (registry::list(&w.app).iter()).find(|v| v.entry.id == A)?;
+    crate::remote::remote_of(&w.app, v.live.as_ref()?.place).map(Remote::state)
+}
+
+/// Every helper dies; once the drop shows, the user agrees to the reconnect.
+fn drop_and_agree(w: &mut World) {
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    let offline = ConnState::Failed {
+        fail: Fail::Offline,
+        details: None,
+    };
+    w.until("the drop", |w| {
+        link_of(w) == Some(LinkState::Stalled) && w.state(A).as_ref() == Some(&offline)
+    });
+    assert_eq!(w.rig.starts.load(Ordering::SeqCst), 0, "nothing starts yet");
+    registry::retry(&mut w.app, A);
+}
+
+/// The reconnect the user agreed to ended for good, and the row shows how: the drop alone shows
+/// a `Failed` row too, so the link itself is looked at first.
+fn until_stopped(w: &mut World) {
+    w.until("the end of the reconnect", |w| {
+        matches!(link_of(w), Some(LinkState::Failed(_)))
+    });
+    w.tick();
+    assert!(matches!(w.state(A), Some(ConnState::Failed { .. })));
+}
+
 // ---- end order, locks, notices ----
 
 #[test]
@@ -621,12 +653,8 @@ fn a_connection_whose_masters_are_all_gone_still_removes_its_socket_folder() {
     w.rig.all_gone.store(true, Ordering::SeqCst);
     let refused = FailReason::Login(LoginStop::AuthFailed);
     w.rig.outcomes.lock().unwrap().push_back(Err(refused));
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
-    w.until("the stop shows", |w| {
-        matches!(w.state(A), Some(ConnState::Failed { .. }))
-    });
+    drop_and_agree(&mut w);
+    until_stopped(&mut w);
     assert!(pids(&masters).is_empty(), "the gone master was let go");
     assert!(cm_dir.is_dir());
 
@@ -648,9 +676,7 @@ fn a_disconnect_during_a_restart_keeps_the_lock_and_folder_until_that_master_end
     let cm_dir = w.cm_dir(A);
     let takes = crate::remote::CLOSE_WAIT + Duration::from_millis(500);
     *w.rig.hold_restart.lock().unwrap() = Some(takes);
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
+    drop_and_agree(&mut w);
     w.until("a restart master waits for its login", |w| {
         w.rig.starts.load(Ordering::SeqCst) == 1
     });
@@ -680,9 +706,7 @@ fn up_with_a_held_restart(w: &mut World, takes: Duration) -> PathBuf {
     w.up(A);
     let cm_dir = w.cm_dir(A);
     *w.rig.hold_restart.lock().unwrap() = Some(takes);
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
+    drop_and_agree(w);
     w.until("a restart master waits for its login", |w| {
         w.rig.starts.load(Ordering::SeqCst) == 1
     });
@@ -1198,12 +1222,8 @@ fn a_drop_whose_restart_is_refused_stops_after_one_try_and_stops_automation() {
     w.put_secret(SecretKind::Password, "pw");
     let refused = FailReason::Login(LoginStop::AuthFailed);
     w.rig.outcomes.lock().unwrap().push_back(Err(refused));
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
-    w.until("the stop shows", |w| {
-        matches!(w.state(A), Some(ConnState::Failed { .. }))
-    });
+    drop_and_agree(&mut w);
+    until_stopped(&mut w);
     assert_eq!(
         w.state(A),
         Some(ConnState::Failed {
@@ -1240,12 +1260,8 @@ fn a_retry_after_a_login_stop_connects_again_into_the_same_place() {
     w.put_secret(SecretKind::Password, "pw");
     let refused = FailReason::Login(LoginStop::AuthFailed);
     w.rig.outcomes.lock().unwrap().push_back(Err(refused));
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
-    w.until("the stop shows", |w| {
-        matches!(w.state(A), Some(ConnState::Failed { .. }))
-    });
+    drop_and_agree(&mut w);
+    until_stopped(&mut w);
 
     w.rig.new_helper();
     registry::retry(&mut w.app, A);
@@ -1292,11 +1308,7 @@ fn link_states_map_to_connection_states() {
             ConnState::Connected { place: p },
             false,
         ),
-        (
-            Some(LinkState::Stalled),
-            ConnState::Busy(Busy::Reconnecting { n: 1 }),
-            false,
-        ),
+        (Some(LinkState::Stalled), failed(Fail::Offline), false),
         (
             Some(LinkState::Reconnecting { n: 2 }),
             ConnState::Busy(Busy::Reconnecting { n: 2 }),
@@ -1540,12 +1552,8 @@ fn login_stop(w: &mut World) {
     w.put_secret(SecretKind::Password, "pw");
     let refused = FailReason::Login(LoginStop::AuthFailed);
     w.rig.outcomes.lock().unwrap().push_back(Err(refused));
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
-    w.until("the stop shows", |w| {
-        matches!(w.state(A), Some(ConnState::Failed { .. }))
-    });
+    drop_and_agree(w);
+    until_stopped(w);
 }
 
 /// The places of the window that are connection `id`'s.
@@ -1650,12 +1658,8 @@ fn a_held_secret_rejected_on_a_reconnect_is_dropped_and_never_sent_again() {
         .push_back(PromptClass::Password);
     let refused = FailReason::Login(LoginStop::AuthFailed);
     w.rig.outcomes.lock().unwrap().push_back(Err(refused));
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
-    w.until("the stop shows", |w| {
-        matches!(w.state(A), Some(ConnState::Failed { .. }))
-    });
+    drop_and_agree(&mut w);
+    until_stopped(&mut w);
     assert!(lines(&w.rig.log).contains(&"secret:101:held".to_string()));
     assert!(!registry::list(&w.app)[0].holds_secret(), "dropped");
 
@@ -1733,6 +1737,40 @@ fn a_retry_after_a_login_stop_with_an_edited_host_connects_there_in_one_place() 
     crate::remote::wait_closed(&mut w.app);
 }
 
+/// An Edit of the host made while a dropped connection waits for the user counts for its Retry.
+#[test]
+fn a_retry_after_a_drop_with_an_edited_host_connects_there() {
+    let mut w = World::one(AuthKind::Password);
+    w.up(A);
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the drop", |w| {
+        matches!(
+            w.state(A),
+            Some(ConnState::Failed {
+                fail: Fail::Offline,
+                ..
+            })
+        )
+    });
+    let mut moved = entry_of(7, AuthKind::Password);
+    moved.host = "moved.example".into();
+    w.app.ssh.registry.set_entries(vec![moved]);
+    w.rig.new_helper();
+    registry::retry(&mut w.app, A);
+    w.until("connected", |w| {
+        matches!(w.state(A), Some(ConnState::Connected { .. }))
+    });
+    let Some(ConnState::Connected { place }) = w.state(A) else {
+        unreachable!()
+    };
+    let target = w.app.places.ssh(place).unwrap().target.clone();
+    assert!(target.contains("moved.example"), "{target}");
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
 /// A reconnect connector whose every launch ends with the error `err` makes.
 struct LaunchFails(fn() -> ConnectError);
 
@@ -1772,12 +1810,8 @@ fn ends_with(w: &mut World, place: PlaceId, err: fn() -> ConnectError) {
     let sup =
         vr_remote::supervisor::Supervisor::start(fs, Box::new(LaunchFails(err)), Box::new(NoWait));
     live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
-    for h in w.rig.handles.lock().unwrap().iter() {
-        h.kill();
-    }
-    w.until("the end shows", |w| {
-        matches!(w.state(A), Some(ConnState::Failed { .. }))
-    });
+    drop_and_agree(w);
+    until_stopped(w);
 }
 
 /// Retry on a connection that kept its place after its reconnects ended: after an Edit of its
@@ -2039,12 +2073,8 @@ fn the_reconnects_copy_goes_on_rejection_edit_disconnect_remove_and_place_close(
                 w.rig.prompts.lock().unwrap().push_back(p);
                 let refused = FailReason::Login(LoginStop::AuthFailed);
                 w.rig.outcomes.lock().unwrap().push_back(Err(refused));
-                for h in w.rig.handles.lock().unwrap().iter() {
-                    h.kill();
-                }
-                w.until("the stop shows", |w| {
-                    matches!(w.state(A), Some(ConnState::Failed { .. }))
-                });
+                drop_and_agree(&mut w);
+                until_stopped(&mut w);
                 assert!(lines(&w.rig.log).contains(&"secret:101:typed".to_string()));
             }
             "edit" => {

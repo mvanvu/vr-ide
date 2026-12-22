@@ -96,7 +96,7 @@ pub fn plan(state: &ConnState) -> Plan {
                 p(Some(Retry), Retry, Retry, true)
             }
             Fail::Rejected(_) => p(Some(Edit), Edit, Retry, true),
-            Fail::HostKeyUnknown => p(Some(Connect), Connect, Connect, true),
+            Fail::HostKeyUnknown | Fail::Edited => p(Some(Connect), Connect, Connect, true),
             Fail::HostKeyChanged { .. }
             | Fail::HostKeyDnsMismatch
             | Fail::SshTooOld { .. }
@@ -253,6 +253,14 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 ),
                 only(i18n::t(lang, "ssh_conn.row_needs_input_short")),
             ],
+            Fail::Edited => {
+                let short = i18n::t(lang, "ssh_conn.row_edited_short");
+                vec![
+                    with(lang, i18n::t(lang, "ssh_conn.row_edited"), &[Connect]),
+                    with(lang, short, &[Connect]),
+                    only(short),
+                ]
+            }
             Fail::Unreachable => vec![
                 with(lang, i18n::t(lang, "ssh_conn.row_unreachable"), &[Retry]),
                 only(i18n::t(lang, "ssh_conn.row_unreachable_short")),
@@ -395,8 +403,8 @@ pub fn has_status(state: &ConnState) -> bool {
     matches!(state, ConnState::Busy(_) | ConnState::Failed { .. })
 }
 
-/// The state lists the connection's tree under its row (connected, or reconnecting with the
-/// remembered rows).
+/// The state lists the connection's tree under its row. A dropped place has no rows until its link
+/// is up again, so while it reconnects only the row and its status line show.
 pub fn lists_tree(state: &ConnState) -> bool {
     matches!(
         state,

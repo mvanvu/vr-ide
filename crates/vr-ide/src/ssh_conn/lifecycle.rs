@@ -394,7 +394,13 @@ fn follow_links(app: &mut App) {
         ) {
             v.drop_held();
         }
-        let (state, stops) = state_of(&v.entry, place, link);
+        let (mut state, stops) = state_of(&v.entry, place, link);
+        if let ConnState::Failed { fail, .. } = &mut state
+            && *fail == (Fail::NeedsInput { jump: false })
+            && (v.live.as_ref()).is_some_and(|l| !registry::same_link(&l.entry, &v.entry))
+        {
+            *fail = Fail::Edited;
+        }
         if stops {
             v.automation_stopped = true;
         }
@@ -411,7 +417,6 @@ fn state_of(entry: &SavedConnection, place: PlaceId, link: Option<LinkState>) ->
     let failed = |fail: Fail, details: Option<String>| ConnState::Failed { fail, details };
     let state = match link {
         Some(LinkState::Connected) => ConnState::Connected { place },
-        Some(LinkState::Stalled) => ConnState::Busy(Busy::Reconnecting { n: 1 }),
         Some(LinkState::Reconnecting { n }) => {
             let n = u8::try_from(n.clamp(1, 3)).unwrap_or(3);
             ConnState::Busy(Busy::Reconnecting { n })
@@ -427,7 +432,9 @@ fn state_of(entry: &SavedConnection, place: PlaceId, link: Option<LinkState>) ->
         Some(LinkState::Failed(FailReason::Version { .. } | FailReason::Protocol(_))) => {
             failed(Fail::ServerNotSupported { detail: None }, None)
         }
-        Some(LinkState::Failed(
+        // A drop waits for the user: `offline` with Retry until then.
+        Some(LinkState::Stalled)
+        | Some(LinkState::Failed(
             FailReason::GaveUp
             | FailReason::Connect(_)
             | FailReason::DifferentServer

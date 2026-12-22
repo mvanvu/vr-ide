@@ -36,6 +36,8 @@ const TEST_GRACE: Duration = Duration::from_millis(300);
 #[derive(Default)]
 struct GateState {
     cut: bool,
+    /// Only what the server sends is held.
+    answers_cut: bool,
     killed: bool,
 }
 
@@ -51,10 +53,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Gate {
-    /// Blocks while the link is cut; `false` once it is killed.
-    fn pass(&self) -> bool {
+    /// Blocks while the link is cut for this direction (`answers`: from the server); `false`
+    /// once it is killed.
+    fn pass(&self, answers: bool) -> bool {
         let mut s = lock(&self.state);
-        while s.cut && !s.killed {
+        while (s.cut || (answers && s.answers_cut)) && !s.killed {
             s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
         }
         !s.killed
@@ -124,9 +127,19 @@ impl ServerHandle {
         lock(&self.gate.state).cut = true;
     }
 
-    /// Releases a cut; the bytes held meanwhile are delivered in order.
+    /// Holds only what the server sends, until [`heal`](Self::heal): a request arrives and runs,
+    /// its answer never comes.
+    pub fn cut_answers(&self) {
+        lock(&self.gate.state).answers_cut = true;
+    }
+
+    /// Releases every cut; the bytes held meanwhile are delivered in order.
     pub fn heal(&self) {
-        lock(&self.gate.state).cut = false;
+        {
+            let mut s = lock(&self.gate.state);
+            s.cut = false;
+            s.answers_cut = false;
+        }
         self.gate.cv.notify_all();
     }
 
@@ -241,8 +254,9 @@ fn start(
     });
 
     // client -> server and server -> client
-    relay(&gate, peer.reader, relay_side.try_clone().expect("clone"));
-    relay(&gate, relay_side, peer.writer);
+    let to_server = relay_side.try_clone().expect("clone");
+    relay(&gate, false, peer.reader, to_server);
+    relay(&gate, true, relay_side, peer.writer);
 
     let mut serve_opts = ServeOptions {
         install_dir: Some(PathBuf::from(dir)),
@@ -276,7 +290,7 @@ fn start(
 
 /// Copies `from` to `to` through the gate; at end of stream or error both ends are shut down so
 /// the other direction ends too.
-fn relay(gate: &Arc<Gate>, mut from: UnixStream, mut to: UnixStream) {
+fn relay(gate: &Arc<Gate>, answers: bool, mut from: UnixStream, mut to: UnixStream) {
     let gate = gate.clone();
     thread::spawn(move || {
         let mut buf = vec![0u8; RELAY_CHUNK];
@@ -285,7 +299,7 @@ fn relay(gate: &Arc<Gate>, mut from: UnixStream, mut to: UnixStream) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
-            if !gate.pass() {
+            if !gate.pass(answers) {
                 return;
             }
             if to.write_all(buf.get(..n).unwrap_or_default()).is_err() {

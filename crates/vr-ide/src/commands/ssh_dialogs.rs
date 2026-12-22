@@ -286,8 +286,10 @@ pub fn open_waiting(app: &mut App, now: Instant) {
 }
 
 /// Called by `App::open_dialog` before another dialog takes the screen: an open SSH dialog goes
-/// to the front of the waiting queue with its answer path and timeout, so it is never lost.
+/// to the front of the waiting queue with its answer path and timeout, so it is never lost. An
+/// open question about a dropped connection is asked again later.
 pub fn hold(app: &mut App) {
+    crate::remote::lifecycle::hold_question(app);
     if open_ask(app).is_none() {
         return;
     }
@@ -592,6 +594,7 @@ pub fn show_details_with(
                     "ssh_conn.input_body",
                     &[("host", &host), ("target", &target(conn))],
                 ),
+                Fail::Edited => app.t("ssh_conn.edited_body").to_string(),
                 Fail::Offline => app.tf("ssh_conn.b_offline", &h),
                 Fail::Unreachable => app.tf("ssh_conn.b_unreachable", &h),
                 Fail::Rejected(Rejected::Password) => app.tf("ssh_conn.b_password", &h),

@@ -324,6 +324,13 @@ fn until(rx: &Receiver<RemoteEvent>, done: impl Fn(&RemoteEvent) -> bool) -> Vec
     }
 }
 
+/// Waits for the drop, then agrees to the reconnect as the user does; the events up to the drop.
+fn agree(rx: &Receiver<RemoteEvent>, sup: &Supervisor) -> Vec<RemoteEvent> {
+    let got = until(rx, |e| *e == RemoteEvent::StateChanged(LinkState::Stalled));
+    sup.retry();
+    got
+}
+
 fn type_at_end(doc: &mut Document, s: &str) {
     motion::doc_end(&mut doc.buffer, false);
     doc.buffer.insert_text(s);
@@ -412,8 +419,8 @@ fn reconnect_reopens_roots_rearms_watches_rechecks_tokens_and_resends_the_lost_s
     // Changed elsewhere while the link is down.
     fs::write(w.at("b.txt"), "changed elsewhere\n").unwrap();
     w.handle.kill();
-
-    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    let mut got = agree(&events, &sup);
+    got.extend(until(&events, |e| *e == RemoteEvent::Reconnected));
     let pos = |want: &RemoteEvent| got.iter().position(|e| e == want);
     let stalled = pos(&RemoteEvent::StateChanged(LinkState::Stalled)).expect("stalled");
     let trying =
@@ -458,6 +465,81 @@ fn reconnect_reopens_roots_rearms_watches_rechecks_tokens_and_resends_the_lost_s
     sup.stop();
 }
 
+/// Long enough for a supervisor that starts by itself to have started, short enough to wait out.
+const UNASKED: Duration = Duration::from_millis(300);
+
+fn stalled(e: &RemoteEvent) -> bool {
+    *e == RemoteEvent::StateChanged(LinkState::Stalled)
+}
+
+/// Since the drop, nothing looked for a master, started one or launched a helper.
+fn assert_nothing_started(remote: &Remote, log: &Mutex<Log>, tries: usize) {
+    thread::sleep(UNASKED);
+    let log = log.lock().unwrap();
+    assert_eq!(
+        (log.master_checks, log.restarts, log.may_install.len()),
+        (tries, 0, tries),
+        "nothing runs before the user agrees"
+    );
+    assert_eq!(remote.state(), LinkState::Stalled);
+}
+
+/// The link to the newest helper drops.
+fn drop_newest(log: &Mutex<Log>) {
+    let served = &log.lock().unwrap().served;
+    for s in &served.last().unwrap().streams {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[test]
+fn reconnect_starts_nothing_after_a_drop_until_the_user_agrees_each_time() {
+    let w = Window::new();
+    let (conn, log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let clock = FakeClock::default();
+    let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
+    w.lose_a_save();
+    w.handle.kill();
+    until(&events, stalled);
+    assert_nothing_started(&w.remote, &log, 0);
+    assert_eq!(w.place.lost_saves(), 1, "the lost save is kept");
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\n");
+
+    sup.retry();
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    assert_eq!(w.place.lost_saves(), 0);
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\ntwo\n");
+
+    // The next drop waits for its own answer.
+    drop_newest(&log);
+    until(&events, stalled);
+    assert_nothing_started(&w.remote, &log, 1);
+    sup.retry();
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    assert_eq!(clock.waits.lock().unwrap().len(), 2);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_starts_nothing_when_the_window_closes_before_the_answer() {
+    let w = Window::new();
+    let (conn, log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.handle.kill();
+    until(&events, stalled);
+    w.remote.shutdown(false);
+    sup.retry();
+    sup.stop();
+    assert_eq!(log.lock().unwrap().master_checks, 0);
+    assert_eq!(w.remote.state(), LinkState::Closed);
+}
+
 #[test]
 fn reconnect_into_another_install_refuses_and_sends_nothing() {
     let w = Window::new();
@@ -472,6 +554,7 @@ fn reconnect_into_another_install_refuses_and_sends_nothing() {
     );
     w.lose_a_save();
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -508,6 +591,7 @@ fn reconnect_as_another_uid_refuses_and_sends_nothing() {
     );
     w.lose_a_save();
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -547,6 +631,7 @@ fn reconnect_to_a_replaced_root_folder_refuses_before_any_save_or_watch() {
         fs::metadata(&w.root).unwrap().ino()
     );
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -621,6 +706,7 @@ fn reconnect_never_sends_a_root_id_of_the_old_helper_to_the_new_one() {
     });
     hold.until_held(2);
     w.handle.kill();
+    agree(&events, &sup);
     until(&events, |e| *e == RemoteEvent::Reconnected);
     hold.open();
     let deleted = delete.join().unwrap();
@@ -679,6 +765,7 @@ fn reconnect_drops_a_folder_whose_open_the_old_helper_answered() {
     let opened = thread::spawn(move || place.open_root(&dir));
     hold.until_held(1);
     w.handle.kill();
+    agree(&events, &sup);
     until(&events, |e| *e == RemoteEvent::Reconnected);
     hold.open();
     let r = opened.join().unwrap();
@@ -740,6 +827,7 @@ fn hold_a_lease_across_a_reconnect<M: Send + 'static>(
     hold.until_held(1);
     let w2 = w.place.open_root(&w2).unwrap();
     w.handle.kill();
+    agree(&events, &sup);
     until(&events, |e| *e == RemoteEvent::Reconnected);
     hold.open();
     // The run's thread holds the only sender: the channel closes when it has ended.
@@ -830,6 +918,7 @@ fn reconnect_refuses_ui_calls_during_the_fence_and_sends_none_of_them_later() {
         Box::new(FakeClock::default()),
     );
     w.handle.kill();
+    agree(&events, &sup);
 
     // The new helper holds the fence's first request unread: the fence is running.
     let fence = hold.until_held(1)[0];
@@ -895,6 +984,7 @@ fn reconnect_backoff_runs_three_tries_on_the_table_with_one_reinstall_then_gives
     let events = w.remote.events();
     let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -948,6 +1038,7 @@ fn reconnect_retries_while_the_master_is_gone_and_launches_once_it_answers() {
     let events = w.remote.events();
     let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
@@ -976,6 +1067,7 @@ fn reconnect_gives_up_after_three_tries_when_the_master_stays_gone() {
         Box::new(FakeClock::default()),
     );
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -1000,6 +1092,7 @@ fn reconnect_starts_a_gone_master_again_without_asking_for_a_login() {
     let events = w.remote.events();
     let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
@@ -1033,6 +1126,7 @@ fn reconnect_stops_the_cycle_at_once_when_the_master_restart_needs_the_user() {
         let events = w.remote.events();
         let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
         w.handle.kill();
+        agree(&events, &sup);
 
         let got = until(&events, is_failed);
         assert_eq!(
@@ -1082,6 +1176,7 @@ fn reconnect_master_restart_that_keeps_failing_to_connect_gives_up_after_three_t
     let events = w.remote.events();
     let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
     w.handle.kill();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -1109,6 +1204,7 @@ fn reconnect_retries_a_launch_that_found_no_master() {
         Box::new(FakeClock::default()),
     );
     w.handle.kill();
+    agree(&events, &sup);
     let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
     assert_eq!(log.lock().unwrap().may_install.len(), 3);
@@ -1127,6 +1223,7 @@ fn reconnect_stops_at_once_on_a_helper_of_another_version() {
         Box::new(FakeClock::default()),
     );
     w.handle.kill();
+    agree(&events, &sup);
     let got = until(&events, is_failed);
     assert_eq!(
         *got.last().unwrap(),
@@ -1159,8 +1256,8 @@ fn reconnect_reports_lost_ptys_before_reconnected() {
         })
         .unwrap();
     w.handle.kill();
-
-    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    let mut got = agree(&events, &sup);
+    got.extend(until(&events, |e| *e == RemoteEvent::Reconnected));
     let lost = got
         .iter()
         .position(|e| *e == RemoteEvent::PtysLost(1))
@@ -1192,6 +1289,7 @@ fn reconnect_does_not_start_while_connected_and_stops_with_the_window() {
         "no auto-connect"
     );
     w.handle.kill();
+    agree(&events, &sup);
     until(&events, |e| {
         *e == RemoteEvent::StateChanged(LinkState::Reconnecting { n: 1 })
     });
@@ -1542,6 +1640,7 @@ fn reconnect_through_ssh_starts_a_fresh_helper_with_the_same_argv_rules() {
         Box::new(FakeClock::default()),
     );
     h.kill_helper();
+    agree(&events, &sup);
 
     let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
@@ -1578,6 +1677,7 @@ fn reconnect_through_ssh_into_another_home_reinstalls_once_and_refuses() {
     fs::create_dir(home2.join("w")).unwrap();
     fs::write(h.bin.join("home"), home2.as_os_str().as_encoded_bytes()).unwrap();
     h.kill_helper();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -1614,6 +1714,7 @@ fn reconnect_through_ssh_starts_the_gone_master_again_with_no_question() {
     // The master is gone, then the helper's channel drops.
     fs::remove_file(h.bin.join("master")).unwrap();
     h.kill_helper();
+    agree(&events, &sup);
 
     let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
@@ -1659,6 +1760,7 @@ fn reconnect_through_ssh_stops_at_a_refused_password_after_one_prompt() {
     fs::write(h.bin.join("reply"), "wrong").unwrap();
     fs::remove_file(h.bin.join("master")).unwrap();
     h.kill_helper();
+    agree(&events, &sup);
 
     let got = until(&events, is_failed);
     assert_eq!(
@@ -1712,6 +1814,7 @@ fn reconnect_through_ssh_gives_each_master_restart_a_fresh_token_and_its_own_pid
         // The master is gone, then the helper's channel drops.
         fs::remove_file(h.bin.join("master")).unwrap();
         h.kill_helper();
+        agree(&events, &sup);
         let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
         assert_eq!(
             *got.last().unwrap(),

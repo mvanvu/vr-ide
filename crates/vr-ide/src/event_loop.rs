@@ -323,6 +323,7 @@ fn handle_event(app: &mut App, event: Event) {
         Event::FocusLost => {
             app.terminal.end_drag();
             app.media.drag = None;
+            app.mouse_held = None;
             app.clear_divider_hover();
         }
         _ => {}

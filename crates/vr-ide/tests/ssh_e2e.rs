@@ -1340,10 +1340,24 @@ fn sec_s2_28_canary_sweep_add_test_connect_drop_reconnect_disconnect_remove() {
     w.restart();
     w.connect_quietly(id);
 
-    // A drop: the master is killed; reconnecting (n/3), then up again on a new master.
+    // A drop: the master is killed and nothing replaces it until the user chooses Reconnect;
+    // then reconnecting (n/3), and up again on a new master.
     let old = masters_of(&w.state);
     assert_eq!(old.len(), 1, "one master: {old:?}");
+    let dropped = w.place_of(id).expect("srv-a has its place");
     common::signal_same(old[0], rustix::process::Signal::KILL);
+    w.until("the question about the drop", |w| {
+        matches!(
+            w.app.dialog.as_ref().map(|d| &d.action),
+            Some(DialogAction::Reconnect(p)) if *p == dropped
+        )
+    });
+    assert!(
+        masters_of(&w.state).iter().all(|m| *m == old[0]),
+        "no new master before the yes"
+    );
+    let yes = w.button("Reconnect");
+    w.choose(yes);
     let mut reconnecting = false;
     w.until_with(
         "reconnected after the drop",

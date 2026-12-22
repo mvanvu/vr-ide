@@ -181,7 +181,7 @@ pub fn tick(app: &mut App, now: Instant) {
 /// F4: a connection that came up gets one SSH tab in the editor strip (full screen, titled with
 /// its name; a refusal such as `too_many_tabs` tells itself) and its row in view (A11), and the
 /// recovery prefix of its server is saved with its entry (Remove finds its copies by it while
-/// it is not up, D-SSH2-51). An automatic reconnect keeps the connection up, so it opens
+/// it is not up, D-SSH2-51). A reconnect after a drop keeps the connection, so it opens
 /// nothing; a connection that ended is forgotten here, so its next connect opens its tab again.
 fn open_connect_tabs(app: &mut App) {
     let up: Vec<(ConnId, PlaceId)> = (app.ssh.registry.list().iter())
@@ -518,6 +518,7 @@ fn own_detail(fail: &Fail, details: Option<&str>) -> Option<String> {
         | Fail::InvalidEntry
         | Fail::SshTooOld { .. }
         | Fail::NeedsInput { .. }
+        | Fail::Edited
         | Fail::Unreachable
         | Fail::NoKeyring => None,
     }?;
@@ -638,6 +639,7 @@ fn state_changed(app: &mut App, id: ConnId) {
         | Fail::SshTooOld { .. }
         | Fail::OtherWindow
         | Fail::NeedsInput { .. }
+        | Fail::Edited
         | Fail::Unreachable
         | Fail::NoKeyring
         | Fail::ServerNotSupported { .. }

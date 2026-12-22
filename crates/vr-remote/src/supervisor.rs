@@ -1,10 +1,11 @@
 //! Connection supervisor (R21): reconnect after a drop with a fresh helper, fenced to the same
 //! host and folders.
 //!
-//! States: `Connected → Stalled → Reconnecting { n }` with the waits of [`BACKOFF`] (3 tries,
-//! SEC-S2-19), then `Connected` or `Failed`. The supervisor never connects on its own: it starts
-//! only after a drop of a connection the user made in this run, and re-runs only that connect's
-//! endpoint and options (the [`Connector`] holds them). Each try:
+//! States: `Connected → Stalled`, where the link stays until the user agrees
+//! ([`Supervisor::retry`]), then `Reconnecting { n }` with the waits of [`BACKOFF`] (3 tries,
+//! SEC-S2-19), then `Connected` or `Failed`. The supervisor never connects on its own: one yes of
+//! the user starts one cycle, which re-runs only the endpoint and options of the connect the
+//! user made in this run (the [`Connector`] holds them). Each try:
 //!
 //! 1. the ssh master is checked; gone → [`Connector::restart_master`] starts it again with no
 //!    question to the user. A restart that needs the user (`FailReason::Login`: auth failed,
@@ -331,7 +332,6 @@ pub fn check_root(first: &RootInfo, real: &Path, dev: u64, ino: u64) -> Result<(
 }
 
 enum Msg {
-    Event(RemoteEvent),
     Retry,
     Stop,
 }
@@ -387,7 +387,8 @@ fn judge(e: ConnectError) -> Next {
     }
 }
 
-/// Reconnects one window's [`Remote`] after drops. Dropping it stops it without waiting.
+/// Reconnects one window's [`Remote`] after a drop, each time only once the user agreed
+/// ([`retry`](Self::retry)). Dropping it stops it without waiting.
 pub struct Supervisor {
     stop: Arc<Stop>,
     tx: Sender<Msg>,
@@ -406,8 +407,9 @@ impl Supervisor {
             remote.subscribe(move |e| {
                 if *e == RemoteEvent::StateChanged(LinkState::Closed) {
                     stop.set();
+                    let _ = tx.send(Msg::Stop);
                 }
-                tx.send(Msg::Event(e.clone())).is_ok()
+                !stop.is_set()
             });
         }
         let mut worker = Worker {
@@ -425,8 +427,9 @@ impl Supervisor {
         Supervisor { stop, tx, thread }
     }
 
-    /// The user's Retry after `Failed(GaveUp)` or a failed launch: one more cycle. A fence
-    /// refusal is final for the window.
+    /// The user agrees to reconnect a dropped link, or retries after `Failed(GaveUp)` or a
+    /// failed launch: one cycle. In every other state it does nothing. A fence refusal is final
+    /// for the window.
     pub fn retry(&self) {
         let _ = self.tx.send(Msg::Retry);
     }
@@ -461,31 +464,20 @@ struct Worker {
 
 impl Worker {
     fn run(&mut self, rx: &Receiver<Msg>) {
-        // A supervisor halted before its thread ran starts nothing: the drop is left as it is
-        // for the place's owner or the supervisor that replaced this one.
-        if !self.ended() && self.remote.state() == LinkState::Stalled {
-            self.cycle();
-        }
         while !self.ended() {
             match rx.recv() {
                 Err(_) | Ok(Msg::Stop) => return,
-                // Only a drop that is still the state now: a stale report starts nothing.
-                Ok(Msg::Event(RemoteEvent::StateChanged(LinkState::Stalled))) => {
-                    if self.remote.state() == LinkState::Stalled {
-                        self.cycle();
-                    }
-                }
                 Ok(Msg::Retry) => {
                     if matches!(
                         self.remote.state(),
-                        LinkState::Failed(
-                            FailReason::GaveUp | FailReason::Connect(_) | FailReason::Login(_)
-                        )
+                        LinkState::Stalled
+                            | LinkState::Failed(
+                                FailReason::GaveUp | FailReason::Connect(_) | FailReason::Login(_)
+                            )
                     ) {
-                        self.cycle();
+                        self.cycle(rx);
                     }
                 }
-                Ok(Msg::Event(_)) => {}
             }
         }
     }
@@ -504,14 +496,16 @@ impl Worker {
     }
 
     /// One reconnect cycle. Once halted it writes no state: each write is preceded by a look at
-    /// the stop.
-    fn cycle(&mut self) {
+    /// the stop. An answer given again meanwhile belongs to this cycle and is let go.
+    fn cycle(&mut self, rx: &Receiver<Msg>) {
         let mut installed = false;
         for (n, wait) in (1..).zip(BACKOFF) {
             if !self.show(LinkState::Reconnecting { n }) {
                 return;
             }
             self.clock.wait(wait, &self.stop);
+            // A stop taken out here is not lost: its flag is set before it is sent.
+            while rx.try_recv().is_ok() {}
             if self.ended() {
                 return;
             }
@@ -608,7 +602,7 @@ impl Worker {
                 session.close();
                 return Next::Stop;
             }
-            // Dropped again already: its own report starts the next cycle.
+            // Dropped again already: the next cycle waits for the user.
             LinkState::Stalled | LinkState::Reconnecting { .. } | LinkState::Failed(_) => {
                 return Next::Done;
             }
@@ -736,9 +730,33 @@ mod tests {
         }
     }
 
-    /// No message will come: the sender is gone.
-    fn no_messages() -> Receiver<Msg> {
-        mpsc::channel().1
+    /// The user agreed `n` times; no other message will come.
+    fn agreed(n: usize) -> Receiver<Msg> {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..n {
+            tx.send(Msg::Retry).unwrap();
+        }
+        rx
+    }
+
+    #[test]
+    fn supervisor_on_a_dropped_link_runs_nothing_until_the_user_agrees() {
+        let (fs, _handle, _dir) = dropped();
+        let events = fs.remote().events();
+        let (conn, launches) = Scripted::new(None, ConnectError::NoHasher);
+        worker(&fs, conn, Arc::new(Stop::default())).run(&agreed(0));
+        assert_eq!(states(&events), Vec::<LinkState>::new());
+        assert_eq!(fs.remote().state(), LinkState::Stalled);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn supervisor_runs_one_cycle_for_two_answers_to_one_drop() {
+        let (fs, _handle, _dir) = dropped();
+        let (conn, launches) = Scripted::new(None, ConnectError::NoHasher);
+        worker(&fs, conn, Arc::new(Stop::default())).run(&agreed(2));
+        assert_eq!(fs.remote().state(), LinkState::Failed(FailReason::GaveUp));
+        assert_eq!(launches.load(Ordering::SeqCst), MAX_TRIES);
     }
 
     #[test]
@@ -748,7 +766,7 @@ mod tests {
         let stop = Arc::new(Stop::default());
         stop.set();
         let (conn, launches) = Scripted::new(None, ConnectError::NoHasher);
-        worker(&fs, conn, stop).run(&no_messages());
+        worker(&fs, conn, stop).run(&agreed(1));
         assert_eq!(states(&events), Vec::<LinkState>::new());
         assert_eq!(fs.remote().state(), LinkState::Stalled);
         assert_eq!(launches.load(Ordering::SeqCst), 0);
@@ -762,7 +780,7 @@ mod tests {
                 let (fs, _handle, _dir) = dropped();
                 let events = fs.remote().events();
                 let (conn, launches) = Scripted::new(Some(k), last.clone());
-                worker(&fs, conn, Arc::new(Stop::default())).run(&no_messages());
+                worker(&fs, conn, Arc::new(Stop::default())).run(&agreed(1));
                 let shown: Vec<_> = (1..=k as u32)
                     .map(|n| LinkState::Reconnecting { n })
                     .collect();
@@ -779,10 +797,11 @@ mod tests {
         let stop = Arc::new(Stop::default());
         stop.set();
         let (old, _) = Scripted::new(None, ConnectError::NoHasher);
-        worker(&fs, old, stop).run(&no_messages());
+        worker(&fs, old, stop).run(&agreed(1));
 
         let (conn, launches) = Scripted::new(None, ConnectError::NoHasher);
         let sup = Supervisor::start(fs.clone(), Box::new(conn), Box::new(NoWait));
+        sup.retry();
         let got = until_state(&events, &LinkState::Failed(FailReason::GaveUp));
         sup.stop();
         assert_eq!(
