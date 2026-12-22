@@ -137,6 +137,12 @@ impl FindBar {
     pub fn project(&self) -> bool {
         self.open && self.scope == Scope::Project
     }
+
+    /// The next use searches again: a document opened anew in its tab starts at the same
+    /// version, so the key alone may not tell its text from the old one's.
+    pub(crate) fn forget_matches(&mut self) {
+        self.cache = None;
+    }
 }
 
 /// A rescan waiting for typing to pause.

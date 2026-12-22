@@ -1195,7 +1195,8 @@ fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
 struct EditorMark {
     switches: u64,
     closes: u64,
-    /// The active tab's state; None with no tab open.
+    /// The active tab's state; None with no tab open or on a picture, whose place the text of
+    /// the result may take.
     tab: Option<TabMark>,
 }
 
@@ -1207,7 +1208,8 @@ struct TabMark {
 }
 
 fn editor_mark(app: &App) -> EditorMark {
-    let tab = app.active_doc().map(|doc| {
+    let doc = app.active_doc().filter(|_| !crate::media::no_text(app));
+    let tab = doc.map(|doc| {
         let sel = doc.buffer.selection().primary();
         TabMark {
             index: app.active,
@@ -1282,7 +1284,7 @@ fn open_result(
     path: &Path,
     landed: impl FnOnce(&mut App) + 'static,
 ) -> anyhow::Result<bool> {
-    // `App::open_path` takes the first tab on the path, of any place: used only when that
+    // `App::open_text` takes the first tab on the path, of any place: used only when that
     // tab, if any, is this place's (it keeps the replace gate and the recent list).
     let first = app
         .docs
@@ -1290,10 +1292,10 @@ fn open_result(
         .position(|d| d.path.as_deref() == Some(path));
     let own_first = first.is_none_or(|i| super::file::doc_place(app, i) == place);
     if place.is_local() && own_first {
-        app.open_path(path)?;
+        app.open_text(path)?;
         return Ok(true);
     }
-    if let Some(i) = tab_of(app, place, path) {
+    if let Some(i) = tab_of(app, place, path).filter(|&i| !crate::media::svg_picture(app, i)) {
         crate::media::opened_again(app, i);
         app.set_active(i);
         return Ok(true);
@@ -1313,7 +1315,7 @@ fn open_result(
             landed(app);
         }
     };
-    match crate::place_jobs::open_at_then(app, place, path.to_path_buf(), false, done) {
+    match crate::place_jobs::open_text_at_then(app, place, path.to_path_buf(), false, done) {
         Some(Ok(())) => Ok(true),
         Some(Err(msg)) => Err(anyhow::Error::msg(msg)),
         None => Ok(false),
@@ -2955,8 +2957,8 @@ mod open_again_tests {
     #[test]
     fn the_result_of_an_open_server_picture_that_failed_reads_it_again() {
         let mut two = crate::explorer_tests::two_places("bob@devbox", "devbox");
-        std::fs::write(two.server.join("a.svg"), "<svg/>").unwrap();
-        let path = two.local.join("a.svg");
+        std::fs::write(two.server.join("a.png"), "png").unwrap();
+        let path = two.local.join("a.png");
         let app = &mut two.app;
         testing::decode_with(app, |_| Err(vr_media::MediaError::Broken));
         crate::place_jobs::open_at(app, two.ssh, path.clone(), false);

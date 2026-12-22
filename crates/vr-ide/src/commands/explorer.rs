@@ -3115,20 +3115,9 @@ fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool,
         if unmoved {
             app.focus = Focus::Explorer;
         }
-    } else if place.is_local() {
-        match app.open_path(&path) {
-            Ok(()) => app.focus = Focus::Editor,
-            Err(e) => super::search::report_open_error(app, &e),
-        }
     } else {
-        let opened = crate::place_jobs::open_at_then(app, place, path, false, |app, open| {
-            if open {
-                app.focus = Focus::Editor;
-            }
-        });
-        if let Some(Err(e)) = opened {
-            app.error(e);
-        }
+        // A new SVG is empty: there is no picture to show yet.
+        super::file::open_as_text(app, place, path, false);
     }
 }
 

@@ -177,6 +177,9 @@ pub struct TabState {
     pub column: u64,
     pub top: u64,
     pub left: u64,
+    /// An SVG that was open as text, not as a picture.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub as_text: bool,
 }
 
 /// The terminal panel. Absent values keep the settings; each folder is one terminal, started
@@ -497,7 +500,12 @@ fn restore_tabs(app: &mut App, s: &Session) -> Vec<String> {
         if app.docs.iter().any(|d| d.path.as_deref() == Some(&path)) {
             continue;
         }
-        if app.open_path(&path).is_err() {
+        let opened = if t.as_text {
+            app.open_text(&path)
+        } else {
+            app.open_path(&path)
+        };
+        if opened.is_err() {
             skipped.push(shown_name(app, &t.path));
             continue;
         }
@@ -984,6 +992,7 @@ pub fn snapshot(app: &App) -> Session {
             column: (head - text.line_to_char(line)) as u64,
             top: view.top as u64,
             left: view.left as u64,
+            as_text: crate::media::svg_text(app, i),
         });
     }
     let mut expanded: Vec<PathBuf> = app

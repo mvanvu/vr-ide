@@ -12,6 +12,7 @@ use vr_media::Kind;
 
 use super::tabs::truncate;
 use crate::app::App;
+use crate::commands::file::OPEN_AS_TEXT;
 use crate::media::{self, Pixels, Placed};
 use crate::theme::{ColorDepth, Theme, to_rgb};
 
@@ -43,9 +44,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let px = (u32::from(picture.width) * w, u32::from(tall) * h);
     media::ensure(app, i, px);
     let buf = frame.buffer_mut();
-    let room = usize::from(area.width - 1);
-    let text = truncate(&media::info(app, i), room);
-    buf.set_stringn(area.x + 1, area.bottom() - 1, text, room, theme.dim);
+    info_line(buf, area, app, i, theme);
     let placed = media::placement(app, i).filter(|_| !picture.is_empty());
     if video {
         let rows = Rect {
@@ -74,6 +73,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     half_blocks(buf, picture, &pixels, offset, size, theme);
+}
+
+/// The last row of `area`: what is known of the file, then an SVG's label that opens its text.
+/// The label keeps its cells in a narrow window, the rest is cut first.
+fn info_line(buf: &mut Buffer, area: Rect, app: &mut App, i: usize, theme: &Theme) {
+    const GAP: &str = " · ";
+    let y = area.bottom() - 1;
+    let mut x = area.x + 1;
+    let room = usize::from(area.width - 1);
+    let info = media::info(app, i);
+    app.media.text_at = Rect::default();
+    if !media::svg_picture(app, i) {
+        buf.set_stringn(x, y, truncate(&info, room), room, theme.dim);
+        return;
+    }
+    let width = |s: &str| Span::raw(s).width();
+    let label = truncate(app.cmd_title(&OPEN_AS_TEXT), room);
+    let info = truncate(&info, room.saturating_sub(width(&label) + width(GAP)));
+    if !info.is_empty() {
+        (x, _) = buf.set_stringn(x, y, info + GAP, room, theme.dim);
+    }
+    let style = theme.focus.add_modifier(Modifier::UNDERLINED);
+    buf.set_stringn(x, y, &label, room, style);
+    app.media.text_at = Rect::new(x, y, width(&label) as u16, 1);
 }
 
 /// The cells of `area` a picture drawn at `offset` with `size` (device pixels) touches, in cells

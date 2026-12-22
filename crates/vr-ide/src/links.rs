@@ -685,7 +685,12 @@ fn run(app: &mut App, open: Open) {
     match open {
         Open::Url(url) => open_url(app, &url),
         Open::File { path, line, col } => {
-            if let Err(e) = app.open_path(&path) {
+            // A line is a place in the text, also in an SVG's.
+            let opened = match line {
+                Some(_) => app.open_text(&path),
+                None => app.open_path(&path),
+            };
+            if let Err(e) = opened {
                 app.error(e.to_string());
                 return;
             }

@@ -78,6 +78,8 @@ pub enum DialogAction {
     /// Cancel first. Open reads it through the link and the answer counts for that link for the
     /// rest of the session. The file of SSH place `.0`, reopened on that place only.
     OpenOutside(vr_core::place::PlaceId, PathBuf),
+    /// [`DialogAction::OpenOutside`] of an SVG to open as text.
+    OpenOutsideText(vr_core::place::PlaceId, PathBuf),
     /// [`DialogAction::ExternalChange`] of a remote file: `seen` is the server version the
     /// prompt is about (a token); Keep mine replaces only that one, a newer one asks again.
     RemoteChange {
@@ -184,6 +186,9 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::OpenOutside(place, path), Outcome::Chosen(0)) => {
             crate::place_jobs::open_at(app, place, path, true);
+        }
+        (DialogAction::OpenOutsideText(place, path), Outcome::Chosen(0)) => {
+            super::file::open_as_text(app, place, path, true);
         }
         (DialogAction::RemoteChange { doc, seen, on_save }, Outcome::Chosen(b)) => {
             crate::place_jobs::answer_change(app, &doc, seen, on_save, b)

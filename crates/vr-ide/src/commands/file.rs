@@ -13,7 +13,7 @@ use vr_core::{DiskState, DiskVersion, DocError, Document};
 
 use super::dialog::{DialogAction, DocRef, reopen_with_error};
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
-use crate::app::App;
+use crate::app::{App, Focus};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget, PromptDialog};
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -47,7 +47,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Reload File from Disk",
         run: reload,
     },
+    OPEN_AS_TEXT,
+    CommandSpec {
+        name: "file.open_as_picture",
+        title: "Open as Picture",
+        run: as_picture,
+    },
 ];
+
+/// Also a row's menu item and the label under an SVG's picture, which show its title.
+pub(crate) const OPEN_AS_TEXT: CommandSpec = CommandSpec {
+    name: "file.open_as_text",
+    title: "Open as Text",
+    run: as_text,
+};
 
 fn save(app: &mut App, _: CmdArgs) -> CmdResult {
     if !app.docs.is_empty() {
@@ -755,6 +768,47 @@ pub fn answer_open(app: &mut App, widget: DialogWidget, text: &str) {
     if let Some(e) = err {
         reopen_with_error(app, widget, DialogAction::OpenFile, e);
     }
+}
+
+/// Opens the SVG `path` of `place` in the editor, in place of its picture when that is open,
+/// and gives the editor the keys once the text is there.
+pub(crate) fn open_as_text(app: &mut App, place: PlaceId, path: PathBuf, allow_outside: bool) {
+    if place.is_local() {
+        match app.open_text(&path) {
+            Ok(()) => app.focus = Focus::Editor,
+            Err(e) => super::search::report_open_error(app, &e),
+        }
+        return;
+    }
+    let opened =
+        crate::place_jobs::open_text_at_then(app, place, path, allow_outside, |app, open| {
+            if open {
+                app.focus = Focus::Editor;
+            }
+        });
+    if let Some(Err(e)) = opened {
+        app.error(e);
+    }
+}
+
+fn as_text(app: &mut App, _: CmdArgs) -> CmdResult {
+    let i = app.active;
+    let path = app.docs.get(i).and_then(|d| d.path.clone());
+    match path.filter(|_| crate::media::svg_picture(app, i)) {
+        Some(path) => open_as_text(app, doc_place(app, i), path, false),
+        None => app.info(app.t("media.svg_only")),
+    }
+    Ok(())
+}
+
+fn as_picture(app: &mut App, _: CmdArgs) -> CmdResult {
+    let i = app.active;
+    if crate::media::svg_text(app, i) {
+        crate::place_jobs::open_as_picture(app, i);
+    } else {
+        app.info(app.t("media.svg_only"));
+    }
+    Ok(())
 }
 
 /// Replaces the buffer with the file on disk ([`reload_doc`]).

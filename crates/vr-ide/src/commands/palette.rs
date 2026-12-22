@@ -78,12 +78,14 @@ pub struct Palette {
 const PALETTE_HIDDEN: &[&str] = &["terminal.new", "terminal.close"];
 
 /// Commands the palette offers: every registered one except itself, the placeholders of later
-/// tasks and the palette-hidden ones.
-fn candidates() -> Vec<&'static CommandSpec> {
+/// tasks, the palette-hidden ones and the way to open an SVG that the active tab cannot take.
+fn candidates(app: &App) -> Vec<&'static CommandSpec> {
     all_commands()
         .iter()
-        .filter(|c| {
-            c.name != "app.palette" && !is_pending(c.name) && !PALETTE_HIDDEN.contains(&c.name)
+        .filter(|c| match c.name {
+            "file.open_as_text" => crate::media::svg_picture(app, app.active),
+            "file.open_as_picture" => crate::media::svg_text(app, app.active),
+            name => name != "app.palette" && !is_pending(name) && !PALETTE_HIDDEN.contains(&name),
         })
         .collect()
 }
@@ -187,7 +189,7 @@ fn command_items(app: &App, query: &str) -> Vec<PaletteItem> {
     }
     let lang = app.lang();
     // Titles are matched and listed in the language in use.
-    let localized: Vec<CommandSpec> = candidates()
+    let localized: Vec<CommandSpec> = candidates(app)
         .into_iter()
         .map(|c| CommandSpec {
             title: crate::i18n::command_title(lang, c.name, c.title),

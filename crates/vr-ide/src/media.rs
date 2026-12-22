@@ -30,6 +30,8 @@ use vr_media::{Cover, Image, Kind, MediaError};
 use vr_remote::fs::{FsFailure, doc_failure};
 
 use crate::app::{App, Focus};
+use crate::commands::CmdArgs;
+use crate::commands::file::OPEN_AS_TEXT;
 use crate::links::Opener;
 use crate::media_copy::{CopyError, Store};
 use crate::media_player::{self, LaunchError, Limiter};
@@ -107,6 +109,8 @@ pub struct Media {
     launched: (Sender<Launched>, Receiver<Launched>),
     /// The cover and the link of the last frame: a click there opens the player.
     pub(crate) play_at: Vec<Rect>,
+    /// The "Open as Text" label of an SVG's info line in the last frame.
+    pub(crate) text_at: Rect,
     budget: usize,
     /// Counts drawn frames of media tabs: the order hidden tabs give their pixels back in.
     clock: u64,
@@ -137,6 +141,7 @@ impl Default for Media {
             limiter: Limiter::default(),
             launched: mpsc::channel(),
             play_at: Vec::new(),
+            text_at: Rect::default(),
             budget: MAX_PIXELS,
             clock: 0,
             next_job: 0,
@@ -495,6 +500,22 @@ fn geometry(
 /// Whether tab `i` is a media tab.
 pub fn is(app: &App, i: usize) -> bool {
     app.views.get(i).is_some_and(|v| v.media)
+}
+
+/// Whether `path` names an SVG: the one kind of file that opens as a picture or as text.
+pub(crate) fn svg_name(path: &Path) -> bool {
+    vr_media::kind_of(path) == Some(Kind::Svg)
+}
+
+/// Whether tab `i` shows an SVG as a picture.
+pub(crate) fn svg_picture(app: &App, i: usize) -> bool {
+    tab(app, i).is_some_and(|t| t.kind == Kind::Svg)
+}
+
+/// Whether tab `i` is an SVG open as text.
+pub(crate) fn svg_text(app: &App, i: usize) -> bool {
+    let path = app.docs.get(i).and_then(|d| d.path.as_deref());
+    path.is_some_and(svg_name) && !is(app, i)
 }
 
 /// The active tab holds no text to search or copy: there is no tab, or it is a media tab.
@@ -1153,7 +1174,7 @@ fn apply(app: &mut App, a: Answer) {
             tab.source = None;
             tab.body = Body::Failed(Failure::Outside);
             if app.dialog.is_none() && active(app) == Some(i) {
-                crate::place_jobs::ask_outside(app, place, &a.path, &target);
+                crate::place_jobs::ask_outside(app, place, &a.path, &target, false);
             }
         }
     }
@@ -1535,8 +1556,9 @@ pub(crate) fn handle_key(app: &mut App, key: &KeyEvent, held: bool) -> bool {
     true
 }
 
-/// The wheel zooms and a drag pans in the editor area of a picture, a press on a video's cover or
-/// link opens it; true when the event was the tab's (nothing reaches the empty document under it).
+/// The wheel zooms, a drag pans, a press on a video's cover or link plays it and one on an SVG's
+/// label opens its text; true when the event was the tab's, so nothing reaches the empty document
+/// under it.
 pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     // A release that ends no pan ends a text selection begun before this tab came up.
     if ev.kind == MouseEventKind::Up(MouseButton::Left) && app.media.drag.take().is_none() {
@@ -1553,6 +1575,14 @@ pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             play(app, i);
         }
         return inside;
+    }
+    if ev.kind == MouseEventKind::Down(MouseButton::Left)
+        && inside
+        && svg_picture(app, i)
+        && app.media.text_at.contains(at)
+    {
+        app.run_command(OPEN_AS_TEXT.name, CmdArgs::None);
+        return true;
     }
     let (w, h) = cell_px(app);
     match (ev.kind, app.media.drag) {

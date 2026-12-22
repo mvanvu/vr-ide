@@ -521,8 +521,36 @@ pub fn open_at_then(
     allow_outside: bool,
     done: impl FnOnce(&mut App, bool) + 'static,
 ) -> Option<Result<(), String>> {
+    open_form(app, place, path, allow_outside, false, done)
+}
+
+/// [`open_at_then`] that opens an SVG as text, in place of its picture when that is open;
+/// `done` is told whether the text is open. The picture stays until the text is there.
+pub fn open_text_at_then(
+    app: &mut App,
+    place: PlaceId,
+    path: PathBuf,
+    allow_outside: bool,
+    done: impl FnOnce(&mut App, bool) + 'static,
+) -> Option<Result<(), String>> {
+    open_form(app, place, path, allow_outside, true, done)
+}
+
+/// The tab of `place`'s file `path` in the asked form: with `as_text`, an SVG's picture is not.
+fn find_form(app: &App, place: PlaceId, path: &Path, as_text: bool) -> Option<usize> {
+    find(app, place, path).filter(|&i| !(as_text && crate::media::svg_picture(app, i)))
+}
+
+fn open_form(
+    app: &mut App,
+    place: PlaceId,
+    path: PathBuf,
+    allow_outside: bool,
+    as_text: bool,
+    done: impl FnOnce(&mut App, bool) + 'static,
+) -> Option<Result<(), String>> {
     // Already open: a second read would move the version the open tab's saves expect.
-    if let Some(i) = find(app, place, &path) {
+    if let Some(i) = find_form(app, place, &path, as_text) {
         if allow_outside {
             crate::media::allow_outside(app, i);
         } else {
@@ -536,14 +564,15 @@ pub fn open_at_then(
     let keys = vec![At::new(place, path.clone())];
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
-            if let Some(Err(msg)) = open_at_then(app, place, path, allow_outside, done) {
+            if let Some(Err(msg)) = open_form(app, place, path, allow_outside, as_text, done) {
                 app.error(msg);
             }
         });
         return None;
     }
     // A picture's tab opens at once and reads its file itself, also after a reconnect.
-    if workspace_of(app, place).is_some()
+    if !(as_text && crate::media::svg_name(&path))
+        && workspace_of(app, place).is_some()
         && let Some(opened) = crate::media::open(app, place, &path, allow_outside)
     {
         let r = match opened {
@@ -569,13 +598,48 @@ pub fn open_at_then(
             None => Err(place_gone()),
         },
         move |app, r, when| {
-            let r = finish_open(app, place, &path, r, when);
+            let r = finish_open(app, place, &path, r, when, as_text);
             // A late failure is reported by `finish_open` and returns `Ok`: the tab decides.
-            let opened = find(app, place, &path).is_some();
+            let opened = find_form(app, place, &path, as_text).is_some();
             done(app, opened);
             r
         },
     )
+}
+
+/// Shows the SVG open as text in tab `i` as a picture, in the same tab. Refused while the tab
+/// holds the only copy of its text: unsaved changes, or a file that is gone.
+pub fn open_as_picture(app: &mut App, i: usize) {
+    if !crate::media::svg_text(app, i) {
+        return;
+    }
+    let Some(path) = app.docs[i].path.clone() else {
+        return;
+    };
+    let name = shown(app, &path);
+    if app.docs[i].is_modified() {
+        return app.warn(app.tf("media.svg_unsaved", &[("name", &name)]));
+    }
+    if app.docs[i].disk_state == DiskState::DeletedOnDisk {
+        return app.warn(app.t("media.gone"));
+    }
+    let place = place_of(app, i);
+    let keys = vec![At::new(place, path.clone())];
+    if blocked(app, &keys) {
+        let doc_ref = DocRef::of(app, i);
+        let what = app.tf("rfile.job_open", &[("name", &name)]);
+        defer(app, what, keys, move |app| {
+            if let Some(i) = doc_ref.find(app) {
+                open_as_picture(app, i);
+            }
+        });
+        return;
+    }
+    match crate::media::open(app, place, &path, false) {
+        Some(Ok(doc)) => app.replace_doc(i, doc),
+        Some(Err(e)) => app.error(format!("{name}: {}", error_text(app, &e))),
+        None => {}
+    }
 }
 
 /// Holds the files `keys` like a job still on its way, so an open on them is queued behind
@@ -624,10 +688,11 @@ fn finish_open(
     path: &Path,
     r: Result<Document, DocError>,
     when: When,
+    as_text: bool,
 ) -> Result<(), String> {
     // A tab on the path appeared meanwhile. This read set the version its saves expect, so a
     // tab that does not hold exactly these bytes asks before its next save.
-    if let Some(i) = find(app, place, path) {
+    if let Some(i) = find_form(app, place, path, as_text) {
         let tab = &app.docs[i];
         let moved = r
             .as_ref()
@@ -640,7 +705,11 @@ fn finish_open(
     }
     let e = match r {
         Ok(doc) => {
-            add_doc_at(app, place, doc, path);
+            // Still open here: the SVG's picture, which the text takes the tab of.
+            match find(app, place, path) {
+                Some(i) => app.replace_doc(i, doc),
+                None => add_doc_at(app, place, doc, path),
+            }
             return Ok(());
         }
         Err(e) => e,
@@ -649,7 +718,7 @@ fn finish_open(
     // The link question's answer reopens the file on its own place (the dialog action holds
     // the place).
     if let Some(FsFailure::OutsideRoot { target, .. }) = doc_failure(&e) {
-        ask_outside(app, place, path, target);
+        ask_outside(app, place, path, target, as_text);
         return Ok(());
     }
     let msg = match &e {
@@ -681,8 +750,15 @@ fn finish_open(
 const TARGET_MAX: usize = 120;
 
 /// "This link leads out of the workspace folder: open it?" (SEC-R12). `target` is the link
-/// text the server reported: shown made visible and cut, never logged (SEC-R26).
-pub(crate) fn ask_outside(app: &mut App, place: PlaceId, path: &Path, target: &[u8]) {
+/// text the server reported: shown made visible and cut, never logged (SEC-R26). `as_text`: a
+/// yes opens an SVG as text.
+pub(crate) fn ask_outside(
+    app: &mut App,
+    place: PlaceId,
+    path: &Path,
+    target: &[u8],
+    as_text: bool,
+) {
     let mut target = sanitize(&String::from_utf8_lossy(target));
     if target.chars().count() > TARGET_MAX {
         target = target.chars().take(TARGET_MAX - 1).collect();
@@ -706,10 +782,13 @@ pub(crate) fn ask_outside(app: &mut App, place: PlaceId, path: &Path, target: &[
         &[app.t("rfile.outside_open"), app.t("dialog.cancel")],
     );
     dialog.selected = 1;
-    app.open_dialog(
-        DialogWidget::Confirm(dialog),
-        DialogAction::OpenOutside(place, path.to_path_buf()),
-    );
+    let path = path.to_path_buf();
+    let action = if as_text {
+        DialogAction::OpenOutsideText(place, path)
+    } else {
+        DialogAction::OpenOutside(place, path)
+    };
+    app.open_dialog(DialogWidget::Confirm(dialog), action);
 }
 
 // ---- save -----------------------------------------------------------------------------------------

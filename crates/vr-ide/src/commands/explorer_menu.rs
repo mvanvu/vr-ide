@@ -6,8 +6,11 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::text::Span;
+use vr_fs::{NodeKind, SymlinkTarget};
 
+use super::explorer::Row;
 use super::explorer_ssh::{SshRequest, SshRowKind};
+use super::file::OPEN_AS_TEXT;
 use super::registry::CmdArgs;
 use crate::app::App;
 use crate::ssh_conn::model::{ConnId, SshAction, TermId};
@@ -43,6 +46,8 @@ const KEY_GAP: u16 = 3;
 pub enum MenuAction {
     /// Runs the `explorer.*` command its key runs.
     Command(&'static str),
+    /// Opens the row's SVG in the editor instead of as a picture.
+    OpenAsText,
     /// Add Folder (a root row) or Add Workspace (the WORKSPACES header): the folder picker.
     AddRoot,
     /// A root row's Remove Folder.
@@ -226,6 +231,15 @@ pub fn open(app: &mut App, column: u16, row: u16) {
             });
         }
     }
+    if app.explorer.current().is_some_and(is_svg) {
+        items.push(Item {
+            label: app.cmd_title(&OPEN_AS_TEXT),
+            action: MenuAction::OpenAsText,
+            // The command's key acts on the active tab, not on this row.
+            key: String::new(),
+            enabled: live,
+        });
+    }
     let root_items = [
         (ADD_ROOT, MenuAction::AddRoot, own_root),
         (REMOVE_ROOT, MenuAction::RemoveRoot, remove_root),
@@ -241,6 +255,15 @@ pub fn open(app: &mut App, column: u16, row: u16) {
         }
     }
     show(app, items, column, row);
+}
+
+/// A row Enter would open as an SVG's picture; a server's link is never followed.
+fn is_svg(row: &Row) -> bool {
+    let file = matches!(
+        row.kind,
+        NodeKind::File | NodeKind::Symlink(SymlinkTarget::File)
+    );
+    file && !row.link && !row.header && !row.reading && crate::media::svg_name(&row.path)
 }
 
 /// Puts the menu of `items` at the pointer cell (the first enabled item highlighted).
@@ -278,6 +301,12 @@ fn choose(app: &mut App, i: usize) {
     match action {
         MenuAction::Command(command) => {
             app.run_command(command, CmdArgs::None);
+        }
+        MenuAction::OpenAsText => {
+            let row = app.explorer.current().filter(|r| is_svg(r));
+            if let Some((place, path)) = row.map(|r| (r.place, r.path.clone())) {
+                super::file::open_as_text(app, place, path, false);
+            }
         }
         MenuAction::AddRoot => app.add_workspace_action(),
         MenuAction::RemoveRoot => remove_root(app),

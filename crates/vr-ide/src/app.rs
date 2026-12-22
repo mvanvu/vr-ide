@@ -913,14 +913,24 @@ impl App {
     /// tab, or activates its tab when it is already open. An SSH place's file opens through
     /// `place_jobs::open_at` with its place.
     pub fn open_path(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.open_form(path, false)
+    }
+
+    /// [`App::open_path`] that opens an SVG as text, in place of its picture when that is open.
+    pub fn open_text(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.open_form(path, true)
+    }
+
+    fn open_form(&mut self, path: &Path, as_text: bool) -> anyhow::Result<()> {
         let path = self.resolve(path);
         // A tab of a server file with the same path is another file (SEC-S1).
-        if let Some(i) = self
+        let tab = self
             .docs
             .iter()
             .zip(&self.views)
-            .position(|(d, v)| v.place.is_local() && d.path.as_deref() == Some(&path))
-        {
+            .position(|(d, v)| v.place.is_local() && d.path.as_deref() == Some(&path));
+        let picture = tab.filter(|&i| as_text && crate::media::svg_picture(self, i));
+        if let (Some(i), None) = (tab, picture) {
             crate::media::opened_again(self, i);
             self.set_active(i);
             self.remember_recent(&path);
@@ -929,7 +939,13 @@ impl App {
         // A running project replace never writes a file a tab opens on.
         let claim = commands::search::before_tab_opens(self, &path)
             .map_err(|m| anyhow::Error::new(commands::search::BeingReplaced(m)))?;
-        let opened = match crate::media::open(self, vr_core::place::PlaceId::LOCAL, &path, false) {
+        let local = vr_core::place::PlaceId::LOCAL;
+        let media = if as_text && crate::media::svg_name(&path) {
+            None
+        } else {
+            crate::media::open(self, local, &path, false)
+        };
+        let opened = match media {
             Some(media) => media,
             // place: local (LOCAL's file system)
             None => self
@@ -949,8 +965,51 @@ impl App {
                 );
             }
         };
-        self.add_doc(doc, &path);
+        match picture {
+            Some(i) => self.replace_doc(i, doc),
+            None => self.add_doc(doc, &path),
+        }
         Ok(())
+    }
+
+    /// Puts `doc`, just opened from the file of tab `i`, in place of that tab's document: the
+    /// tab keeps its position and its watch, and nothing begun for the old document finds the
+    /// new one. The caller made sure that no unsaved text is lost.
+    pub(crate) fn replace_doc(&mut self, i: usize, mut doc: Document) {
+        doc.buffer.set_options(self.buffer_options());
+        let place = self.views[i].place;
+        if let Some(w) = self.watcher_of(place) {
+            doc.set_own_writes(w.own_writes());
+        }
+        let media = crate::media::holds(self, &doc);
+        if let Some(path) = doc.path.clone() {
+            if place.is_local() && doc.read_only && !media {
+                self.warn_read_only(&doc, &path);
+            }
+            crate::git::forget_doc_at(self, &vr_core::place::At::new(place, path));
+        }
+        let old = std::mem::replace(&mut self.docs[i], doc);
+        crate::media::closed(self, old.id());
+        self.views[i] = View {
+            follow_cursor: true,
+            media,
+            place,
+            ..View::default()
+        };
+        self.syntax.reset(i);
+        self.find.forget_matches();
+        self.set_active(i);
+        self.sync_syntax();
+        self.sync_place();
+    }
+
+    /// Says why the LOCAL `doc` of `path` opened read-only.
+    fn warn_read_only(&mut self, doc: &Document, path: &Path) {
+        let what = not_utf8_reason(doc);
+        self.warn(self.tf(
+            "app.opened_read_only",
+            &[("path", &self.display_path(path)), ("why", &what)],
+        ));
     }
 
     /// Shows the just opened LOCAL `doc` of `path` in a new, active tab, watched by the local
@@ -973,11 +1032,7 @@ impl App {
         }
         let media = crate::media::holds(self, &doc);
         if doc.read_only && !media {
-            let what = not_utf8_reason(&doc);
-            self.warn(self.tf(
-                "app.opened_read_only",
-                &[("path", &self.display_path(&path)), ("why", &what)],
-            ));
+            self.warn_read_only(&doc, &path);
         }
         self.remember_recent(&path);
         self.git.forget_doc(&path);

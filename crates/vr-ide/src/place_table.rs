@@ -44,6 +44,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("file.close", Placed),
     ("file.open", Placed),
     ("file.reload", Placed),
+    ("file.open_as_text", Placed),
+    ("file.open_as_picture", Placed),
     ("file.goto", Placed),
     ("edit.undo", Any),
     ("edit.redo", Any),
