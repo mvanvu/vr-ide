@@ -45,3 +45,7 @@
 - 12:36 MP-3: BASE-16 / BASE-23 / BASE-47 / AC-10 / AC-13 / USER-25 fail — readers of the document missed (go to line, find box, replace preview, mouse release), a link drop leaves the picture stuck. Fixed in round: 1 (done)
 - 12:39 MP-4A: SEC-MP-10 / SEC-MP-12 fail — sweep not limited to the store's own files; child not reaped when the waiting thread cannot start. Fixed in round: 1 (done)
 - 12:49 MP-2: SEC-MP-2 / BASE-9 fail — a chunk's name trusted to say how the decoder reads it (WebP ALPH). Fixed in round: 2 (done)
+- 13:11 MP-3T: BASE-42 / SEC-MP-15 fail — a test that passes without the guard it names, a server listing not waited for. Fixed in round: 1 (done)
+- 13:11 MP-4B: BASE-23 / BASE-42 fail — wrong expected value in the cover test, exit test bound to real time limits. Fixed in round: 1 (done)
+- 13:21 MP-4C: BASE-23 fail — the switch to a picture on a server without a connection gives up the text. Fixed in round: 1 (pending)
+- 13:30 MP-4C: BASE-47 fail — jobs that find their tab by document id lose it when the switch replaces the document. Fixed in round: 2 (pending)

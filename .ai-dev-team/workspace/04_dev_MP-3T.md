@@ -1,8 +1,26 @@
 # MP-3T Tests of the media tab
 
-Status: BLOCKED on the final compile check only. All work is done; the last edit (i18n keys, 12:48) has not been compiled, because the check stops in media_video_tests.rs, a file of another agent. No test has been run (batch mode).
+Status: fix round 1 done (four findings fixed), not compiled since: the tree waits for MP-4C and no cargo command was allowed; the next task's check proves the compile. No test has been run (batch mode).
 
 Tools available: Bash, Read, Edit, Write, Skill, ToolSearch, SubagentHandback (Agent not used). Skill loaded: `ai-dev-team:implementation`.
+
+## Fix round 1
+Only crates/vr-ide/src/media_tests.rs changed. Production code was read at HEAD, and the running MP-4C change where it touches these routes. No cargo command was run: the tree does not compile until MP-4C is done; the next task's check proves the compile.
+
+1. fixed (major, SEC-MP-15) `a_link_targets_control_characters_never_reach_the_question`: reads the message of the question instead of the frame, which drops control characters by itself. Fails when `sanitize` is taken out of `ask_outside`: the message then holds the raw target and not `o^[[2J<U+202E>ut.png`. Related: `control_and_direction_characters_...` now wants `a^[[2J<U+202E>b^G.png` on the screen, so a tab label that is not cleaned fails too.
+2. fixed (minor, BASE-42) `enter_on_an_explorer_row_...`: new `listed_row` starts the place's watch, asks for the folder again and takes the watch's events until the row is there. A listing later than 300 ms is announced to a watch only, so ticking alone would never end. `PATIENCE` only bounds a listing that never comes.
+3. fixed (minor, SEC-MP-13): `OPS` has 44 routes.
+   - `edit.paste` has text on the clipboard and must be refused: fails without the guard of `editable_doc`.
+   - `find.replace_all` and the late All answer must be refused: fail without the same guard.
+   - `find.replace_one` and the late One answer: an empty document has no match, so they stop at the step, before `editable_doc`. The test wants `find.no_file`: fails when `step` treats the picture as text.
+   - `find.replace_open` must give the box of the project: fails when it opens the box for this file.
+   - The loop closes the find box after each route, so one row does not change the next.
+   - Project replace over SSH: new test `replace_in_the_project_changes_nothing_behind_a_servers_picture`, with a real search on the server and the same match in the window's own folder. Fails when `build_preview` plans server results (a preview exists, no refusal notice) or a file on either disk changes.
+   - `edit.outdent`, `edit.move_line_down`, `/unique`, `/lower` were not asked for and share the gate of rows that are there.
+4. fixed (minor, AC-1) `enter_on_an_explorer_row_...`: the name is looked for in the cells of the tab bar only (`tab_bar`). Fails when the tab has no name; the explorer cannot satisfy it.
+
+Valid before and after MP-4C: no changed test opens an SVG from a search result or a link; the link and explorer tests use PNG.
+Defect in production code: none found by reading.
 
 ## Progress
 - 2026-12-22 12:30 first developer: inputs read, media_tests.rs written, never compiled.
@@ -11,7 +29,7 @@ Tools available: Bash, Read, Edit, Write, Skill, ToolSearch, SubagentHandback (A
 - 12:44 second check clean; 12:48 i18n correction; two later checks stopped in another agent's file.
 
 ## Next steps
-1. Once media_video_tests.rs compiles: the same `cargo check` once. Nothing else is left in this task.
+1. Once MP-4C is done: the same `cargo check` once. Nothing else is left in this task.
 2. The batch gate runs the tests; none has been seen green or red.
 
 ## Commands
@@ -27,7 +45,7 @@ Each was found by reading the code, not by a run.
 - `/trim`, `/upper`, `/indent`: all go through `edit_text` and `editable_doc` in commands/slash.rs, so the user is told why; their flag in `OPS` is now `true`.
 - `a_read_the_link_dropped_starts_again_after_the_reconnect`: media.rs now waits `RETRY` after such a read; the test hands `media::tick` a later time instead of waiting.
 - `a_deleted_file_keeps_its_picture_...`: counts warnings only; a slow server job may add an info notice.
-- `server`: waits for the first folder listing; a late one shares the file's path and would put an open behind it.
+- `server`: waits for place jobs only; a folder listing is no such job, so a test that needs a server row uses `listed_row`.
 - `every_failure_...` and `what_is_no_file_...`: every text key is a literal now; the scan in i18n_tests.rs reads test files too and panics on a variable.
 
 Confirmed as written: the close button is `x` (`CLOSE` in ui/tabs.rs); `/eol`, `/sort`, `/save-as` and typing give the refusal; the replace compares contents (`fingerprint` in vr-search/src/replace.rs), so a file renamed away and back is still replaced; an agreed outside link is remembered for the session (`outside_allowed` in vr-remote/src/fs.rs); a server reads at most 16 MB (`MAX_FILE` in vr-proto/src/limits.rs); a FIFO, socket or folder is refused as no file on both places (vr-fs/src/conformance.rs); the mouse and key order of app.rs `route_mouse` and `handle_key` for the palette, dialogs and the explorer's menu; server rows come from `sync_places` at once, as in `two_places`.
@@ -42,9 +60,10 @@ Confirmed as written: the close button is `x` (`CLOSE` in ui/tabs.rs); `/eol`, `
 ## Tests for the gate
 | Test | Proves | Fails when |
 |---|---|---|
-| no_save_and_no_edit_reaches_the_file_of_a_media_tab | SEC-MP-13, AC-9: 39 save and edit routes, svg and png, both places, file same / changed / changed unseen / deleted: bytes, inode, mtime, decoy, recovery, no question | one route loses its `refuse` or `is` guard |
+| no_save_and_no_edit_reaches_the_file_of_a_media_tab | SEC-MP-13, AC-9: 44 save and edit routes, find and replace in the file included, svg and png, both places, file same / changed / changed unseen / deleted: bytes, inode, mtime, decoy, recovery, no question | one route loses its `refuse` or `is` guard |
 | a_media_tab_never_holds_up_quitting_and_leaves_no_recovery_file | AC-9 quit and recovery | a media tab counts as modified or enters recovery |
 | replace_in_the_project_skips_an_svg_shown_as_a_picture | AC-9 replace | the replace writes the open svg |
+| replace_in_the_project_changes_nothing_behind_a_servers_picture | SEC-MP-13, AC-9 replace over SSH | server results are planned, or a file on either disk changes |
 | a_picture_that_does_not_open_stays_in_a_running_replace | `open_path` gives the replace claim back | the claim stays after a failed media open |
 | a_changed_svg_is_drawn_again_and_never_becomes_text | SEC-MP-14, AC-11: event, reload, late Reload answer, reconnect list | a route reaches `Document::reload` or `apply_fresh` |
 | an_unchanged_file_is_not_decoded_again | `Out::Same`, no work on repaint | the version is not compared |
@@ -97,25 +116,27 @@ None new. The one noted earlier (media.rs `apply`, a read that failed as not con
 | folder snapshot | remote_explorer_tests.rs `snapshot` | own `snap`: it needs inode and mtime |
 
 ## Self-review
+- Fix round 1: every changed assertion was followed in the production code with its guard taken away on paper; what then differs is named per finding. No mutation was run, since nothing compiles now.
+- Fix round 1: the types and visibility of every newly used item were checked by reading (`Dialog.widget`, `ConfirmDialog.message`, `find::close_box`, `find::answer_replace`, `search::Field`, `ensure_place_watches`, `reload_all`, `tabs_strip`).
 - media_tests.rs was read in full against media.rs, media_view.rs and the called parts of app.rs, place_jobs.rs, commands/{file,slash,search,find,explorer,explorer_menu,app}.rs and ui/tabs.rs.
 - No sleep decides a result: sleeps only pace bounded waits, animation time is passed in, decoders are held on channels.
 - `at_most_two_pictures_are_decoded_at_once`: "no third decode began" can only miss a fault, never fail wrongly; the counted maximum at the end is the firm check.
 - No test was removed: none was found to repeat another.
-- Not done: a compile of the i18n correction, and any run of the tests.
+- Not done: a compile of fix round 1, and any run of the tests.
 
 ## Files
 - crates/vr-ide/src/media_tests.rs (new)
 - crates/vr-ide/src/lib.rs (`mod media_tests;` and its `#[cfg(test)]`)
 
-unverified: tree not compiled since the i18n correction in media_tests.rs (12:48)
+unverified: tree not compiled since fix round 1 in media_tests.rs
 
 ## Rule compliance
-`pass` on an AC or SEC row means: the test exists, compiles and was compared with the code. None has run.
+`pass` on an AC or SEC row means: the test exists and was compared with the code; the file compiled before fix round 1. None has run.
 
 | Rule | Status | Evidence |
 |---|---|---|
 | BASE-1 | pass | `## Files` |
-| BASE-3 | pass | `## Tests for the gate`, column "Fails when"; no red run in batch mode |
+| BASE-3 | pass | `## Fix round 1`, `## Tests for the gate`, column "Fails when"; no red run in batch mode |
 | BASE-4 | pass | `## Commands`, qa-artifacts/MP-3T/check.log |
 | BASE-5 | pass | every check through run-heavy.sh |
 | BASE-6 | pass | comments in crates/vr-ide/src/media_tests.rs |
@@ -125,7 +146,8 @@ unverified: tree not compiled since the i18n correction in media_tests.rs (12:48
 | BASE-27 | pass | `local`, `server`, `session_window` in media_tests.rs: temp folders and an in-process server |
 | BASE-32 | pass | D-MP-1, 3, 4, 5, 9 and D1 to D7 are what the tests expect |
 | BASE-38 | pass | rustfmt named media_tests.rs only |
-| BASE-54 | pass | CARGO_TARGET_DIR qa-artifacts/MP-3T/target-dev |
+| BASE-42 | pass | `listed_row` in media_tests.rs waits for the listing's event; PATIENCE only bounds it |
+| BASE-54 | pass | CARGO_TARGET_DIR qa-artifacts/MP-3T/target-dev; the copy from before fix round 1 is in qa-artifacts/MP-3T/ |
 | BASE-56 | pass | no production code; helpers used by several tests |
 | COST-1 | pass | run-heavy.sh for each check |
 | COST-3 | pass | no polling |
@@ -142,14 +164,14 @@ unverified: tree not compiled since the i18n correction in media_tests.rs (12:48
 | AC-4 | pass | the_zoom_keys_step_between_their_limits_and_zero_fits, a_drag_pans_until_the_button_or_the_focus_is_gone |
 | AC-5 | pass | an_animation_loops_and_wakes_the_loop_for_its_next_frame, a_hidden_animation_neither_moves_nor_wakes_the_loop |
 | AC-8 | pass | the_real_decoder_draws_a_bitmap_and_reports_damaged_files |
-| AC-9 | pass | no_save_and_no_edit_reaches_the_file_of_a_media_tab |
+| AC-9 | pass | no_save_and_no_edit_reaches_the_file_of_a_media_tab, replace_in_the_project_changes_nothing_behind_a_servers_picture |
 | AC-10 | pass | a_link_out_of_the_servers_folder_is_read_only_after_a_yes |
 | AC-11 | pass | a_deleted_file_keeps_its_picture_and_is_marked_until_it_is_back |
 | SEC-1 | pass | what_is_no_file_or_too_large_says_so_without_being_read |
 | SEC-3 | pass | at_most_two_pictures_are_decoded_at_once, a_decoder_that_panics_leaves_the_other_tabs_working |
-| SEC-13 | pass | no_save_and_no_edit_reaches_the_file_of_a_media_tab |
+| SEC-13 | pass | no_save_and_no_edit_reaches_the_file_of_a_media_tab, replace_in_the_project_changes_nothing_behind_a_servers_picture |
 | SEC-14 | pass | a_changed_svg_is_drawn_again_and_never_becomes_text |
-| SEC-15 | pass | control_and_direction_characters_of_a_name_never_reach_the_screen |
+| SEC-15 | pass | a_link_targets_control_characters_never_reach_the_question, control_and_direction_characters_of_a_name_never_reach_the_screen |
 
 n-a: BASE-2, BASE-9, BASE-23, BASE-47, BASE-53 (no production code, contract or stored value changed)
 n-a: BASE-7, BASE-11, BASE-12, BASE-13, BASE-24, BASE-31 (no commit, index change, other repository, deletion or container)
@@ -161,8 +183,8 @@ n-a: BASE-21, BASE-22, BASE-29, BASE-30, BASE-33, BASE-40, BASE-41, BASE-43, BAS
 n-a: BASE-25, BASE-37, BASE-46, COST-10, COST-15, COST-26 (batch mode: guard, snapshots, runs and runtime evidence come at the gate)
 n-a: BASE-34 (no step blocked by a permission)
 n-a: BASE-35, BASE-36, BASE-45, BASE-50, BASE-52 (leader's or verifier's)
-n-a: BASE-39, BASE-42, BASE-49, BASE-51, BASE-55 (no schema, test setting, probed program, experiment on a project file or e2e)
+n-a: BASE-39, BASE-49, BASE-51, BASE-55 (no schema, test setting, probed program, experiment on a project file or e2e)
 n-a: COST-2, COST-6, COST-7, COST-11, COST-13, COST-17, COST-18, COST-19, COST-20, COST-21, COST-23, COST-24, COST-25, COST-28, COST-30 (no test run, audit, browser, script, image or qc work)
 n-a: COST-12, COST-14, COST-22, COST-27, COST-29, COST-32, COST-33, COST-34, COST-35, COST-36, COST-40 (leader's)
 
-DONE MP-3T (its last edit compiled in the clean vr-ide --all-targets check of 13:02, qa-artifacts/MP-4B/check.log)
+DONE MP-3T
