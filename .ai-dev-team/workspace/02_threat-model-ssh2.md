@@ -289,8 +289,10 @@ exists (skip with a visible reason otherwise). Canary strings: `CANARY-PW-7f3a` 
   string); SEC-R19, R20, R21 hold for editor-placed tabs; the fullscreen status row and the tab title come from the
   saved, validated name and `user@host` only, never from remote titles; links in an SSH tab never open a local path
   (`links.rs` remote check true for editor-strip terminals); SSH tabs are never handed over by reload.
-  Check: remote output with OSC 0 `[SSH: bank]` and OSC 52 → title/status snapshot shows the saved name, clipboard spy
-  empty; link click on `/etc/passwd` in an SSH tab → no local open; reload handover list excludes them.
+  Check: remote output with OSC 0 `[SSH: bank]` and OSC 52 → title/status snapshot shows the saved name; an OSC 52
+  write of at most 1 MiB reaches the clipboard spy, a longer one does not, a read gets no reply (D-FIX5-1; accepted
+  risk: a server can replace the clipboard's content); link click on `/etc/passwd` in an SSH tab → no local open;
+  reload handover list excludes them.
 - **SEC-S2-25 (local vs remote routing re-pointed) — blocker.** Slices 6, 7, 9. Every command that reads "the active
   tab's file or folder" treats a connection's terminal tab as that connection's place, never local. `remote_guard`
   is re-pointed: a window with one live connection, its tree expanded and focus on its SSH editor tab (then on a local
