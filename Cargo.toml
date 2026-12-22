@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vr-core", "crates/vr-config", "crates/vr-fs", "crates/vr-search", "crates/vr-syntax", "crates/vr-ide", "crates/vr-term", "crates/vr-git", "crates/vr-window", "crates/vr-proto", "crates/vr-server", "crates/vr-remote"]
+members = ["crates/vr-core", "crates/vr-config", "crates/vr-fs", "crates/vr-search", "crates/vr-syntax", "crates/vr-ide", "crates/vr-term", "crates/vr-git", "crates/vr-window", "crates/vr-proto", "crates/vr-server", "crates/vr-remote", "crates/vr-media"]
 
 [workspace.package]
 version = "0.3.1"
@@ -72,6 +72,7 @@ vr-window = { path = "crates/vr-window" }
 vr-proto = { path = "crates/vr-proto" }
 vr-server = { path = "crates/vr-server" }
 vr-remote = { path = "crates/vr-remote" }
+vr-media = { path = "crates/vr-media" }
 
 # Integrated terminal (M5): PTY (MIT) and emulator (Apache-2.0), wrapped by vr-term's own types.
 portable-pty = "=0.9.0"
@@ -99,6 +100,12 @@ dbus-secret-service = { version = "=4.2.1", default-features = false, features =
 linux-keyutils = { version = "=0.2.6", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
+# Media preview (vr-media), pure Rust. Only the formats the tab shows; resvg re-exports usvg and
+# tiny-skia. image-webp, gif and zune-jpeg come with them.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+serde_json = "=1.0.157"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -114,4 +121,45 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.vte]
+opt-level = 3
+
+# Picture decoders and the SVG renderer (vr-media): unoptimised, a large picture takes many times
+# longer and an ordinary drawing can miss the SVG child's 10 s limit.
+[profile.dev.package.vr-media]
+opt-level = 3
+
+[profile.dev.package.resvg]
+opt-level = 3
+
+[profile.dev.package.usvg]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.gif]
+opt-level = 3
+
+[profile.dev.package.weezl]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
 opt-level = 3

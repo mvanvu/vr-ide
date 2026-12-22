@@ -1,0 +1,25 @@
+[package]
+name = "vr-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vr-core.workspace = true
+image.workspace = true
+resvg.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+libc = "0.2.191"
+
+[dev-dependencies]
+vr-core = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+
+# Its `main` is the SVG child when asked, as vr-ide's is, and it runs its cases one after the
+# other, so counting the child processes left is exact.
+[[test]]
+name = "processes"
+harness = false

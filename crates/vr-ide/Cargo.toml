@@ -20,6 +20,7 @@ vr-search.workspace = true
 vr-syntax.workspace = true
 vr-term.workspace = true
 vr-git.workspace = true
+vr-media.workspace = true
 vr-remote.workspace = true
 vr-proto.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "rand", "stdio", "thread"] }
