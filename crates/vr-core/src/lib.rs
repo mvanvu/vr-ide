@@ -8,6 +8,7 @@ pub mod edit_ops;
 pub mod history;
 pub mod motion;
 pub mod place;
+pub mod program;
 pub mod regular;
 pub mod safe_replace;
 pub mod selection;
@@ -24,6 +25,7 @@ pub use document::{
 };
 pub use history::{Clock, EditKind, History, ManualClock, SystemClock};
 pub use place::{At, LocalPath, PlaceId};
+pub use program::find_program;
 pub use regular::open_regular;
 pub use ropey;
 pub use selection::{Pos, Range, Selection};

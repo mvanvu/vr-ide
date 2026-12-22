@@ -3,7 +3,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -694,19 +693,8 @@ pub(crate) fn cmd_name(args: &[&OsStr]) -> String {
 /// Find `git` in `PATH`, skipping empty and relative entries so a `git` inside the opened repo
 /// (the child's cwd) can never be picked.
 fn find_git(env: &[(OsString, OsString)]) -> Option<PathBuf> {
-    let path = env
-        .iter()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v.clone())?;
-    path.as_bytes()
-        .split(|&b| b == b':')
-        .map(|d| PathBuf::from(OsStr::from_bytes(d)))
-        .filter(|d| d.is_absolute())
-        .map(|d| d.join("git"))
-        .find(|f| {
-            f.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v)?;
+    vr_core::find_program("git", path)
 }
 
 /// The child environment: outer variables minus every `GIT_*` not in [`GIT_ENV_ALLOW`], plus
@@ -732,6 +720,8 @@ pub(crate) fn child_env(base: &[(OsString, OsString)]) -> Vec<(OsString, OsStrin
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {

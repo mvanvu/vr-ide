@@ -57,7 +57,7 @@ Confirmed by the leader: MAX_IMAGE_FILE, MAX_SVG_FILE, Tools, video_cover_with, 
 | Needed | Looked in | Result |
 |---|---|---|
 | open only a regular file | capabilities.md | reused `vr_core::open_regular` (MP-5) |
-| program lookup in PATH | vr-git cmd.rs `find_git` | new `Tools::find_in`, same rule: find_git is private and fixed to git |
+| program lookup in PATH | vr-git, vr-remote, vr-ide, vr-server | round 1: new shared `vr_core::find_program`, used by vr-media, vr-git and vr-remote |
 | start a child bound to its parent | vr-remote `spawn_session` | new launch.rs with the same parent check: spawn_session keeps a long session, without limits or bounded output |
 | fakes that end with the test, child counting | vr_core::testutil | reused `tie_to_test`, `procfs::settled_listing` |
 
@@ -108,8 +108,10 @@ Red runs are not possible in batch mode; the last column is the reasoned red pro
 - No path, name or tag reaches an argument list.
 - By hand, outside the tests: the rotation argument on a turned sample with ffprobe / ffmpeg 8.0.1 (reports 90; 48 x 64 x 4 bytes come out), and the recording script of the fakes under a file size limit of 0.
 - Known only from reading, for the gate to prove: all tests, how usvg ends on the hostile files, the times in a debug build.
+- Round 1: every place where the new walks and the decoders could disagree on a position was compared with the decoder source (ICO choice, WebP padding, JPEG filling bytes); every slice is cut to the file. Not measured: the XMP cost and the WebP table memory.
 
 ## Out-of-scope issues noticed
+- Round 1: `find_ssh` in crates/vr-remote/src/ssh/argv.rs is one more copy of the PATH lookup; the WebP lossless table memory, see Siblings.
 - rustybuzz (new here through usvg 0.45.1) and ttf-parser (there before) are marked unmaintained, without a fixed version; the audit lists no vulnerability for either. Another resvg version would need the threat model's usvg statements checked again.
 - cargo deny also warns about yanked owned_ttf_parser and pin-project-lite, both from earlier dependencies.
 
@@ -119,6 +121,68 @@ Red runs are not possible in batch mode; the last column is the reasoned red pro
 - crates/vr-media/tests/processes.rs
 - Cargo.toml, Cargo.lock
 - crates/vr-ide/Cargo.toml (the vr-media line)
+- Round 1: crates/vr-media/src/raster.rs, raster/container.rs (new), raster/tests.rs, video.rs; crates/vr-core/src/program.rs (new), lib.rs; crates/vr-git/src/cmd.rs, Cargo.toml; crates/vr-remote/src/fetch.rs; Cargo.lock
+
+## Fix round 1
+Code complete and checked at 12:40 (2026-12-22). No test was run (batch mode); the reasons below say what makes each test fail. R = crates/vr-media/src/raster/tests.rs, C = crates/vr-media/src/raster/container.rs.
+
+### F1 fixed: PNG inside an ICO
+- C `shown_icon` picks the entry with IcoDecoder's own rule. A PNG entry goes through `raster.rs::png`, the same limited route as a PNG file, and keeps the name "ICO". IcoDecoder now sees only bitmap entries.
+- C `png_picture` copies only critical chunks, tRNS and eXIf, so no colour profile is unpacked at all, in an ICO or in a plain PNG (which could unpack up to 512 MiB before).
+- Side effect: a PNG entry whose size differs from the ICO directory, or that is not RGBA, is now shown; IcoDecoder refused it.
+- R::a_packed_colour_profile_is_never_unpacked: 600 MiB profile from a file of about 4 MB, largest allocation under 8 MiB; the sample stream is proven valid on a small one. Fails when either route hands the iCCP chunk to the decoder.
+- R::an_ico_shows_the_entry_its_decoder_would_choose: compares with IcoDecoder, both orders and ties. Fails for any other choice rule.
+- R::png_chunks_the_picture_needs_are_kept: fails when a needed chunk is dropped or another one is kept.
+
+### F2 fixed: sizes inside a WebP
+- C `check_webp` checks every VP8X, VP8 and VP8L size in the file and in each frame, also after an alpha chunk. It follows the decoder's own step between frames, which leaves out the padding byte.
+- C `webp_exif` hands out the Exif block only when the file holds all of it; the decoder's `orientation()` is not called for WebP any more.
+- R::a_header_that_claims_too_much_*: 6 new WebP cases (still, frame, after alpha, second frame, unpadded frame). Each fails without the matching check: TooLarge is not the answer, or the allocation is over 4 MiB.
+- R::an_exif_size_beyond_the_file_reserves_nothing: fails when the decoder reads the block (4 GiB allocation). R::webp_orientation_is_applied: fails without webp_exif.
+
+### F3 fixed: GIF frames
+- `animation` takes a deadline (10 s, `launch::RUN_TIME`), checked after each frame; past it the answer is the first frame, `truncated`. The decode ends at most one frame later. WebP uses the same loop.
+- The GIF allocation limit is canvas + 256 MiB, so one frame has at most 67 108 864 pixels. A later frame over it ends as `truncated`; as the first frame it is TooLarge.
+- R::an_animation_past_its_deadline_is_its_first_frame: injected deadline, no waiting; fails (3 frames) without the check.
+- R::a_gif_frame_larger_than_the_limits_is_not_decoded: 11 500 x 11 500 on a canvas of one; fails with the old 512 MiB limit (529 MB allocated).
+
+### F4 fixed: one PATH lookup
+- New `vr_core::find_program(name: &str, path_var: &OsStr) -> Option<PathBuf>` in crates/vr-core/src/program.rs, with two tests (executable regular files only, first wins; relative and empty entries skipped).
+
+| Copy | State |
+|---|---|
+| vr-media video.rs `Tools::find_in` (used by `Tools::find`, `video_cover`) | fixed, still ToolMissing with the name |
+| vr-git cmd.rs `find_git` (used by the git runner's setup) | fixed, still None = GitNotFound |
+| vr-remote fetch.rs `find_curl` (used by `FetchOptions::release`, tests/fetch.rs) | fixed, same signature |
+| vr-remote ssh/argv.rs `find_ssh` | unchanged: not in this round's files; same rule, signature fits |
+| vr-ide links.rs `find_program` | unchanged: other task; same rule, same signature |
+| vr-ide desktop.rs `find_in` | unchanged: other task; it does NOT ask for the executable bit, so moving it changes that |
+| vr-server hello.rs `find_git` | unchanged: other task; bytes in, UTF-8 text with a length limit out |
+
+vr-git gains the workspace line for vr-core (Cargo.toml, Cargo.lock); every program that uses vr-git already had vr-core.
+
+### Siblings checked (by reading the locked sources, nothing measured)
+| Format | Checked | Result |
+|---|---|---|
+| PNG / APNG | iCCP, zTXt, iTXt, extra IDAT, fdAT | iCCP fixed with F1; text is unpacked only on request and is dropped too; extra image data is skipped unpacked; only the first picture is decoded |
+| JPEG | extended XMP | fixed: the decoder walks all parts again after every further segment (quadratic; about 800 000 parts fit in 64 MiB). C `jpeg_picture` keeps frame headers, tables, APP0, APP14 and Exif. R::jpeg_orientation_is_applied fails when one of them passes |
+| JPEG | number of scans | progressive: 100 at most in the decoder; baseline work grows with the file only |
+| JPEG | working memory | 16-bit coefficients, at most about 512 MiB for four full components; bounded by the pixel limit, left |
+| BMP, ICO bitmap | palette, RLE, mask | bounded by 256 colours, pixels and file size |
+| GIF | rest of a frame's data, extensions | skipped without unpacking |
+| WebP | VP8 partitions | at most 16 MiB each, left |
+| WebP lossless | code tables | NOT fixed: up to 65 536 groups of 5 tables of about 2 KB, so roughly 650 MiB in small pieces from a file of a few MB. A fixed ceiling of the format, freed after the picture; stopping it needs a parser of the bit stream or a decoder change |
+
+### New states (round 1)
+- Deadline reached: first frame, `truncated`. Error halfway: a limit ends as `truncated`, damage plays the frames so far. No thread, job or cached value was added.
+
+### Check
+```
+run-heavy.sh cargo check -p vr-core -p vr-media -p vr-git -p vr-remote --all-targets
+    Checking vr-media v0.3.1
+    Finished `dev` profile [unoptimized] target(s) in 9.41s
+exit 0, 0 warnings   (qa-artifacts/MP-2/check-r1.log, after the last edit)
+```
 
 ## Rule compliance
 Tests named here compile; they run at the batch gate.
@@ -127,36 +191,38 @@ Tests named here compile; they run at the batch gate.
 |---|---|---|
 | AC-5 | pass | crate half: frames with delays, zero delay slowed, R::gif_frames_are_composed_and_a_zero_delay_is_slowed_down; looping and hidden tabs are MP-3 |
 | AC-7 | pass | video.rs `Tools::find` answers ToolMissing, frame None keeps size and length; P::cover_bytes_must_be_exact; no packaging file touched |
-| AC-8 | pass | crate half: MediaError for damaged, unsupported, too large; R::damaged_files_of_every_format_only_answer, P::hostile_svg_ends_in_time |
+| AC-8 | pass | crate half: MediaError for damaged, unsupported, too large; R::damaged_files_of_every_format_only_answer, R::an_animation_past_its_deadline_is_its_first_frame, P::hostile_svg_ends_in_time |
 | AC-12 | pass | crate half: P::cancel_ends_the_tool_and_its_child, P::tools_end_with_the_ide |
 | AC-14 | pass | crate half: P::svg_is_drawn_by_the_child; open as text is MP-3 / MP-4 |
 | SEC-1 | pass | SEC-MP-1: video.rs `open` uses vr_core::open_regular, InvalidInput = Unsupported; V::only_regular_files_are_opened |
-| SEC-2 | pass | SEC-MP-2: raster.rs constants, check_claimed_size, PngDecoder::with_limits; R::a_header_that_claims_too_much_is_refused_before_any_large_allocation, R::an_animation_over_the_limits_is_its_first_frame |
+| SEC-2 | pass | SEC-MP-2: sizes checked before a decoder runs, also inside ICO, WebP and GIF frames; container.rs, raster.rs `limits`; the round 1 tests. Open remainder: WebP code tables, see Siblings |
 | SEC-3 | pass | SEC-MP-3, this crate's part: raster.rs `contain`; R::a_panicking_decoder_means_a_damaged_file; no panic=abort in Cargo.toml |
 | SEC-4 | pass | SEC-MP-4: svg.rs `closed_options`, `parse`; S::an_image_that_names_a_file_or_an_address_is_not_drawn, S::fonts_are_loaded_only_for_text; no HTTP client in cargo tree |
 | SEC-5 | pass | SEC-MP-5: svg.rs `render_svg`, `read_answer`, 2 GiB and 10 s; P::hostile_svg_ends_in_time, P::svg_answers_must_be_exact; the call in vr-ide's main is MP-3 |
 | SEC-6 | pass | SEC-MP-6: V::the_arguments_are_exactly_the_reviewed_ones, P::tools_get_the_reviewed_arguments, P::an_older_build_is_asked_again, P::real_ffmpeg_follows_no_playlist, P::real_ffmpeg_makes_covers |
-| SEC-7 | pass | SEC-MP-7: launch.rs `run`, `prepare`; the three L::the_program_* tests, V::tools_come_only_from_absolute_path_entries, P::tools_end_with_the_ide |
+| SEC-7 | pass | SEC-MP-7: launch.rs `run`, `prepare`; the three L::the_program_* tests, vr_core::find_program, V::tools_come_only_from_absolute_path_entries, P::tools_end_with_the_ide |
 | SEC-8 | pass | SEC-MP-8: launch.rs `Pipes`, `Group`, video.rs `fit`, `read_probe`, `Turns`; P::one_deadline_covers_both_tools, P::floods_are_bounded, P::cover_bytes_must_be_exact |
-| BASE-1 | pass | this task changed only the files under Files |
+| BASE-1 | pass | round 1 changed only the four findings and their siblings, files under Files |
 | BASE-2 | pass | lib.rs exports the plan's contract with contract changes 1, 2, 3, 7 and 8 |
-| BASE-3 | pass | tests listed under Tests for the gate with reasoned red proof (batch mode) |
-| BASE-4 | pass | qa-artifacts/MP-2/check3.log exit 0 on the final code; tests and clippy wait for the gate |
+| BASE-3 | pass | a test for each finding with the reason that makes it fail, Fix round 1 (batch mode, no red run) |
+| BASE-4 | pass | qa-artifacts/MP-2/check-r1.log exit 0 on the final code; tests and clippy wait for the gate |
 | BASE-5 | pass | every compile check ran through run-heavy.sh |
 | BASE-6 | pass | `rule-checks.sh comments MP-2`: every hit in crates/vr-media is of the class other, none is history, a repeated name or a long block |
-| BASE-8 | pass | section Dependencies: reasons and publish dates, youngest 15 days |
-| BASE-9 | pass | sizes, answers and paths checked at the boundary, see the SEC rows |
+| BASE-8 | pass | round 1: no new package, only the workspace line of vr-core in vr-git; section Dependencies for the rest |
+| BASE-9 | pass | every size inside a container is checked or cut to the file, container.rs |
 | BASE-11 | pass | no stash, checkout, restore or reset |
 | BASE-14 | pass | first check as a background task, the later ones in the foreground through run-heavy.sh; no waiting loop ran |
-| BASE-16 | pass | Reuse table; capabilities.md entry added |
+| BASE-16 | pass | vr_core::find_program replaces three copies; Reuse table; capabilities.md entry |
 | BASE-18 | pass | no agents started |
 | BASE-19 | pass | Progress section |
+| BASE-20 | pass | the removed copies were private bodies; each function and its callers stay, table in F4 |
 | BASE-21 | pass | logs hold only compiler and audit output |
 | BASE-23 | pass | video_cover and video_cover_with share `cover`; first start and retry both tested |
 | BASE-24 | pass | only git diff, show and status used |
 | BASE-32 | pass | D-MP-2: a still first frame, ffmpeg not packaged; D-MP-3: SVG drawn as a picture; D-MP-6: svg.rs `render_svg` draws in a child that is killed; D-MP-8: video.rs `probe_args` asks for the rotation, `read_probe` takes only a number |
 | BASE-34 | pass | crates.io API 403 recorded under Dependencies; the official index used, no User-Agent changed |
-| BASE-38 | pass | rustfmt only on crates/vr-media files |
+| BASE-38 | pass | rustfmt only on the files changed |
+| BASE-47 | pass | table of all copies with fixed or unchanged in F4 |
 | BASE-54 | pass | target, logs and copies only in qa-artifacts/MP-2/ |
 | BASE-56 | pass | no option beyond the contract; video_cover_with is confirmed by the leader |
 | COST-1 | pass | compile checks ran through run-heavy.sh |
@@ -164,12 +230,12 @@ Tests named here compile; they run at the batch gate.
 | COST-5 | pass | nothing left running; every command ended |
 | COST-6 | pass | one audit asked for by the brief, repeated once after the serde_json bump |
 | COST-8 | pass | files written whole; small fixes with perl |
-| COST-16 | pass | logs in qa-artifacts/MP-2/, tails quoted |
+| COST-16 | pass | logs in qa-artifacts/MP-2/; round 1 went past 250k tokens during the last check, notes were written right after it and no work is left |
 | COST-31 | pass | Failure cases and Self-review sections |
 | COST-37 | pass | RUSTC_WRAPPER=sccache, CARGO_INCREMENTAL=0 in the check command |
 | COST-38 | pass | cargo check only; no test, build or clippy |
 | COST-39 | pass | fakes are tied to the test process (`tie_to_test`); P checks after every case that no child is left |
 
-n-a: BASE-7 (no commit) · BASE-10 (merged into COST-26) · BASE-12, BASE-13, BASE-27, BASE-30, BASE-31, BASE-39, BASE-40, BASE-41 (no other repository, shared data, container, schema, outside write or sign-in) · BASE-15 (nothing had to be stopped) · BASE-17 (no toolchain change) · BASE-20 (nothing removed) · BASE-22 (no key, route or variable name added) · BASE-25 (batch mode: fmt and clippy run at the gate) · BASE-26 (no rewrite) · BASE-28 (no third-party code changed) · BASE-29, BASE-36, BASE-44, BASE-55 (no screen in this task) · BASE-33, BASE-48 (no other system's state relied on) · BASE-35, BASE-45, BASE-52 (leader's files) · BASE-37, BASE-46, BASE-47 (no fix of a running defect) · BASE-42 (no runner setting changed) · BASE-43 (no access rule) · BASE-49 (no unknown program run) · BASE-50 (verifiers' rule) · BASE-51 (no experiment on a project file) · BASE-53 (no stored value) · COST-2, COST-12, COST-14, COST-17, COST-18, COST-19, COST-20, COST-21, COST-22, COST-23, COST-24, COST-25, COST-27, COST-28, COST-29, COST-30, COST-32, COST-33, COST-34, COST-35, COST-36, COST-40 (leader, qc, CI or worktree rules) · COST-4, COST-9 (merged into COST-26 and COST-5) · COST-7, COST-11, COST-15 (no page, e2e or golden) · COST-10, COST-26 (tests run at the gate) · COST-13 (no script written)
+n-a: BASE-7 (no commit) · BASE-10 (merged into COST-26) · BASE-12, BASE-13, BASE-27, BASE-30, BASE-31, BASE-39, BASE-40, BASE-41 (no other repository, shared data, container, schema, outside write or sign-in) · BASE-15 (nothing had to be stopped) · BASE-17 (no toolchain change) · BASE-22 (no key, route or variable name added) · BASE-25 (batch mode: fmt and clippy run at the gate) · BASE-26 (no rewrite) · BASE-28 (no third-party code changed) · BASE-29, BASE-36, BASE-44, BASE-55 (no screen in this task) · BASE-33, BASE-48 (no other system's state relied on) · BASE-35, BASE-45, BASE-52 (leader's files) · BASE-37, BASE-46 (no fix of a running defect) · BASE-42 (no runner setting changed) · BASE-43 (no access rule) · BASE-49 (no unknown program run) · BASE-50 (verifiers' rule) · BASE-51 (no experiment on a project file) · BASE-53 (no stored value) · COST-2, COST-12, COST-14, COST-17, COST-18, COST-19, COST-20, COST-21, COST-22, COST-23, COST-24, COST-25, COST-27, COST-28, COST-29, COST-30, COST-32, COST-33, COST-34, COST-35, COST-36, COST-40 (leader, qc, CI or worktree rules) · COST-4, COST-9 (merged into COST-26 and COST-5) · COST-7, COST-11, COST-15 (no page, e2e or golden) · COST-10, COST-26 (tests run at the gate) · COST-13 (no script written)
 
 DONE MP-2

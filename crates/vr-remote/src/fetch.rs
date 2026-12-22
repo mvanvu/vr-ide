@@ -10,7 +10,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,10 +65,7 @@ pub fn release_url(triple: &str) -> String {
 /// The first executable regular file named `curl` in an absolute entry of `path_env`. Relative and
 /// empty entries are skipped: they would make the current folder pick the program.
 pub fn find_curl(path_env: Option<&OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path_env?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("curl"))
-        .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    vr_core::find_program("curl", path_env?)
 }
 
 /// The complete curl argv. `--disable` must stay first so `~/.curlrc` cannot loosen the checks;

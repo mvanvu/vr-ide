@@ -170,6 +170,30 @@ fn riff(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// A lossy picture of 16 383 x 16 383, cut after its size.
+fn huge_lossy() -> (&'static [u8; 4], Vec<u8>) {
+    let data = vec![0, 0, 0, 0x9d, 1, 0x2a, 0xff, 0x3f, 0xff, 0x3f];
+    (b"VP8 ", data)
+}
+
+/// A lossless picture of 1 x 1, cut after its size.
+fn small_lossless() -> (&'static [u8; 4], Vec<u8>) {
+    (b"VP8L", vec![0x2f, 0, 0, 0, 0, 0])
+}
+
+fn anmf(chunks: &[(&[u8; 4], Vec<u8>)]) -> (&'static [u8; 4], Vec<u8>) {
+    let mut data = vec![0; 16];
+    data.extend_from_slice(&riff(chunks)[12..]);
+    (b"ANMF", data)
+}
+
+/// A 1 x 1 animation of these frames.
+fn animated(frames: &[(&'static [u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut chunks = vec![vp8x(2, 1, 1), (b"ANIM", vec![0; 6])];
+    chunks.extend_from_slice(frames);
+    riff(&chunks)
+}
+
 fn three_bytes(n: u32) -> [u8; 3] {
     let b = n.to_le_bytes();
     [b[0], b[1], b[2]]
@@ -203,6 +227,75 @@ fn webp_animation() -> Vec<u8> {
         frame(0, 0, RED),
         frame(2, 50, BLUE),
     ])
+}
+
+/// The first frame has an odd size and no padding byte, where the decoder looks for the next one.
+fn unpadded_second_frame() -> Vec<u8> {
+    let (name, mut data) = anmf(&[small_lossless()]);
+    data.push(0);
+    let mut out = animated(&[(name, data)]);
+    out.pop();
+    out.extend_from_slice(&riff(&[anmf(&[huge_lossy()])])[12..]);
+    out
+}
+
+/// A Windows bitmap as it stands in an ICO, 32 bits a pixel.
+fn dib_icon(side: u8, bgra: [u8; 4]) -> Vec<u8> {
+    let mut out = dib_header(side.into(), i32::from(side) * 2);
+    out[14] = 32;
+    out.extend(bgra.repeat(usize::from(side).pow(2)));
+    out
+}
+
+/// Entries of (side, bits a pixel, content).
+fn ico(entries: &[(u8, u16, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0, 0, 1, 0, entries.len() as u8, 0];
+    let mut at = 6 + entries.len() * 16;
+    for (side, bits, data) in entries {
+        out.extend([*side, *side, 0, 0, 1, 0]);
+        out.extend(bits.to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend((at as u32).to_le_bytes());
+        at += data.len();
+    }
+    for (_, _, data) in entries {
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// A zlib stream of `1 + runs * 258` zero bytes, 13 bits for each run.
+fn packed_zeros(runs: usize) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let (mut bits, mut count) = (0_u32, 0);
+    let mut push = |value: u32, width: u32| {
+        bits |= value << count;
+        count += width;
+        while count >= 8 {
+            out.push(bits as u8);
+            bits >>= 8;
+            count -= 8;
+        }
+    };
+    // One last block with the fixed codes, a zero, then "258 more of the byte before".
+    push(0b011, 3);
+    push(0b0000_1100, 8);
+    for _ in 0..runs {
+        push(0b1010_0011, 13);
+    }
+    // The end code, then enough to fill the last byte.
+    push(0, 7);
+    push(0, 7);
+    let adler = (((1 + runs as u32 * 258) % 65_521) << 16) | 1;
+    out.extend(adler.to_be_bytes());
+    out
+}
+
+/// `png` with a colour profile of that many runs of zeros.
+fn with_profile(png: &[u8], runs: usize) -> Vec<u8> {
+    let profile = [b"x\0\0".to_vec(), packed_zeros(runs)].concat();
+    let (head, rest) = png.split_at(33);
+    [head, &png_chunk(b"iCCP", &profile), rest].concat()
 }
 
 fn samples() -> Vec<(&'static str, Vec<u8>)> {
@@ -269,13 +362,25 @@ fn a_header_that_claims_too_much_is_refused_before_any_large_allocation() {
             "webp lossless",
             riff(&[(b"VP8L", vec![0x2f, 0xff, 0xff, 0xff, 0x0f])]),
         ),
+        ("webp lossy", riff(&[huge_lossy()])),
         (
-            "webp lossy",
-            riff(&[(
-                b"VP8 ",
-                vec![0, 0, 0, 0x9d, 1, 0x2a, 0xff, 0x3f, 0xff, 0x3f],
-            )]),
+            "webp lossy on a small canvas",
+            riff(&[vp8x(0, 1, 1), huge_lossy()]),
         ),
+        (
+            "webp lossless on a small canvas",
+            riff(&[vp8x(0, 1, 1), (b"VP8L", vec![0x2f, 0xff, 0xff, 0xff, 0x0f])]),
+        ),
+        ("webp frame", animated(&[anmf(&[huge_lossy()])])),
+        (
+            "webp frame after alpha",
+            animated(&[anmf(&[(b"ALPH", vec![0; 3]), huge_lossy()])]),
+        ),
+        (
+            "webp second frame",
+            animated(&[anmf(&[small_lossless()]), anmf(&[huge_lossy()])]),
+        ),
+        ("webp frame without padding", unpadded_second_frame()),
         ("ico side", ico_of(&dib_header(32_768, 2))),
         ("ico square", ico_of(&png_header(65_535, 65_535, 8))),
         ("ico overflow", ico_of(&dib_header(i32::MAX, i32::MAX))),
@@ -294,9 +399,123 @@ fn a_header_that_claims_too_much_is_refused_before_any_large_allocation() {
 }
 
 #[test]
+fn a_packed_colour_profile_is_never_unpacked() {
+    let png = encoded(ImageFormat::Png, &halves(16, 8));
+    let small = with_profile(&png, 1_000);
+    let profile = PngDecoder::new(Cursor::new(&small)).unwrap().icc_profile();
+    assert_eq!(
+        profile.unwrap(),
+        Some(vec![0; 258_001]),
+        "the sample is valid"
+    );
+
+    let bomb = with_profile(&png, (600 << 20) / 258);
+    for (format, bytes) in [("ICO", ico_of(&bomb)), ("PNG", bomb)] {
+        let (result, largest) = decode_and_largest(&bytes);
+        let image = result.unwrap();
+        assert_eq!(image.format, format);
+        assert_eq!((image.width, image.height), (16, 8), "{format}");
+        assert!(close(pixel(&image.frames[0], 2, 4), RED), "{format}");
+        assert!(largest < 8 << 20, "{format}: allocated {largest} at once");
+    }
+}
+
+#[test]
+fn an_ico_shows_the_entry_its_decoder_would_choose() {
+    let png = |side: u8, bits: u16, colour: [u8; 4]| {
+        let picture = RgbaImage::from_pixel(side.into(), side.into(), Rgba(colour));
+        (side, bits, encoded(ImageFormat::Png, &picture))
+    };
+    let green = [0, 255, 0, 255];
+    let bitmap = || (3, 32, dib_icon(3, [0, 255, 0, 255]));
+    let cases = [
+        (vec![png(2, 32, RED), bitmap()], green),
+        (vec![bitmap(), png(2, 32, RED)], green),
+        (vec![bitmap(), png(4, 32, RED)], RED),
+        (vec![png(2, 32, RED), png(4, 8, BLUE)], RED),
+        (vec![png(4, 8, BLUE), png(2, 32, RED)], RED),
+        (vec![png(3, 32, RED), png(3, 32, BLUE)], BLUE),
+        (
+            vec![png(3, 32, RED), png(3, 32, BLUE), png(2, 32, BLUE)],
+            RED,
+        ),
+    ];
+    for (n, (entries, colour)) in cases.iter().enumerate() {
+        let bytes = ico(entries);
+        let image = decode_image(&bytes).unwrap();
+        assert_eq!(pixel(&image.frames[0], 0, 0), *colour, "case {n}");
+        let theirs = IcoDecoder::new(Cursor::new(&bytes)).unwrap();
+        let theirs = DynamicImage::from_decoder(theirs).unwrap().into_rgba8();
+        assert_eq!(image.frames[0].rgba.to_vec(), theirs.into_raw(), "case {n}");
+    }
+}
+
+#[test]
+fn png_chunks_the_picture_needs_are_kept() {
+    let chunks = |names: &[&[u8; 4]]| {
+        let mut out = png_header(1, 1, 8);
+        for name in names {
+            out.extend(png_chunk(name, &[0; 5]));
+        }
+        out
+    };
+    let all: [&[u8; 4]; 9] = [
+        b"iCCP", b"PLTE", b"tRNS", b"zTXt", b"eXIf", b"acTL", b"IDAT", b"fdAT", b"IEND",
+    ];
+    let needed: [&[u8; 4]; 5] = [b"PLTE", b"tRNS", b"eXIf", b"IDAT", b"IEND"];
+    assert_eq!(container::png_picture(&chunks(&all)), chunks(&needed));
+}
+
+#[test]
+fn an_exif_size_beyond_the_file_reserves_nothing() {
+    let still = encoded(ImageFormat::WebP, &halves(16, 8));
+    let picture = (b"VP8L", still[20..].to_vec());
+    let claim = b"EXIF\xff\xff\xff\xff";
+    let mut at_the_end = riff(&[vp8x(0x18, 16, 8), picture.clone()]);
+    at_the_end.extend_from_slice(claim);
+    let in_a_frame = riff(&[
+        vp8x(0x10, 16, 8),
+        picture,
+        (b"ANMF", [&[0; 16][..], claim].concat()),
+    ]);
+    for (name, bytes) in [("at the end", at_the_end), ("in a frame", in_a_frame)] {
+        let (result, largest) = decode_and_largest(&bytes);
+        let image = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((image.width, image.height), (16, 8), "{name}");
+        assert!(largest < 4 << 20, "{name}: allocated {largest} at once");
+    }
+}
+
+#[test]
 fn a_file_over_the_limit_is_not_decoded() {
     let bytes = vec![0; MAX_IMAGE_FILE as usize + 1];
     assert!(matches!(decode_image(&bytes), Err(MediaError::TooLarge)));
+}
+
+/// Orientation 6: the viewer turns the stored picture a quarter to the right.
+const QUARTER_TURN: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+
+fn jpeg_segment(marker: u8, data: &[u8]) -> Vec<u8> {
+    let length = (data.len() as u16 + 2).to_be_bytes();
+    [&[0xff, marker][..], &length, data].concat()
+}
+
+#[test]
+fn webp_orientation_is_applied() {
+    let still = encoded(ImageFormat::WebP, &halves(16, 8));
+    let bytes = riff(&[
+        vp8x(0x18, 16, 8),
+        (b"VP8L", still[20..].to_vec()),
+        (b"EXIF", QUARTER_TURN.to_vec()),
+    ]);
+    let image = decode_image(&bytes).unwrap();
+    assert_eq!((image.width, image.height), (8, 16));
+    assert_eq!(
+        pixel(&image.frames[0], 4, 2),
+        RED,
+        "the left side is on top"
+    );
+    assert_eq!(pixel(&image.frames[0], 4, 13), BLUE);
 }
 
 #[test]
@@ -306,16 +525,26 @@ fn jpeg_orientation_is_applied() {
     JpegEncoder::new_with_quality(&mut jpeg, 95)
         .write_image(&picture, 16, 8, image::ExtendedColorType::Rgb8)
         .unwrap();
-    // Orientation 6: the viewer turns the stored picture a quarter to the right.
-    let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
-    exif.extend([0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
-    let mut turned = jpeg[..2].to_vec();
-    turned.extend([0xff, 0xe1]);
-    turned.extend((exif.len() as u16 + 2).to_be_bytes());
-    turned.extend(exif);
-    turned.extend_from_slice(&jpeg[2..]);
+    let exif = jpeg_segment(0xe1, &[&b"Exif\0\0"[..], QUARTER_TURN].concat());
+    let turned = [&jpeg[..2], &exif, &jpeg[2..]].concat();
 
-    let image = decode_image(&turned).unwrap();
+    // Everything but the picture and its orientation is left out before the decoder sees it.
+    let xmp = [&b"http://ns.adobe.com/xmp/extension/\0"[..], &[7; 41]].concat();
+    let noisy = [
+        &jpeg[..2],
+        &jpeg_segment(0xe1, &xmp),
+        &jpeg_segment(0xe2, b"ICC_PROFILE\0\x01\x01"),
+        b"stray",
+        &jpeg_segment(0xe1, &xmp),
+        &[0xff, 0xff],
+        &exif,
+        &jpeg_segment(0xfe, b"a comment"),
+        &jpeg[2..],
+    ]
+    .concat();
+    assert_eq!(container::jpeg_picture(&noisy), turned);
+
+    let image = decode_image(&noisy).unwrap();
     assert_eq!((image.width, image.height), (8, 16));
     let frame = &image.frames[0];
     assert_eq!((frame.width, frame.height), (8, 16));
@@ -374,6 +603,37 @@ fn an_animation_over_the_limits_is_its_first_frame() {
     let large = decode_image(&gif(4_100, 4_100, 4)).unwrap();
     assert_eq!((large.frames.len(), large.truncated), (1, true));
     assert_eq!((large.width, large.height), (4_100, 4_100));
+}
+
+#[test]
+fn a_gif_frame_larger_than_the_limits_is_not_decoded() {
+    let small = gif_frame(0, 1, 0, ONE_RED);
+    let mut huge = small.clone();
+    // 11 500 x 11 500 pixels on a canvas of one.
+    huge[13..17].copy_from_slice(&[0xec, 0x2c, 0xec, 0x2c]);
+
+    let (result, largest) = decode_and_largest(&[gif_header(1, 1), huge.clone()].concat());
+    assert!(matches!(result, Err(MediaError::TooLarge)), "{result:?}");
+    assert!(largest < 1 << 20, "{largest}");
+
+    let later = [gif_header(1, 1), small.clone(), small, huge].concat();
+    let (result, largest) = decode_and_largest(&later);
+    let image = result.unwrap();
+    assert_eq!((image.frames.len(), image.truncated), (1, true));
+    assert!(largest < 1 << 20, "{largest}");
+}
+
+#[test]
+fn an_animation_past_its_deadline_is_its_first_frame() {
+    let bytes = gif(1, 1, 3);
+    let play = |deadline: Instant| {
+        let decoder = GifDecoder::new(Cursor::new(&bytes)).unwrap();
+        let image = animation("GIF", decoder.into_frames(), deadline).unwrap();
+        (image.frames.len(), image.truncated)
+    };
+    let now = Instant::now();
+    assert_eq!(play(now), (1, true));
+    assert_eq!(play(now + Duration::from_secs(3600)), (3, false));
 }
 
 #[test]

@@ -5,8 +5,6 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -53,16 +51,7 @@ impl Tools {
 
     fn find_in(path: &OsStr) -> Result<Self, MediaError> {
         let tool = |name: &'static str| {
-            path.as_bytes()
-                .split(|&b| b == b':')
-                .map(|dir| Path::new(OsStr::from_bytes(dir)))
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join(name))
-                .find(|file| {
-                    file.metadata()
-                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                })
-                .ok_or(MediaError::ToolMissing(name))
+            vr_core::find_program(name, path).ok_or(MediaError::ToolMissing(name))
         };
         Ok(Self {
             ffmpeg: tool("ffmpeg")?,
@@ -365,6 +354,8 @@ impl Drop for Turn<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     const PROBE: &str = "-v error -protocol_whitelist fd -format_whitelist mov,matroska,avi \

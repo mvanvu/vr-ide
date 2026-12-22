@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::codecs::bmp::BmpDecoder;
 use image::codecs::gif::GifDecoder;
@@ -17,7 +17,10 @@ use image::{
     AnimationDecoder, DynamicImage, Frames, ImageDecoder, ImageError, ImageFormat, Limits,
 };
 
+use crate::launch::RUN_TIME;
 use crate::{Frame, Image, MediaError};
+
+mod container;
 
 /// The largest picture file worth reading.
 pub const MAX_IMAGE_FILE: u64 = 64 << 20;
@@ -50,36 +53,52 @@ fn decode(bytes: &[u8]) -> Result<Image, MediaError> {
     check_claimed_size(format, bytes)?;
     let input = Cursor::new(bytes);
     match format {
-        // Its limits must be there from the start: a later `set_limits` does not reach the
-        // decoder inside.
-        ImageFormat::Png => still("PNG", PngDecoder::with_limits(input, limits())),
-        ImageFormat::Jpeg => still("JPEG", JpegDecoder::new(input)),
+        ImageFormat::Png => png("PNG", bytes),
+        ImageFormat::Jpeg => {
+            let input = Cursor::new(container::jpeg_picture(bytes));
+            still("JPEG", JpegDecoder::new(input))
+        }
         ImageFormat::Bmp => still("BMP", BmpDecoder::new(input)),
-        ImageFormat::Ico => still("ICO", IcoDecoder::new(input)),
+        ImageFormat::Ico => match container::shown_icon(bytes) {
+            // `IcoDecoder` would decode this one without any limit.
+            Some(icon) if icon.starts_with(container::PNG_SIGNATURE) => png("ICO", icon),
+            _ => still("ICO", IcoDecoder::new(input)),
+        },
         ImageFormat::Gif => {
             let mut decoder = GifDecoder::new(input).map_err(reason)?;
             check_output(&decoder)?;
-            decoder.set_limits(limits()).map_err(reason)?;
-            animation("GIF", decoder.into_frames())
+            // The canvas is taken from this first; the rest is for one frame, which may claim to
+            // be larger than the canvas.
+            let limits = limits(decoder.total_bytes() + MAX_BYTES);
+            decoder.set_limits(limits).map_err(reason)?;
+            animation("GIF", decoder.into_frames(), Instant::now() + RUN_TIME)
         }
         ImageFormat::WebP => {
             let decoder = WebPDecoder::new(input).map_err(reason)?;
             if decoder.has_animation() {
                 check_output(&decoder)?;
-                animation("WebP", decoder.into_frames())
+                animation("WebP", decoder.into_frames(), Instant::now() + RUN_TIME)
             } else {
-                still("WebP", Ok(decoder))
+                let turn = container::webp_exif(bytes).and_then(Orientation::from_exif_chunk);
+                turned("WebP", decoder, turn)
             }
         }
         _ => Err(MediaError::Unsupported),
     }
 }
 
-fn limits() -> Limits {
+fn png(format: &'static str, bytes: &[u8]) -> Result<Image, MediaError> {
+    let input = Cursor::new(container::png_picture(bytes));
+    // Its limits must be there from the start: a later `set_limits` does not reach the decoder
+    // inside.
+    still(format, PngDecoder::with_limits(input, limits(MAX_ALLOC)))
+}
+
+fn limits(max_alloc: u64) -> Limits {
     let mut limits = Limits::no_limits();
     limits.max_image_width = Some(MAX_SIDE as u32);
     limits.max_image_height = Some(MAX_SIDE as u32);
-    limits.max_alloc = Some(MAX_ALLOC);
+    limits.max_alloc = Some(max_alloc);
     limits
 }
 
@@ -116,10 +135,18 @@ fn still(
     decoder: Result<impl ImageDecoder, ImageError>,
 ) -> Result<Image, MediaError> {
     let mut decoder = decoder.map_err(reason)?;
+    let turn = decoder.orientation().ok();
+    turned(format, decoder, turn)
+}
+
+fn turned(
+    format: &'static str,
+    decoder: impl ImageDecoder,
+    turn: Option<Orientation>,
+) -> Result<Image, MediaError> {
     check_output(&decoder)?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut picture = DynamicImage::from_decoder(decoder).map_err(reason)?;
-    picture.apply_orientation(orientation);
+    picture.apply_orientation(turn.unwrap_or(Orientation::NoTransforms));
     let frame = frame(picture.into_rgba8(), Duration::ZERO);
     Ok(Image {
         format,
@@ -131,23 +158,32 @@ fn still(
 }
 
 /// The decoders hand out fully composed frames. A file that breaks off after its first frame
-/// plays the frames it has.
-fn animation(format: &'static str, source: Frames<'_>) -> Result<Image, MediaError> {
+/// plays the frames it has; one that goes over a limit or the deadline is its first frame.
+fn animation(
+    format: &'static str,
+    source: Frames<'_>,
+    deadline: Instant,
+) -> Result<Image, MediaError> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut bytes = 0;
     let mut truncated = false;
     for next in source {
         let next = match next {
-            Ok(next) => next,
+            Ok(next) => Some(next),
             Err(e) if frames.is_empty() => return Err(reason(e)),
+            Err(ImageError::Limits(_)) => None,
             Err(_) => break,
         };
-        bytes += next.buffer().len() as u64;
-        if frames.len() == MAX_FRAMES || bytes > MAX_BYTES {
+        let next = next.filter(|next| {
+            bytes += next.buffer().len() as u64;
+            let in_time = frames.is_empty() || Instant::now() < deadline;
+            in_time && frames.len() < MAX_FRAMES && bytes <= MAX_BYTES
+        });
+        let Some(next) = next else {
             truncated = true;
             frames.truncate(1);
             break;
-        }
+        };
         let delay = Duration::from(next.delay());
         let delay = if delay < SHORTEST_DELAY {
             DEFAULT_DELAY
@@ -178,6 +214,9 @@ fn frame(pixels: image::RgbaImage, delay: Duration) -> Frame {
 
 /// Refuses the sizes a header claims before any decoder sees the file.
 pub(crate) fn check_claimed_size(format: ImageFormat, bytes: &[u8]) -> Result<(), MediaError> {
+    if format == ImageFormat::WebP {
+        return container::check_webp(bytes);
+    }
     match claimed_size(format, bytes) {
         Some((width, height)) => check_size(width, height),
         // The header is cut short or odd, or the format has no fixed place for the size: the
@@ -196,21 +235,6 @@ fn claimed_size(format: ImageFormat, bytes: &[u8]) -> Option<(u64, u64)> {
         }
         ImageFormat::Gif => Some((two(6)?.into(), two(8)?.into())),
         ImageFormat::Bmp => dib_size(bytes.get(14..)?),
-        ImageFormat::WebP => match bytes.get(12..16)? {
-            b"VP8X" => {
-                let side = |at: usize| Some(u64::from(four(at)? & 0xff_ffff) + 1);
-                Some((side(24)?, u64::from(four(26)? >> 8) + 1))
-            }
-            b"VP8L" => {
-                let sides = four(21)?;
-                Some((
-                    u64::from(sides & 0x3fff) + 1,
-                    u64::from((sides >> 14) & 0x3fff) + 1,
-                ))
-            }
-            b"VP8 " => Some((u64::from(two(26)? & 0x3fff), u64::from(two(28)? & 0x3fff))),
-            _ => None,
-        },
         ImageFormat::Ico => (0..usize::from(two(4)?))
             .filter_map(|n| {
                 let entry = bytes.get(four(6 + n * 16 + 12)? as usize..)?;
