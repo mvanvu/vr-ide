@@ -424,9 +424,12 @@ mod tests {
         let mut app = test_app(dir.path()).0;
         for lang in [Lang::En, Lang::Vi] {
             app.settings.language = lang;
-            for key in ["media.not_connected", "media.outside", "media.play"] {
+            for text in [
+                app.t("media.not_connected"),
+                app.t("media.outside"),
+                app.t("media.play"),
+            ] {
                 for w in [80, 60, 40] {
-                    let text = app.t(key);
                     let (screen, used) = put(w, 9, text);
                     assert_eq!(words(&screen), words(&[text.to_string()]), "{screen:?}");
                     let drawn: Vec<usize> =
