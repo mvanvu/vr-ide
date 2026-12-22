@@ -539,6 +539,7 @@ fn reconnect_starts_nothing_when_the_window_closes_before_the_answer() {
     assert_eq!(log.lock().unwrap().master_checks, 0);
     assert_eq!(w.remote.state(), LinkState::Closed);
 }
+
 #[test]
 fn reconnect_into_another_install_refuses_and_sends_nothing() {
     let w = Window::new();

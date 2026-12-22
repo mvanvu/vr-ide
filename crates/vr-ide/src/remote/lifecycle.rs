@@ -1,9 +1,10 @@
 //! The life of each SSH place after its connect (plan ssh-ws §2): its link's events become
 //! notices named by that place's target and file re-checks of that place. A drop shows the place
 //! offline in its section and asks once, Reconnect / Not now: nothing connects before the user
-//! says so, here or with Retry. The status row segment shows the active place's link state. The close of one place (its section's x) asks once when something of it
-//! is still open, then ends only that place: its editors and terminals, its supervisor, its
-//! helper and, when vr-ide owns it, its ssh master.
+//! says so, here or with Retry. The status row segment shows the active place's link state. The
+//! close of one place (its section's x) asks once when something of it is still open, then ends
+//! only that place: its editors and terminals, its supervisor, its helper and, when vr-ide owns
+//! it, its ssh master.
 //!
 //! Everything the user reads about a server here names it by the target the one validator
 //! accepted at the connect (SEC-R10, SEC-R21, SEC-S8), never by what the helper or a remote
@@ -201,6 +202,8 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
         RemoteEvent::Reconnected if link_state(app, id) == Some(LinkState::Stalled) => {}
         RemoteEvent::Reconnected => {
             set_down(app, id, false);
+            // The drop and this may come in one pass: nothing is left to ask about.
+            set_ask(app, id, false);
             let text = app.tf("rlife.reconnected", &[("target", &target)]);
             say(app, id, NoticeLevel::Info, text);
             // The place is live in its section again.
@@ -378,8 +381,8 @@ pub fn kept_notice(app: &App, place: PlaceId, name: &str, deleted: bool) -> Stri
 
 // ---- the question after a drop ----------------------------------------------------------------
 
-/// The question opens once nothing was typed or clicked for this long, so keys meant for the
-/// text or a terminal never reach it.
+/// The question opens once nothing was typed or clicked and no mouse button was held for this
+/// long, so neither a key meant for the text or a terminal nor the release of a drag reaches it.
 const QUIET: Duration = Duration::from_secs(1);
 
 /// The places whose question about a drop is still to be asked.
@@ -389,9 +392,10 @@ fn asking(app: &App) -> impl Iterator<Item = (PlaceId, &Life)> {
         .filter(|(_, life)| life.ask)
 }
 
-/// Whether a question about a drop opens soon: the event loop then looks again at once.
+/// Whether a question about a drop opens soon: the event loop then looks again at once. Not
+/// while a button is held: a release the window never got must not keep the loop fast.
 pub(crate) fn question_due(app: &App) -> bool {
-    !app.modal_open() && asking(app).next().is_some()
+    !app.modal_open() && app.mouse_held.is_none() && asking(app).next().is_some()
 }
 
 fn link_state(app: &App, id: PlaceId) -> Option<LinkState> {
@@ -423,10 +427,10 @@ fn close_stale_question(app: &mut App) {
 }
 
 /// Asks about the first dropped place not asked about yet, one question at a time: never over
-/// another dialog, form, menu or palette, and never while the user types.
+/// another dialog, form, menu or palette, and never while the user types or drags.
 fn ask_reconnect(app: &mut App, now: Instant) {
     close_stale_question(app);
-    if app.remote_ui.input_seen.0 != app.input_count {
+    if app.remote_ui.input_seen.0 != app.input_count || app.mouse_held.is_some() {
         app.remote_ui.input_seen = (app.input_count, Some(now));
     }
     let due: Vec<PlaceId> = asking(app).map(|(id, _)| id).collect();
@@ -468,18 +472,12 @@ pub(crate) fn hold_question(app: &mut App) {
     }
 }
 
-/// Reconnect chosen for place `id`: the same as its Retry. Nothing starts when the place went
-/// away or came up while the question was open.
+/// Reconnect chosen for place `id`: the cycle of its own link, to the server that dropped, also
+/// when its saved connection was edited meanwhile (the row's Retry would leave that server).
+/// Nothing starts when the place went away or came up while the question was open.
 pub fn answer_reconnect(app: &mut App, id: PlaceId) {
-    use crate::ssh_conn::model::SshAction;
-    use crate::ssh_conn::{actions, registry};
-    if !waits(app, id) {
-        return;
-    }
-    let conn = app.places.ssh(id).and_then(|s| s.conn);
-    match conn.filter(|&c| registry::kept_place(app, c) == Some(id)) {
-        Some(conn) => actions::run(app, SshAction::Retry, conn),
-        None => retry_place(app, id),
+    if waits(app, id) {
+        retry_place(app, id);
     }
 }
 
@@ -524,13 +522,9 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
     );
 }
 
-/// SSH place `id` is retried (plan ssh-ws §2 Drop: Enter on its header, or the Retry action),
-/// decided by code: one reconnect cycle of its own link after a drop, after the tries ran out or
-/// after a launch failed, while that link can take one; no question follows. Another server or folder keeps its question
-/// ([`ask_not_same`]); a link that ended for good (a protocol break, another helper version, no
-/// supervisor to retry) says why again; a link that is
-/// up or already trying says so; a place not in the window, without a connection or with a
-/// closed link, says it is not connected. Nothing here starts a new connect.
+/// Retry of SSH place `id` (Enter on its header, the row, Reconnect in the question): one cycle of
+/// its own link while that link can take one; every other state says why not, and another server
+/// or folder keeps its question ([`ask_not_same`]). Nothing here starts a new connect.
 pub fn retry_place(app: &mut App, id: PlaceId) {
     let target = host(app, id);
     let a: [(&str, &dyn std::fmt::Display); 1] = [("target", &target)];

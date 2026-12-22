@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{Terminal, backend::TestBackend};
 use vr_core::motion;
 use vr_remote::error::ConnectError;
@@ -425,8 +427,15 @@ fn lagging_tab(app: &mut App, id: PlaceId) {
     );
 }
 
-/// Puts a reconnect supervisor that never gets the link back on place `id`, kills its helper
-/// and waits for the give-up: the place is kept, its link is down.
+/// The question about the drop of place `id` comes and the user chooses Reconnect.
+fn agree(app: &mut App, id: PlaceId) {
+    settle(app, "the question", |a| asked(a) == Some(id));
+    assert_eq!(link_state(app, id), Some(LinkState::Stalled));
+    answer(app, 0);
+}
+
+/// Puts a reconnect supervisor that never gets the link back on place `id`, kills its helper,
+/// agrees to the reconnect and waits for the give-up: the place is kept, its link is down.
 fn drop_link_for_good(app: &mut App, id: PlaceId, handle: &ServerHandle) {
     {
         let SshState::Live(live) = &mut app.places.ssh_mut(id).unwrap().state else {
@@ -437,6 +446,7 @@ fn drop_link_for_good(app: &mut App, id: PlaceId, handle: &ServerHandle) {
         live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
     }
     handle.kill();
+    agree(app, id);
     settle(app, "the give-up", |a| {
         matches!(link_state(a, id), Some(LinkState::Failed(_)))
     });
@@ -492,6 +502,7 @@ fn remote_lifecycle_a_given_up_place_shows_disconnected_and_retries() {
         live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
     }
     fx.handle.kill();
+    agree(&mut app, fx.place);
     let reason = app.tf(
         "rlife.why_gave_up",
         &[("n", &vr_remote::supervisor::MAX_TRIES)],
@@ -524,6 +535,14 @@ fn remote_lifecycle_busy_counts_place_jobs() {
     app.run_command("file.open", CmdArgs::Path(fx.local.join("a.txt")));
     assert!(crate::place_jobs::pending(&app) > 0);
     assert!(crate::remote::busy(&app), "a server call is out");
+    let dialog = ConfirmDialog::new("t", "m", &["OK"]);
+    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::QuitTerminals);
+    assert!(
+        !crate::remote::busy(&app),
+        "the answer waits for the dialog"
+    );
+    app.dialog = None;
+    assert!(crate::remote::busy(&app));
     fx.handle.heal();
     settle(&mut app, "the open", |a| crate::place_jobs::pending(a) == 0);
     assert!(!crate::remote::busy(&app));
@@ -911,6 +930,7 @@ fn drop_shows_only_in_own_tabs() {
     supervise(&mut w.app, a, Hold { first: false });
     w.app.notices.clear();
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     let lost = w.app.tf("rlife.lost", &[("target", &"bob@h")]);
     run_until(&mut w.app, "bob@h's drop", |app| {
         link_state(app, a) == Some(LinkState::Reconnecting { n: 1 }) && notices(app).contains(&lost)
@@ -935,11 +955,9 @@ fn drop_shows_only_in_own_tabs() {
         "SSH: bob@h — disconnected, reconnecting (1/3)"
     );
     assert_eq!(seg.tone, Tone::Warning);
-    for id in [a, b] {
-        assert!(
-            w.app.explorer.section(id).is_some_and(|s| s.live),
-            "a drop is not a close"
-        );
+    for (id, live) in [(a, false), (b, true)] {
+        let section = w.app.explorer.section(id).expect("a drop is not a close");
+        assert_eq!(section.live, live, "offline until the link is back");
     }
 }
 
@@ -955,6 +973,7 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     let old = remote_of(&w.app, a);
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     run_until(&mut w.app, "bob@h's second try waiting", |app| {
         link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
     });
@@ -1015,6 +1034,7 @@ fn a_failed_place_is_filled_by_the_next_connect_of_its_target() {
             for h in w.fake.handles.lock().unwrap().iter() {
                 h.kill();
             }
+            agree(&mut w.app, id);
         },
         LinkState::Failed(FailReason::GaveUp),
     );
@@ -1259,6 +1279,7 @@ fn a_hung_master_and_supervisor_do_not_hold_the_close() {
         }
     }));
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     wait_until("the supervisor to hang on the master", || {
         entered.load(Ordering::Relaxed)
     });
@@ -1318,6 +1339,7 @@ fn closing_a_place_ends_a_handover_to_its_target() {
     let a = connect_place(&mut w, "bob@h");
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     run_until(&mut w.app, "bob@h's second try waiting", |app| {
         link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
     });
@@ -1467,6 +1489,40 @@ fn a_link_that_dropped_before_the_window_listened_is_asked_about() {
     assert_eq!(tries.load(Ordering::SeqCst), 0);
 }
 
+/// A drop and the reconnect after it reach a busy window in one pass: it says the link is back.
+#[test]
+fn a_drop_seen_together_with_its_reconnect_leaves_nothing_to_ask() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    count_tries(&mut app, fx.place);
+    let stalled = RemoteEvent::StateChanged(LinkState::Stalled);
+    lifecycle::apply(&mut app, fx.place, stalled);
+    lifecycle::apply(&mut app, fx.place, RemoteEvent::Reconnected);
+    passes(&mut app);
+    let back = app.tf("rlife.reconnected", &[("target", &TARGET)]);
+    let lost = app.tf("rlife.lost", &[("target", &TARGET)]);
+    let said = notices(&app);
+    assert!(said.contains(&back) && !said.contains(&lost), "{said}");
+    assert!(app.dialog.is_none());
+}
+
+/// A link that drops again while its reconnect ends is asked about again: the end of that
+/// reconnect does not hide the new drop.
+#[test]
+fn a_drop_during_the_reconnect_is_asked_about_again() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    answer(&mut app, 1);
+    let stalled = RemoteEvent::StateChanged(LinkState::Stalled);
+    lifecycle::apply(&mut app, fx.place, stalled);
+    lifecycle::apply(&mut app, fx.place, RemoteEvent::Reconnected);
+    settle(&mut app, "the second question", |a| {
+        asked(a) == Some(fx.place)
+    });
+    let back = app.tf("rlife.reconnected", &[("target", &TARGET)]);
+    assert!(!notices(&app).contains(&back), "{}", notices(&app));
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn two_dropped_places_are_asked_about_one_after_the_other() {
     let mut w = Tied(world(true));
@@ -1574,6 +1630,74 @@ fn keys_typed_for_the_text_never_answer_the_question() {
     assert!(app.dialog.is_none());
     passes(&mut app);
     assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
+/// The question never opens while a mouse button is held: the release belongs to the drag, which
+/// copies with it. It opens once the button was up for the pause; a release that never reached
+/// the window counts with the next motion without a button or with the loss of the focus.
+#[test]
+fn the_question_waits_for_the_end_of_a_mouse_drag() {
+    let left = MouseButton::Left;
+    for end in ["release", "motion", "off the window", "focus lost"] {
+        let (app, fx) = window(&[("a.txt", "some text\n")]);
+        let mut app = TiedApp(app);
+        open(&mut app, &fx.local.join("a.txt"));
+        status_row(&mut app, 100);
+        count_tries(&mut app, fx.place);
+        fx.handle.kill();
+        wait_until("the drop", || {
+            link_state(&app, fx.place) == Some(LinkState::Stalled)
+        });
+        let area = app.layout.editor;
+        let t0 = Instant::now();
+        let after = |ms| t0 + Duration::from_millis(ms);
+        let mouse = |app: &mut App, kind, (column, row), at| {
+            let modifiers = KeyModifiers::NONE;
+            let ev = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            };
+            app.handle_mouse_at(ev, at);
+        };
+        let at = (area.x + 8, area.y);
+        mouse(&mut app, MouseEventKind::Down(left), at, t0);
+        crate::remote::tick(&mut app, t0);
+        let to = (at.0 + 3, at.1);
+        mouse(&mut app, MouseEventKind::Drag(left), to, after(500));
+        crate::remote::tick(&mut app, after(500));
+        crate::remote::tick(&mut app, after(5000));
+        assert!(app.dialog.is_none(), "{end}: the button is held");
+        assert!(!crate::remote::busy(&app), "{end}: no fast polling");
+        assert!(app.dragging);
+        let off = crate::divider::OFF_WINDOW;
+        match end {
+            "release" => {
+                mouse(&mut app, MouseEventKind::Up(left), to, after(5000));
+                assert!(!app.dragging, "the drag got its release");
+            }
+            "motion" => mouse(&mut app, MouseEventKind::Moved, at, after(5000)),
+            "off the window" => {
+                mouse(&mut app, MouseEventKind::Moved, (off, off), after(5000));
+            }
+            _ => {
+                crate::event_loop::step(
+                    &mut Terminal::new(TestBackend::new(100, 24)).unwrap(),
+                    &mut crate::frontend::tests::FakeFrontend::default(),
+                    &mut Default::default(),
+                    &mut app,
+                    [Event::FocusLost],
+                    after(5000),
+                )
+                .unwrap();
+            }
+        }
+        crate::remote::tick(&mut app, after(5900));
+        assert!(app.dialog.is_none(), "{end}: right after the release");
+        crate::remote::tick(&mut app, after(6100));
+        assert_eq!(asked(&app), Some(fx.place), "{end}");
+    }
 }
 
 #[test]

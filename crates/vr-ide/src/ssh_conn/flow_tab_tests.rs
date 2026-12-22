@@ -772,6 +772,41 @@ fn closing_tabs_keeps_the_connection_and_the_last_says_so() {
     assert_eq!(w.tabs().len(), 1, "New Terminal still works");
 }
 
+/// AC-8: closing the only SSH tab ends its shell and keeps the connection; opening again starts a
+/// new shell over the same master and helper, with no second login.
+#[test]
+fn a_closed_tab_ends_its_shell_and_opening_again_reuses_the_connection() {
+    let mut w = World::new();
+    let place = w.connect();
+    let once = |w: &World| {
+        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "one connect");
+        assert_eq!(w.rig.spawns.load(Ordering::SeqCst), 1, "one master");
+        assert_eq!(w.rig.attempts.lock().unwrap().len(), 1, "one login");
+        assert_eq!(w.rig.helpers.lock().unwrap().len(), 1, "one helper");
+        assert_eq!(w.masters_ended(), 0);
+        assert_eq!(w.state(), Some(ConnState::Connected { place }));
+    };
+    let alive = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
+    w.line("echo A-$((3*3))");
+    w.wait_screen("A-9");
+    let first = w.shown().pid().expect("the first shell");
+    assert!(alive(first));
+
+    w.ctrl('w');
+    assert!(w.tabs().is_empty());
+    w.until("the closed tab's shell to end", |_| !alive(first));
+    once(&w);
+
+    w.menu(SshAction::NewTerminal);
+    assert_eq!(w.tabs().len(), 1);
+    w.line("echo B-$((4*4))");
+    w.wait_screen("B-16");
+    let second = w.shown().pid().expect("the second shell");
+    assert_ne!(second, first);
+    assert!(alive(second) && !alive(first));
+    once(&w);
+}
+
 // ---- F11 Disconnect ----
 
 /// F11 / AC-9 / SEC-S2-21: with nothing unsaved and no program running, Disconnect asks nothing:
@@ -869,30 +904,7 @@ fn remove_and_a_disconnect_after_a_give_up_close_every_tab() {
     let mut w = World::new();
     let place = w.connect();
     w.menu(SshAction::NewTerminal);
-    {
-        let ws = w.app.places.ssh_mut(place).unwrap();
-        let crate::places::SshState::Live(live) = &mut ws.state else {
-            panic!("live");
-        };
-        // The connect's supervisor ends first: only the one below writes the link state after
-        // the drop.
-        if let Some(old) = live.life.as_mut().and_then(|l| l.take_supervisor()) {
-            old.stop();
-        }
-        let fs = RemoteFs::new(live.remote.clone());
-        let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
-        live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
-    }
-    w.rig.helpers.lock().unwrap()[0].1.kill();
-    w.until("offline", |w| {
-        matches!(
-            w.state(),
-            Some(ConnState::Failed {
-                fail: Fail::Offline,
-                ..
-            })
-        )
-    });
+    w.drop_link_for_good(place);
     assert_eq!(w.tabs().len(), 2, "the tabs stay");
     w.until("the tabs show the loss", |w| {
         (w.app.terminal.editor.iter()).all(|t| t.status() == TermStatus::ConnectionLost)
@@ -1049,8 +1061,8 @@ fn a_disconnect_after_the_drop_asks_nothing_about_a_tab_whose_end_is_not_seen_ye
 }
 
 impl World {
-    /// Puts a reconnect supervisor that never gets the link back on `place`, kills the helper
-    /// and waits for the row's `Failed { Offline }`: the place is kept, its link is down.
+    /// Puts a reconnect supervisor that never gets the link back on `place`, kills the helper,
+    /// chooses Reconnect and waits for the give-up: the place is kept, its row is offline.
     fn drop_link_for_good(&mut self, place: PlaceId) {
         {
             let ws = self.app.places.ssh_mut(place).unwrap();
@@ -1067,14 +1079,25 @@ impl World {
             live.life = Some(crate::remote::lifecycle::life_with(&live.remote, Some(sup)));
         }
         self.rig.helpers.lock().unwrap()[0].1.kill();
-        self.until("offline", |w| {
+        self.until("the question", |w| {
             matches!(
-                w.state(),
-                Some(ConnState::Failed {
-                    fail: Fail::Offline,
-                    ..
-                })
+                w.app.dialog.as_ref().map(|d| &d.action),
+                Some(DialogAction::Reconnect(id)) if *id == place
             )
         });
+        self.choose(0);
+        self.until("the give-up", |w| {
+            let gave_up = LinkState::Failed(FailReason::GaveUp);
+            let link = crate::remote::remote_of(&w.app, place).map(Remote::state);
+            link == Some(gave_up)
+        });
+        self.pass();
+        assert!(matches!(
+            self.state(),
+            Some(ConnState::Failed {
+                fail: Fail::Offline,
+                ..
+            })
+        ));
     }
 }

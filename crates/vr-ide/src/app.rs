@@ -228,6 +228,9 @@ pub struct App {
     pub popups: Vec<ratatui::layout::Rect>,
     /// Mouse drag in the editor extends the selection.
     pub(crate) dragging: bool,
+    /// The mouse button held now, as far as its events tell. A release may never reach the window:
+    /// a motion without a button and the loss of the focus end it too.
+    pub(crate) mouse_held: Option<MouseButton>,
     /// The divider under the pointer while no button is held ([`crate::divider`]).
     pub(crate) divider_hover: Option<crate::divider::Divider>,
     /// When the hover began, and whether it rested long enough to light up.
@@ -428,6 +431,7 @@ impl App {
             cards: Vec::new(),
             popups: Vec::new(),
             dragging: false,
+            mouse_held: None,
             divider_hover: None,
             divider_since: None,
             divider_lit: false,
@@ -1948,6 +1952,11 @@ impl App {
 
     /// `handle_mouse` with an injectable clock (double click timing).
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        match ev.kind {
+            MouseEventKind::Down(b) | MouseEventKind::Drag(b) => self.mouse_held = Some(b),
+            MouseEventKind::Up(_) | MouseEventKind::Moved => self.mouse_held = None,
+            _ => {}
+        }
         if ev.column == crate::divider::OFF_WINDOW && ev.row == crate::divider::OFF_WINDOW {
             self.clear_divider_hover();
             return;

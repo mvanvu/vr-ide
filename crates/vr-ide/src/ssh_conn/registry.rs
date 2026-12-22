@@ -1650,8 +1650,9 @@ pub fn tick(app: &mut App, now: Instant) {
 /// after a login stop left behind takes it again when it is on the same target, see
 /// [`leave_old_place`]); the place records the connection's id, the
 /// registry keeps the masters, the link and the lock, and the place's supervisor reconnects it
-/// after a drop through a [`Restarter`] (with the options of its own connect). A refused place
-/// ends the supervisor, the helper and the master on a worker and shows the failure.
+/// after a drop, once the user agrees, through a [`Restarter`] (with the options of its own
+/// connect). A refused place ends the supervisor, the helper and the master on a worker and shows
+/// the failure.
 fn place(app: &mut App, up: Up) {
     let Up {
         id,

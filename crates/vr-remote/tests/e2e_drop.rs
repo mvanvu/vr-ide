@@ -451,6 +451,11 @@ fn e2e_drop_cut_after_the_rename_is_replayed_once_inode_unchanged() {
     assert_eq!(w.place.lost_saves(), 1);
 
     let sup = Supervisor::start(w.place.clone(), Box::new(w.h.connector()), Box::new(NoWait));
+    common::until(&events, T, |e| {
+        *e == RemoteEvent::StateChanged(LinkState::Stalled)
+    });
+    // The user's yes to the reconnect.
+    sup.retry();
     let got = common::until(&events, T, |e| *e == RemoteEvent::Reconnected);
     assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
     assert_eq!(w.place.lost_saves(), 0, "replayed");

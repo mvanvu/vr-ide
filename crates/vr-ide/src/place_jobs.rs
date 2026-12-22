@@ -321,12 +321,12 @@ where
 }
 
 /// Applies the answers of jobs that came in and starts the queued jobs whose turn it is (event
-/// loop, through `App::tick`; never waits for a worker). Held while a dialog, the palette or the
-/// folder picker is open. A job waits for every earlier job that shares one of its files.
+/// loop, through `App::tick`; never waits for a worker). They wait while [`held`]; a job also
+/// waits for every earlier job that shares one of its files.
 pub fn drain(app: &mut App) {
     let mut at = 0;
     while at < app.place_jobs.list.len() {
-        let busy = app.dialog.is_some() || app.palette.is_some() || app.folder_picker.is_some();
+        let held = held(app);
         let jobs = &mut app.place_jobs.list;
         let (earlier, rest) = jobs.split_at_mut(at);
         let job = &mut rest[0];
@@ -339,7 +339,7 @@ pub fn drain(app: &mut App) {
             }
         };
         match ready {
-            Ok(true) if !busy => {
+            Ok(true) if !held => {
                 let job = app.place_jobs.list.remove(at);
                 forget_notice(app, &job.notice);
                 let len = app.place_jobs.list.len();
@@ -370,6 +370,11 @@ pub fn drain(app: &mut App) {
             }
         }
     }
+}
+
+/// An open dialog, palette or folder picker holds the answers of place jobs back.
+pub fn held(app: &App) -> bool {
+    app.dialog.is_some() || app.palette.is_some() || app.folder_picker.is_some()
 }
 
 /// Place jobs whose answer has not been applied yet (queued ones included).

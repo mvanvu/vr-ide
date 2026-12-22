@@ -536,6 +536,8 @@ fn remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_resta
         }),
         Box::new(NoWait),
     );
+    // The user's yes to the reconnect.
+    sup.retry();
     wait_until("reconnected", || s.remote.state() == LinkState::Connected);
     key(&mut app, KeyCode::Enter);
     assert!(tab(&app).running(), "{}", notices(&app));
