@@ -115,6 +115,13 @@ impl Canvas {
         }
     }
 
+    /// The pixels of `rect`, row-major; `rect` must lie inside the canvas.
+    pub(crate) fn copy_of(&self, rect: PixelRect) -> Vec<u32> {
+        (rect.y..rect.bottom())
+            .flat_map(|y| (rect.x..rect.right()).map(move |x| self.pixel(x, y)))
+            .collect()
+    }
+
     pub(crate) fn fill(&mut self, color: Rgb) {
         self.pixels.fill(color);
     }

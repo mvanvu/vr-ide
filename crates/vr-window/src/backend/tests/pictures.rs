@@ -485,6 +485,130 @@ fn a_picture_stays_through_resize_scale_palette_and_clear() {
 }
 
 #[test]
+fn a_resize_to_another_grid_repaints_a_picture_over_blank_cells() {
+    let picture = placed(ramp(40, 40), AREA);
+    let mut b = backend(400, 200);
+    b.set_pictures(vec![picture.clone()]);
+    b.resize(500, 260, 1.0).unwrap();
+    let mut want = backend(500, 260);
+    want.set_pictures(vec![picture]);
+    assert_same(&b, want.canvas(), "resized, nothing redrawn");
+}
+
+#[test]
+fn a_placed_picture_is_scaled_once_however_often_it_is_painted() {
+    let passes = || crate::scale::PASSES.with(std::cell::Cell::get);
+    let mut b = text();
+    let picture = filling(&b, ramp(200, 150));
+    let start = passes();
+    b.set_pictures(vec![picture.clone()]);
+    assert_eq!(passes() - start, 1);
+
+    b.clear().unwrap();
+    b.resize(500, 260, 1.0).unwrap();
+    fill_text(&mut b);
+    b.set_cards(two_cards().cards, card_style());
+    b.set_popups(vec![POPUP]);
+    b.set_popups(Vec::new());
+    b.set_palette(palette());
+    b.set_pictures(vec![picture.clone()]);
+    // Another place, order or checker shows the same scaled pixels.
+    let moved = PlacedPicture {
+        area: Rect::new(3, 2, AREA.width, AREA.height),
+        checker: None,
+        ..picture.clone()
+    };
+    let other = placed(solid(1, 1, [255, 0, 0, 255]), AREA);
+    b.set_pictures(vec![other, moved.clone()]);
+    // A smaller part of it is there already.
+    b.resize(60, 60, 1.0).unwrap();
+    b.resize(500, 260, 1.0).unwrap();
+    assert_eq!(passes() - start, 1, "the same picture at the same size");
+    let mut want = backend(500, 260);
+    want.set_cards(two_cards().cards, card_style());
+    want.set_pictures(vec![
+        placed(solid(1, 1, [255, 0, 0, 255]), AREA),
+        moved.clone(),
+    ]);
+    assert_same(&b, want.canvas(), "painted from the kept pixels");
+
+    let start = passes();
+    let larger = PlacedPicture {
+        size: (picture.size.0 + 1, picture.size.1),
+        ..picture.clone()
+    };
+    b.set_pictures(vec![larger]);
+    assert_eq!(passes() - start, 1, "a new size");
+    b.set_pictures(vec![filling(&b, ramp(200, 150))]);
+    assert_eq!(passes() - start, 2, "a new picture");
+}
+
+#[test]
+fn the_kept_pixels_are_those_visible_at_any_size() {
+    let mut b = text();
+    let area = pixels_of(&b, AREA);
+    for size in [(area.width * 3, area.height * 3), (u32::MAX, u32::MAX)] {
+        let huge = PlacedPicture {
+            offset: (-40, -40),
+            size,
+            ..placed(ramp(20, 20), AREA)
+        };
+        b.set_pictures(vec![huge]);
+        let kept = b.pictures[0].scaled.as_ref().expect("scaled").rgba.len();
+        assert_eq!(kept as u32, area.width * area.height * 4);
+    }
+    // At its own size the picture itself is copied.
+    b.set_pictures(vec![placed(ramp(20, 20), AREA)]);
+    assert!(b.pictures[0].scaled.is_none());
+}
+
+#[test]
+fn a_card_border_over_a_picture_keeps_its_colour_next_to_the_cursor() {
+    let mut b = two_cards();
+    b.hide_cursor().unwrap();
+    let area = Rect::new(0, 0, 2, 5);
+    let r = pixels_of(&b, area);
+    let picture = PlacedPicture {
+        size: (r.width, r.height),
+        ..placed(ramp(11, 13), area)
+    };
+    step(&mut b, |b| b.set_pictures(vec![picture]));
+    let plain = b.canvas().clone();
+    // The left edge, and the bottom edge with its corner.
+    for at in [(0, 2), (0, 4), (1, 4)] {
+        let cell = b.layout().cell_rect(at.0, at.1, 1);
+        b.show_cursor().unwrap();
+        b.set_cursor_position(at).unwrap();
+        for shape in [
+            CursorShape::Block,
+            CursorShape::Bar,
+            CursorShape::Underline,
+            CursorShape::HollowBlock,
+        ] {
+            step(&mut b, |b| b.set_cursor_shape(shape));
+            let diff = changed(&plain, b.canvas());
+            assert!(!diff.is_empty(), "{shape:?} at {at:?} is drawn");
+            assert!(diff.iter().all(|&(x, y)| cell.contains(x, y)));
+            for x in cell.x..cell.right() {
+                let y = r.bottom() - 1;
+                if at.1 == 4 {
+                    let want = plain.pixel(x, y);
+                    assert_eq!(b.canvas().pixel(x, y), want, "{shape:?} at {at:?}, x {x}");
+                }
+            }
+            for y in cell.y..cell.bottom() {
+                if at.0 == 0 {
+                    let want = plain.pixel(r.x, y);
+                    assert_eq!(b.canvas().pixel(r.x, y), want, "{shape:?} at {at:?}, y {y}");
+                }
+            }
+        }
+        step(&mut b, |b| b.hide_cursor().unwrap());
+        assert_same(&b, &plain, "the cursor is gone");
+    }
+}
+
+#[test]
 fn a_wide_cell_half_under_a_picture_keeps_its_other_half() {
     let mut b = text();
     let wide = cell("中", Color::White, Color::Rgb(0x20, 0x20, 0x20));

@@ -11,6 +11,7 @@ pub mod icons;
 pub mod input;
 mod palette;
 mod picture;
+mod scale;
 
 pub use backend::{
     CursorShape, DIVIDER_H_HOT, DIVIDER_V_HOT, GridLayout, HOT_LINES, PixelBackend, Preedit,

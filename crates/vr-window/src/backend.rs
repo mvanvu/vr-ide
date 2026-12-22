@@ -17,7 +17,7 @@ use crate::canvas::{Canvas, PixelRect, blend};
 use crate::card::{BORDER_ALPHA, Card, CardStyle, Geometry, Part};
 use crate::font::{CellMetrics, FontConfig, FontError, FontSet, GlyphStyle};
 use crate::palette::{Palette, Rgb};
-use crate::picture::PlacedPicture;
+use crate::picture::{Layer, PlacedPicture};
 
 /// How the cursor is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,7 +137,7 @@ pub struct PixelBackend {
     /// Cells of popups drawn over the cards: no card part or picture is painted on them.
     popups: Vec<Rect>,
     /// Pictures over the cells, the last one on top.
-    pictures: Vec<PlacedPicture>,
+    pictures: Vec<Layer>,
 }
 
 impl PixelBackend {
@@ -514,6 +514,12 @@ impl PixelBackend {
         if rect.is_empty() {
             return;
         }
+        let shown = rect.intersect(&self.canvas.bounds());
+        // The cell without its cursor, for the card parts, which keep their colour under it.
+        let settled = cursor.filter(|_| !self.cards.is_empty()).map(|_| {
+            self.paint_layers(col, row, cell, None, pictures);
+            self.canvas.copy_of(shown)
+        });
         let m = self.layout.cell;
         let modifier = cell.modifier;
         let mut fg = self.palette.fg(cell.fg);
@@ -595,7 +601,7 @@ impl PixelBackend {
             Some(CursorShape::Block) | None => {}
         }
         // Last, so the cursor and the text decorations stay inside the card's border.
-        self.decorate(rect, cursor.map(|_| cell_bg));
+        self.decorate(shown, settled.as_deref());
         self.damage(row, rect);
     }
 
@@ -633,20 +639,29 @@ impl PixelBackend {
     /// card borders, gaps, the cursor and the IME preedit. Only the cells a changed picture
     /// covered or covers are repainted.
     pub fn set_pictures(&mut self, pictures: Vec<PlacedPicture>) {
-        let old = std::mem::replace(&mut self.pictures, pictures);
-        let new = &self.pictures;
-        let head = old.iter().zip(new).take_while(|(a, b)| a.same(b)).count();
+        let (old, new) = (&self.pictures, &pictures);
+        let same = |(a, b): &(&Layer, &PlacedPicture)| a.placed.same(b);
+        let head = old.iter().zip(new).take_while(same).count();
+        if head == old.len() && head == new.len() {
+            return;
+        }
         let tail = old[head..]
             .iter()
             .rev()
             .zip(new[head..].iter().rev())
-            .take_while(|(a, b)| a.same(b))
+            .take_while(same)
             .count();
         let cells = old[head..old.len() - tail]
             .iter()
+            .map(|layer| &layer.placed)
             .chain(&new[head..new.len() - tail])
             .flat_map(|p| p.cells(&self.layout).positions())
             .filter(|&at| self.shows_pictures(at))
+            .collect();
+        let mut old = std::mem::take(&mut self.pictures);
+        self.pictures = pictures
+            .into_iter()
+            .map(|placed| Layer::new(placed, &mut old))
             .collect();
         self.repaint_cells(cells);
     }
@@ -682,8 +697,8 @@ impl PixelBackend {
                 continue;
             }
             let clip = self.layout.cell_rect(col, row, 1);
-            for picture in &self.pictures {
-                picture.draw(&self.layout, clip, under, &mut self.canvas);
+            for layer in &mut self.pictures {
+                layer.draw(&self.layout, clip, under, &mut self.canvas);
             }
         }
     }
@@ -724,7 +739,8 @@ impl PixelBackend {
     }
 
     /// Paints the cards' corners, borders and the parts grown into gap cells, inside `clip`.
-    fn decorate(&mut self, clip: PixelRect, cursor_cell_bg: Option<Rgb>) {
+    /// `settled` holds the pixels of `clip` as they are without the cursor now painted there.
+    fn decorate(&mut self, clip: PixelRect, settled: Option<&[Rgb]>) {
         let Some(style) = self.card_style else {
             return;
         };
@@ -752,11 +768,14 @@ impl PixelBackend {
                     };
                     let color = match part {
                         Part::Inside => continue,
+                        _ if let Some(settled) = settled => {
+                            settled[((y - clip.y) * clip.width + (x - clip.x)) as usize]
+                        }
                         Part::Outside => style.window,
                         Part::Fill => self.card_cell_bg(&card, x, y),
                         Part::Border => {
                             let base = if g.cells.contains(x, y) {
-                                cursor_cell_bg.unwrap_or_else(|| self.canvas.pixel(x, y))
+                                self.canvas.pixel(x, y)
                             } else {
                                 self.card_cell_bg(&card, x, y)
                             };
