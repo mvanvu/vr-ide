@@ -1196,6 +1196,20 @@ impl WorkspaceFs for RemoteFs {
         Ok((bytes, seen_of(Some(&token))))
     }
 
+    fn read_media(
+        &self,
+        path: &Path,
+        max: u64,
+        allow_outside: bool,
+    ) -> Result<(Vec<u8>, Seen), DocError> {
+        if allow_outside {
+            self.allow_outside(path);
+        }
+        let allow = self.sh.outside_allowed(path);
+        let (bytes, token) = self.read_max(path, allow, max.min(MAX_FILE))?;
+        Ok((bytes, seen_of(Some(&token))))
+    }
+
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
         let path = doc.path.clone().ok_or(DocError::NoPath)?;
         let max = self.sh.meta(&path).map_or(u64::MAX, |m| m.max_highlight);

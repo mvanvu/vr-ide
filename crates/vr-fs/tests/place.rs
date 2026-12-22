@@ -364,6 +364,15 @@ mod place_fs {
             self.hit(p);
             Ok((b"remote\n".to_vec(), Seen::remote(vec![1])))
         }
+        fn read_media(
+            &self,
+            p: &Path,
+            _: u64,
+            allow_outside: bool,
+        ) -> Result<(Vec<u8>, Seen), DocError> {
+            self.hit(p);
+            Ok((vec![u8::from(allow_outside)], Seen::remote(vec![1])))
+        }
         fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
             self.hit(doc.path.as_deref().unwrap_or(Path::new("")));
             Ok(())
@@ -435,6 +444,7 @@ mod place_fs {
         unsupported_doc(fs.open_doc(foreign, 1 << 20, true));
         unsupported_doc(fs.seen(foreign));
         unsupported_doc(fs.read_bytes(foreign, 1 << 20));
+        unsupported_doc(fs.read_media(foreign, 1 << 20, true));
         unsupported_doc(fs.save_doc(doc, PlaceSave::Checked(foreign)));
         unsupported_doc(fs.save_doc(doc, PlaceSave::As(&foreign.join("new.txt"))));
         let seen = Seen::remote(vec![9]);
@@ -627,12 +637,24 @@ mod place_fs {
         );
         let doc = remote.open_doc(&s.join("c.txt"), 1 << 20, false).unwrap();
         assert_eq!(doc.path.as_deref(), Some(Path::new("/srv/w/c.txt")));
+        for allow in [false, true] {
+            let (bytes, _) = remote.read_media(&s.join("c.png"), 1 << 20, allow).unwrap();
+            assert_eq!(bytes, [u8::from(allow)], "the user's yes is passed on");
+        }
         let out = remote.delete(&[s.join("c.txt")]);
         assert_eq!(out[0].0, s.join("c.txt"));
         assert!(out[0].1.is_ok());
         assert_eq!(
             *spy.paths.lock().unwrap(),
-            ["/srv/w", "/srv/w/c.txt", "/srv/w/c.txt", "/srv/w/c.txt"].map(PathBuf::from)
+            [
+                "/srv/w",
+                "/srv/w/c.txt",
+                "/srv/w/c.txt",
+                "/srv/w/c.png",
+                "/srv/w/c.png",
+                "/srv/w/c.txt"
+            ]
+            .map(PathBuf::from)
         );
     }
 
@@ -651,6 +673,20 @@ mod place_fs {
             Err(DocError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
             other => panic!("a link at the path was read: {other:?}"),
         }
+    }
+
+    #[test]
+    fn local_read_media_follows_a_link_out_of_the_folder() {
+        let (_d, root) = local_tree();
+        let outside = tempfile::tempdir().unwrap();
+        let picture = outside.path().join("p.png");
+        fs::write(&picture, b"\x89PNG").unwrap();
+        std::os::unix::fs::symlink(&picture, root.join("link.png")).unwrap();
+        let local = PlaceFs::Local(Arc::new(LocalFs::new()));
+        let link = At::new(PlaceId::LOCAL, root.join("link.png"));
+        let (bytes, seen) = local.read_media(&link, 1 << 20, false).unwrap();
+        assert_eq!(bytes, b"\x89PNG");
+        assert_eq!(seen, local.seen(&link).unwrap());
     }
 
     #[test]
@@ -757,6 +793,7 @@ mod place_fs {
         unsupported_doc(fs.open_doc(server, 1 << 20, true));
         unsupported_doc(fs.seen(server));
         unsupported_doc(fs.read_bytes(server, 1 << 20));
+        unsupported_doc(fs.read_media(server, 1 << 20, true));
         let err = fs.children(&dir, &dir, true, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         let own_dir = own.parent().unwrap();

@@ -110,6 +110,15 @@ pub trait WorkspaceFs: Send + Sync {
     /// of the opened folder; a local place refuses a link at `path` itself (`InvalidInput`)
     /// and, knowing no workspace bound, leaves the folders on the way to the caller.
     fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError>;
+    /// [`read_bytes`](Self::read_bytes) with links followed as `open_doc` does. A larger file
+    /// is refused before any of it is read, and anything but a regular file without waiting:
+    /// `InvalidInput`, or `IsADirectory` for a folder of a server.
+    fn read_media(
+        &self,
+        path: &Path,
+        max: u64,
+        allow_outside: bool,
+    ) -> Result<(Vec<u8>, Seen), DocError>;
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError>;
     fn check_doc(&self, doc: &mut Document) -> DiskState;
     /// Direct children of `dir`, a folder at or below the workspace folder `root` (whose
@@ -214,6 +223,21 @@ fn here(p: &Path) -> Result<LocalPath, DocError> {
     At::new(PlaceId::LOCAL, p).local().ok_or(DocError::NotLocal)
 }
 
+fn too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, "file too large")
+}
+
+/// All of `from`, at most `max` bytes: one byte more is `FileTooLarge`, however much follows.
+fn read_capped(from: impl io::Read, max: u64) -> io::Result<Vec<u8>> {
+    use io::Read;
+    let mut bytes = Vec::new();
+    from.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 impl WorkspaceFs for LocalFs {
     fn kind(&self) -> PlaceKind {
         PlaceKind::Local
@@ -242,7 +266,6 @@ impl WorkspaceFs for LocalFs {
     }
 
     fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError> {
-        use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
         let p = here(path)?;
         // The version first: bytes written after it make a later check against it fail.
@@ -258,12 +281,30 @@ impl WorkspaceFs for LocalFs {
                     e
                 }
             })?;
-        let mut bytes = Vec::new();
-        file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max {
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "file too large").into());
+        Ok((read_capped(file, max)?, Seen::local(seen)))
+    }
+
+    fn read_media(
+        &self,
+        path: &Path,
+        max: u64,
+        _allow_outside: bool,
+    ) -> Result<(Vec<u8>, Seen), DocError> {
+        use std::os::fd::AsRawFd;
+        let p = here(path)?;
+        let denied = |e: io::Error| match e.kind() {
+            io::ErrorKind::PermissionDenied => DocError::PermissionDenied(path.to_path_buf()),
+            _ => DocError::Io(e),
+        };
+        let file = vr_core::open_regular(p.as_path()).map_err(denied)?;
+        if file.metadata()?.len() > max {
+            return Err(too_large().into());
         }
-        Ok((bytes, Seen::local(seen)))
+        // The version of the opened file: `path` may name another, larger one by now. Taken
+        // before the bytes, so a write in between makes a later check against it fail.
+        let opened = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let seen = DiskVersion::of_local(&here(&opened)?)?;
+        Ok((read_capped(file, max)?, Seen::local(seen)))
     }
 
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
@@ -533,6 +574,16 @@ impl PlaceFs {
         self.fs().read_bytes(p, max)
     }
 
+    pub fn read_media(
+        &self,
+        at: &At,
+        max: u64,
+        allow_outside: bool,
+    ) -> Result<(Vec<u8>, Seen), DocError> {
+        let p = self.path(at).ok_or_else(foreign)?;
+        self.fs().read_media(p, max, allow_outside)
+    }
+
     pub fn reload_doc(&self, at: &At, doc: &mut Document) -> Result<(), DocError> {
         self.doc_path(at, doc)?;
         self.fs().reload_doc(doc)
@@ -727,6 +778,18 @@ mod tests {
         assert_eq!(remote.as_local(), None);
         assert_eq!(format!("{remote:?}"), "Seen::Remote(10 bytes)");
         assert_ne!(local, remote);
+    }
+
+    #[test]
+    fn read_capped_stops_an_endless_reader() {
+        // A file that grows faster than it is read never ends either.
+        let e = read_capped(io::repeat(7), 1000).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(
+            read_capped([7u8; 1000].as_slice(), 1000).unwrap().len(),
+            1000
+        );
+        assert_eq!(read_capped(io::empty(), 0).unwrap(), b"");
     }
 
     #[test]

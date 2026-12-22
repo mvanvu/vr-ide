@@ -60,6 +60,9 @@ mod fs_conformance {
         open_doc_decodes_bom_and_line_endings,
         open_doc_refuses_binary_and_missing_files,
         open_doc_keeps_non_utf8_read_only,
+        read_media_gives_the_bytes_and_their_version,
+        read_media_holds_to_its_limit,
+        read_media_refuses_what_is_not_a_file,
         save_checked_writes_the_new_bytes,
         save_checked_keeps_the_file_mode,
         save_checked_refuses_a_change_made_elsewhere,
@@ -267,6 +270,51 @@ mod fs_conformance {
         assert!(!secret.with_file_name("new.txt").exists());
         // Consent is per link path.
         assert!(!h.place.is_outside_allowed(&h.at("d")));
+    }
+
+    #[test]
+    fn read_media_through_a_link_out_needs_the_yes() {
+        let h = Host::new();
+        let picture = h.disk("").parent().unwrap().join("outside/p.png");
+        fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        fs::write(&picture, b"\x89PNG").unwrap();
+        symlink("../outside/p.png", h.disk("k.png")).unwrap();
+        let k = h.at("k.png");
+
+        let e = h.place.read_media(&k, 1 << 20, false).unwrap_err();
+        assert!(
+            matches!(doc_failure(&e), Some(FsFailure::OutsideRoot { path, .. }) if *path == k),
+            "{e:?}"
+        );
+        assert!(!format!("{e:?}").contains("outside/p.png"), "{e:?}");
+        assert!(!h.place.is_outside_allowed(&k));
+
+        let (bytes, first) = h.place.read_media(&k, 1 << 20, true).unwrap();
+        assert_eq!(bytes, b"\x89PNG");
+        // Asked once per link path, as for a document: a reload does not ask again.
+        let (_, again) = h.place.read_media(&k, 1 << 20, false).unwrap();
+        assert_eq!(again, first);
+        assert!(!h.place.is_outside_allowed(&h.at("other.png")));
+    }
+
+    #[test]
+    fn read_media_asks_for_at_most_the_server_limit() {
+        let (place, mut f) = fake();
+        for (max, asked) in [(8 << 20, 8 << 20), (u64::MAX, MAX_FILE)] {
+            let pl = place.clone();
+            let t = thread::spawn(move || pl.read_media(Path::new("/w/a.png"), max, false));
+            let (req, _) = f.serve_read(b"\x89PNG", false);
+            assert_eq!(
+                req,
+                Request::Read {
+                    root: 0,
+                    rel: b"a.png".to_vec(),
+                    allow_outside: false,
+                    max: asked,
+                }
+            );
+            assert_eq!(t.join().unwrap().unwrap().0, b"\x89PNG");
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod edit_ops;
 pub mod history;
 pub mod motion;
 pub mod place;
+pub mod regular;
 pub mod safe_replace;
 pub mod selection;
 #[cfg(any(test, feature = "test-util"))]
@@ -23,6 +24,7 @@ pub use document::{
 };
 pub use history::{Clock, EditKind, History, ManualClock, SystemClock};
 pub use place::{At, LocalPath, PlaceId};
+pub use regular::open_regular;
 pub use ropey;
 pub use selection::{Pos, Range, Selection};
 pub use text::{Buffer, BufferOptions, display_col};

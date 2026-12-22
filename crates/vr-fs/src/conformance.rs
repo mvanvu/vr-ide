@@ -184,6 +184,9 @@ macro_rules! conformance_tests {
             open_doc_decodes_bom_and_line_endings,
             open_doc_refuses_binary_and_missing_files,
             open_doc_keeps_non_utf8_read_only,
+            read_media_gives_the_bytes_and_their_version,
+            read_media_holds_to_its_limit,
+            read_media_refuses_what_is_not_a_file,
             save_checked_writes_the_new_bytes,
             save_checked_keeps_the_file_mode,
             save_checked_refuses_a_change_made_elsewhere,
@@ -256,6 +259,83 @@ pub fn open_doc_keeps_non_utf8_read_only(fx: &Fixture) {
     let r = c.fs().save_doc(&mut doc, SaveHow::Checked);
     assert!(matches!(r, Err(DocError::NotUtf8ReadOnly)), "{r:?}");
     assert_eq!(c.read("l.txt"), b"caf\xE9\n", "never rewritten");
+}
+
+/// The error kind of a refused `read_media` of `rel`.
+fn media_refusal(c: &Case<'_>, rel: &str, max: u64) -> io::ErrorKind {
+    match c.fs().read_media(&c.at(rel), max, false) {
+        Err(DocError::Io(e)) => e.kind(),
+        Err(e) => panic!("{rel}: {e:?}"),
+        Ok((bytes, _)) => panic!("{rel}: {} bytes were read", bytes.len()),
+    }
+}
+
+pub fn read_media_gives_the_bytes_and_their_version(fx: &Fixture) {
+    let c = fx.case("media_read");
+    let picture = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    c.write("a.png", picture);
+    symlink("a.png", c.disk("link.png")).unwrap();
+    let read = |rel: &str| c.fs().read_media(&c.at(rel), 1 << 20, false).unwrap();
+    let (bytes, first) = read("a.png");
+    assert_eq!(bytes, picture);
+    assert_eq!(first, c.fs().seen(&c.at("a.png")).unwrap());
+    let (bytes, through_link) = read("link.png");
+    assert_eq!(bytes, picture);
+    assert_eq!(through_link, first, "the version of the file, not the link");
+    c.write("a.png", b"another picture, longer than the first");
+    let (bytes, second) = read("a.png");
+    assert_eq!(bytes, b"another picture, longer than the first");
+    assert_ne!(second, first);
+
+    // Looking at a file never moves the version its open document was read at.
+    c.write("b.svg", b"<svg/>\n");
+    let mut doc = c.open("b.svg");
+    c.write("b.svg", b"<svg>elsewhere</svg>\n");
+    assert_eq!(read("b.svg").0, b"<svg>elsewhere</svg>\n");
+    type_at_end(&mut doc, "typed\n");
+    changed_on_disk(c.fs().save_doc(&mut doc, SaveHow::Checked), "after a look");
+    assert_eq!(c.read("b.svg"), b"<svg>elsewhere</svg>\n");
+}
+
+pub fn read_media_holds_to_its_limit(fx: &Fixture) {
+    let c = fx.case("media_limit");
+    c.write("a.png", &[7; 1000]);
+    let (bytes, _) = c.fs().read_media(&c.at("a.png"), 1000, false).unwrap();
+    assert_eq!(bytes, [7; 1000]);
+    let too_large = io::ErrorKind::FileTooLarge;
+    assert_eq!(media_refusal(&c, "a.png", 999), too_large);
+    // Sparse, and so long that reading or hashing it first would take minutes.
+    let huge = fs::File::create(c.disk("huge.png")).unwrap();
+    huge.set_len(1 << 40).unwrap();
+    let started = Instant::now();
+    assert_eq!(media_refusal(&c, "huge.png", 64 << 20), too_large);
+    assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
+}
+
+pub fn read_media_refuses_what_is_not_a_file(fx: &Fixture) {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+    let c = fx.case("media_refuse");
+    fs::create_dir(c.disk("folder.png")).unwrap();
+    for (name, kind) in [("pipe.png", FileType::Fifo), ("sock.png", FileType::Socket)] {
+        mknodat(CWD, c.disk(name), kind, Mode::from_raw_mode(0o600), 0).unwrap();
+    }
+    symlink("pipe.png", c.disk("to-pipe.png")).unwrap();
+    let started = Instant::now();
+    for name in ["pipe.png", "sock.png", "to-pipe.png"] {
+        let kind = media_refusal(&c, name, 1 << 20);
+        assert_eq!(kind, io::ErrorKind::InvalidInput, "{name}");
+    }
+    let kind = media_refusal(&c, "folder.png", 1 << 20);
+    assert!(
+        matches!(
+            kind,
+            io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory
+        ),
+        "{kind:?}"
+    );
+    let kind = media_refusal(&c, "gone.png", 1 << 20);
+    assert_eq!(kind, io::ErrorKind::NotFound);
+    assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
 }
 
 pub fn save_checked_writes_the_new_bytes(fx: &Fixture) {
