@@ -551,7 +551,7 @@ fn ink_frames(frames: usize) -> Vec<u8> {
     for f in 0..frames {
         out.push_str("\x1b[?2026h");
         if f > 0 {
-            out.push_str("\r\x1b[2K\x1b[1A\x1b[2K\r");
+            out.push_str(INK_ERASE);
         }
         out.push_str(&format!("done {f}\nspinner {f}\nstatus {f}"));
         out.push_str("\x1b[?2026l");
@@ -559,6 +559,9 @@ fn ink_frames(frames: usize) -> Vec<u8> {
     out.push_str("\r\n\x1b[?25h");
     out.into_bytes()
 }
+
+/// Erases the two lines of the live region of [`ink_frames`].
+const INK_ERASE: &str = "\r\x1b[2K\x1b[1A\x1b[2K\r";
 
 /// AC-F2: while a program streams output (an Ink-style redraw loop, then a flood), a view
 /// scrolled back with shift+pageup stays on the same lines; new output does not pull it down
@@ -3036,10 +3039,13 @@ fn shift_drag_selects_in_a_mouse_program_while_it_streams() {
     output_turn(&mut app, &fifo, 1);
     app.handle_mouse(shifted(MouseEventKind::Drag, x + 4, y + 3));
     output_turn(&mut app, &fifo, 1);
+    let g = tab(&app).grid.clone();
+    let shown = g.selection.expect("the highlight stays");
+    assert_eq!((shown.start.0, shown.end.0), (0, 2), "moved with its text");
+    assert_eq!(g.row_text(0), anchor);
     app.handle_mouse(shifted(MouseEventKind::Up, x + 4, y + 3));
     let g = tab(&app).grid.clone();
-    assert_eq!(g.row_text(0), anchor);
-    let want = cells_text(&g, (0, 0), (3, 4));
+    let want = cells_text(&g, shown.start, shown.end);
     assert!(want.contains('\n'), "{want:?}");
     assert_eq!(clip.contents().as_deref(), Some(want.as_str()));
 
@@ -3059,6 +3065,400 @@ fn shift_drag_selects_in_a_mouse_program_while_it_streams() {
         "the program got no mouse report"
     );
     term::shutdown(&mut app);
+}
+
+/// A program that draws its lines again while the button is held (a spinner) drops the
+/// emulator's selection; the release still copies the text under the drag.
+#[test]
+fn a_drag_over_a_program_that_redraws_its_lines_copies_the_text() {
+    let (d, mut app, clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    let frame = |n| format!("\x1b[H\x1b[2Kframe {n}\r\n\x1b[2Kanswer line\r\n");
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    emit(&app, &fifo, frame(1).as_bytes(), 0);
+    wait_now(&app, "frame 1");
+    app.handle_mouse(left(MouseEventKind::Down, x, y + 1));
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 1));
+    emit(&app, &fifo, frame(2).as_bytes(), 0);
+    wait_now(&app, "frame 2");
+    draw(&mut app, 80, 24);
+    let span = |start, end| Some(vr_term::SelectionSpan { start, end });
+    assert_eq!(
+        tab(&app).grid.selection,
+        span((1, 0), (1, 3)),
+        "still shown"
+    );
+    app.handle_mouse(left(MouseEventKind::Up, x + 5, y + 1));
+    assert_eq!(clip.contents().as_deref(), Some("answer"));
+    assert_eq!(clip.primary().as_deref(), Some("answer"));
+    assert!(app.notices.is_empty(), "{:?}", app.notices);
+
+    // Let go without a release that vr-ide saw, it goes with the next frame.
+    app.handle_mouse(left(MouseEventKind::Down, x, y + 1));
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 1));
+    app.terminal.end_drag();
+    emit(&app, &fifo, frame(3).as_bytes(), 0);
+    wait_now(&app, "frame 3");
+    draw(&mut app, 80, 24);
+    assert_eq!(tab(&app).grid.selection, None);
+    term::shutdown(&mut app);
+}
+
+/// Prints frame `n` of an Ink-style program: one finished line, which scrolls everything up, and
+/// the live region drawn again under it; then a frame of the app.
+fn ink_turn(app: &mut App, fifo: &Path, n: usize) {
+    let erase = if n > 0 { INK_ERASE } else { "" };
+    let live = format!("done {n}\nspinner {n}\nstatus {n}");
+    let frame = format!("\x1b[?2026h{erase}{live}\x1b[?2026l");
+    emit(app, fifo, frame.as_bytes(), 1);
+    wait_now(app, &format!("status {n}"));
+    draw(app, 80, 24);
+}
+
+/// The screen row of `text` in the active tab.
+fn row_of(app: &App, text: &str) -> usize {
+    let g = &tab(app).grid;
+    let row = (0..g.rows).find(|&r| g.row_text(r) == text);
+    row.unwrap_or_else(|| panic!("no {text:?} in\n{}", tab(app).screen_text()))
+}
+
+/// The live region of a program scrolls finished lines out above it while the button is held:
+/// the highlight stays, and the release copies the text under it, down or up.
+#[test]
+fn a_drag_over_a_live_region_that_scrolls_copies_the_highlight() {
+    let (d, mut app, clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    ink_turn(&mut app, &fifo, 0);
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    let y = y + row_of(&app, "spinner 0") as u16;
+    let cases = [
+        ((x, y), (x + 6, y), "spinner"),
+        ((x + 6, y), (x, y - 1), "done 2\ndone 3\ndone 4\nspinner"),
+    ];
+    for (i, (press, pointer, want)) in cases.into_iter().enumerate() {
+        app.handle_mouse(left(MouseEventKind::Down, press.0, press.1));
+        app.handle_mouse(left(MouseEventKind::Drag, pointer.0, pointer.1));
+        ink_turn(&mut app, &fifo, 2 * i + 1);
+        ink_turn(&mut app, &fifo, 2 * i + 2);
+        let g = tab(&app).grid.clone();
+        let shown = g.selection.expect("the highlight stays");
+        assert_eq!(cells_text(&g, shown.start, shown.end), want);
+        app.handle_mouse(left(MouseEventKind::Up, pointer.0, pointer.1));
+        assert_eq!(clip.contents().as_deref(), Some(want));
+        assert_eq!(clip.primary().as_deref(), Some(want));
+        assert_eq!(tab(&app).grid.selection, Some(shown));
+    }
+    assert!(app.notices.is_empty(), "{:?}", app.notices);
+    term::shutdown(&mut app);
+}
+
+#[test]
+fn a_click_keeps_the_clipboard_while_the_lines_under_it_scroll_or_are_drawn_again() {
+    let (d, mut app, mut clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    clip.set("kept").unwrap();
+    ink_turn(&mut app, &fifo, 0);
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    for (n, line) in [(1, "spinner 0"), (2, "done 0")] {
+        let y = y + row_of(&app, line) as u16;
+        app.handle_mouse(left(MouseEventKind::Down, x + 2, y));
+        ink_turn(&mut app, &fifo, n);
+        app.handle_mouse(left(MouseEventKind::Up, x + 2, y));
+        assert_eq!(clip.contents().as_deref(), Some("kept"), "{line}");
+        assert_eq!(clip.primary(), None, "{line}");
+        assert_eq!(tab(&app).grid.selection, None, "{line}");
+    }
+    assert!(app.notices.is_empty(), "{:?}", app.notices);
+    term::shutdown(&mut app);
+}
+
+/// Waits until the active tab's program shows `text`.
+fn wait_now(app: &App, text: &str) {
+    let deadline = Instant::now() + WAIT;
+    while !(0..24).any(|r| tab(app).grid_now().row_text(r).contains(text)) {
+        assert!(Instant::now() < deadline, "{text:?} never shown");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Runs the loop's wake pass until `ok`, as the event loop does: a refresh only after a wake.
+fn wake_until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ok(app) {
+        assert!(Instant::now() < deadline, "waiting for {what}");
+        if app.terminal.take_wake() {
+            term::refresh(app);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// OSC 52 writes of a program reach the clipboard and the primary selection, also one
+/// after the other from a hidden panel, which draws nothing.
+#[test]
+fn a_program_copies_to_the_clipboard_with_osc_52_also_from_a_hidden_panel() {
+    let (d, mut app, clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    emit(&app, &fifo, b"\x1b]52;c;aGVsbG8=\x07", 0);
+    wake_until(&mut app, "the copy", |_| {
+        clip.contents().as_deref() == Some("hello")
+    });
+    assert_eq!(clip.primary(), None);
+
+    app.terminal.visible = false;
+    for (write, want) in [("c;d29ybGQ=", "world"), ("c;aGVsbG8=", "hello")] {
+        emit_blind(&fifo, format!("\x1b]52;{write}\x07").as_bytes());
+        wake_until(&mut app, want, |_| clip.contents().as_deref() == Some(want));
+    }
+    emit_blind(&fifo, b"\x1b]52;p;d29ybGQ=\x07");
+    wake_until(&mut app, "the primary selection", |_| {
+        clip.primary().as_deref() == Some("world")
+    });
+    assert_eq!(clip.contents().as_deref(), Some("hello"));
+    assert!(app.notices.is_empty(), "{:?}", app.notices);
+    term::shutdown(&mut app);
+}
+
+/// Writes `bytes` as the program's output and looks at nothing, so no snapshot is taken.
+fn emit_blind(fifo: &Path, bytes: &[u8]) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(fifo)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+        .unwrap();
+}
+
+/// A clipboard no copy reaches; it counts the tries.
+struct BrokenClipboard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Clipboard for BrokenClipboard {
+    fn set(&mut self, _: &str) -> Result<(), String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::clipboard::UNAVAILABLE.into())
+    }
+
+    fn set_primary(&mut self, text: &str) -> Result<(), String> {
+        self.set(text)
+    }
+
+    fn get(&mut self) -> Option<String> {
+        None
+    }
+
+    fn kind(&self) -> &'static str {
+        "broken"
+    }
+}
+
+/// A copy that fails says so, whoever made it, and the same words never pile up.
+#[test]
+fn every_copy_that_fails_says_so_once() {
+    let (d, mut app, _) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    app.clipboard = Box::new(BrokenClipboard(tries.clone()));
+    let tried = |n| tries.load(std::sync::atomic::Ordering::SeqCst) == n;
+    let failed = app.tf(
+        "terminal.copy_failed",
+        &[("error", &app.t("app.clipboard_unavailable"))],
+    );
+    let said = |app: &App| {
+        app.notices
+            .iter()
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+
+    app.handle_mouse(left(MouseEventKind::Down, x, y + 1));
+    app.handle_mouse(left(MouseEventKind::Up, x + 1, y + 1));
+    assert!(tried(1));
+    assert_eq!(said(&app), [failed.as_str()], "a drag");
+    app.notices.clear();
+
+    ctrl_shift_c(&mut app);
+    assert!(tried(2));
+    assert_eq!(said(&app), [failed.as_str()], "ctrl+shift+c");
+    app.notices.clear();
+
+    let mut n = 2;
+    for target in ["c", "p"] {
+        for _ in 0..2 {
+            n += 1;
+            emit_blind(&fifo, format!("\x1b]52;{target};aGVsbG8=\x07").as_bytes());
+            wake_until(&mut app, "the program's copy", |_| tried(n));
+        }
+        // Again and again: said once.
+        assert_eq!(said(&app), [failed.as_str()], "{target}");
+        app.notices.clear();
+    }
+    term::shutdown(&mut app);
+}
+
+#[test]
+fn a_program_copy_that_is_too_long_says_so_once_and_keeps_the_clipboard() {
+    let (d, mut app, mut clip) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    clip.set("kept").unwrap();
+    let long = format!("\x1b]52;c;{}\x07", "QUFB".repeat(vr_term::MAX_COPY / 3 + 1));
+    emit_blind(&fifo, long.as_bytes());
+    wake_until(&mut app, "the notice", |app| !app.notices.is_empty());
+    assert_eq!(clip.contents().as_deref(), Some("kept"));
+    // The short copy after the second long one tells that both were taken.
+    emit_blind(&fifo, format!("{long}\x1b]52;c;aGVsbG8=\x07").as_bytes());
+    wake_until(&mut app, "the short copy", |_| {
+        clip.contents().as_deref() == Some("hello")
+    });
+    let said: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, [app.t("terminal.copy_too_long")]);
+    term::shutdown(&mut app);
+}
+
+/// A clipboard that lists every text set on it and when.
+#[derive(Clone, Default)]
+struct ListedClipboard {
+    sets: std::sync::Arc<std::sync::Mutex<Vec<(Instant, String)>>>,
+}
+
+impl ListedClipboard {
+    fn texts(&self) -> Vec<String> {
+        let sets = self.sets.lock().unwrap();
+        sets.iter().map(|(_, t)| t.clone()).collect()
+    }
+
+    fn holds(&self, text: &str) -> bool {
+        self.texts().last().is_some_and(|t| t == text)
+    }
+}
+
+impl Clipboard for ListedClipboard {
+    fn set(&mut self, text: &str) -> Result<(), String> {
+        let entry = (Instant::now(), text.to_string());
+        self.sets.lock().unwrap().push(entry);
+        Ok(())
+    }
+
+    fn get(&mut self) -> Option<String> {
+        self.texts().pop()
+    }
+
+    fn set_at(&self) -> Option<Instant> {
+        self.sets.lock().unwrap().last().map(|s| s.0)
+    }
+
+    fn kind(&self) -> &'static str {
+        "listed"
+    }
+}
+
+/// Lets the active tab's program copy `text`, then print a line of its own, and waits until
+/// the emulator has both; the app has not looked yet.
+fn program_copies(app: &App, fifo: &Path, text: &str) {
+    let b64 = crate::clipboard::base64(text.as_bytes());
+    emit_blind(fifo, format!("\x1b]52;c;{b64}\x07{text}-sent\n").as_bytes());
+    wait_now(app, &format!("{text}-sent"));
+}
+
+/// A program that copies in a loop: a text at most every [`term::COPY_PAUSE`], and the last of
+/// the burst always arrives, from a hidden panel too.
+#[test]
+fn a_burst_of_program_copies_is_slowed_down_and_its_last_text_arrives() {
+    let (d, mut app, _) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    let clip = ListedClipboard::default();
+    app.clipboard = Box::new(clip.clone());
+    app.terminal.visible = false;
+    for n in 0..20 {
+        program_copies(&app, &fifo, &format!("text{n}"));
+        app.terminal.take_wake();
+        term::refresh(&mut app);
+    }
+    wake_until(&mut app, "the last copy", |_| clip.holds("text19"));
+    let sets = clip.sets.lock().unwrap().clone();
+    assert!(sets.len() > 1, "{sets:?}");
+    for pair in sets.windows(2) {
+        assert!(pair[1].0 - pair[0].0 >= term::COPY_PAUSE, "{sets:?}");
+    }
+    term::shutdown(&mut app);
+}
+
+/// What the user copies lands at once and stays: a program's older text does not replace it,
+/// whether that waited for its turn or was not looked at yet.
+#[test]
+fn a_copy_of_the_user_is_never_replaced_by_an_older_one_of_a_program() {
+    let (d, mut app, _) = term_app();
+    let fifo = bottom_fifo_app(&mut app, d.path());
+    let clip = ListedClipboard::default();
+    app.clipboard = Box::new(clip.clone());
+    program_copies(&app, &fifo, "first");
+    wake_until(&mut app, "the first copy", |_| clip.holds("first"));
+    app.terminal
+        .set_last_program_copy(Some(Instant::now() + 10 * WAIT));
+    program_copies(&app, &fifo, "waiting");
+    wake_until(&mut app, "the second copy taken", |app| {
+        app.terminal.program_copy_waits()
+    });
+    program_copies(&app, &fifo, "unseen");
+    assert_eq!(clip.texts(), ["first"]);
+
+    draw(&mut app, 80, 24);
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    let y = y + row_of(&app, "first-sent") as u16;
+    app.handle_mouse(left(MouseEventKind::Down, x, y));
+    app.handle_mouse(left(MouseEventKind::Up, x + 9, y));
+    assert_eq!(clip.texts(), ["first", "first-sent"], "at once");
+    app.terminal.set_last_program_copy(None);
+    term::refresh(&mut app);
+    wake_until(&mut app, "the older copies dropped", |app| {
+        !app.terminal.program_copy_waits()
+    });
+    assert_eq!(clip.texts(), ["first", "first-sent"]);
+
+    program_copies(&app, &fifo, "later");
+    wake_until(&mut app, "the later copy", |_| clip.holds("later"));
+    assert_eq!(clip.texts(), ["first", "first-sent", "later"]);
+    term::shutdown(&mut app);
+}
+
+/// Two terminals copy before the app looks: the later text wins, whichever tab it came from.
+#[test]
+fn of_two_terminals_that_copy_at_once_the_later_text_wins() {
+    let (_d, mut app, clip) = term_app();
+    let print = |text: &str| {
+        let b64 = crate::clipboard::base64(text.as_bytes());
+        let mut tab = fake_tab("sh", TermStatus::Running);
+        tab.set_term(printed_term(&format!("\\033]52;c;{b64}\\007{text}"), text));
+        tab.mark_output();
+        tab
+    };
+    let early = print("early");
+    let late = print("late");
+    app.terminal.tabs.extend([late, early]);
+    app.terminal.visible = true;
+    term::refresh(&mut app);
+    assert_eq!(clip.contents().as_deref(), Some("late"));
+    term::shutdown(&mut app);
+}
+
+/// A drag that has nothing to copy at its release says so; a click stays quiet.
+#[test]
+fn a_drag_that_selected_nothing_says_so() {
+    let (_d, mut app, clip) = term_app();
+    app.terminal.tabs.push(fake_tab("sh", TermStatus::Running));
+    app.terminal.visible = true;
+    draw(&mut app, 80, 24);
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    app.handle_mouse(left(MouseEventKind::Down, x + 2, y));
+    app.handle_mouse(left(MouseEventKind::Up, x + 2, y));
+    assert!(app.notices.is_empty(), "{:?}", app.notices);
+    for _ in 0..3 {
+        app.handle_mouse(left(MouseEventKind::Down, x + 2, y + 1));
+        app.handle_mouse(left(MouseEventKind::Up, x + 5, y + 1));
+        ctrl_shift_c(&mut app);
+    }
+    let said: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, [app.t("terminal.nothing_to_copy")], "once");
+    assert_eq!(clip.contents(), None);
 }
 
 /// D-UX4-3: without shift, a program that took the mouse gets the press, the drag and the

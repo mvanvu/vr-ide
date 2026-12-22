@@ -171,6 +171,8 @@ If an open file changes on disk:
 - Double click selects a word, triple click a line. The selection stays put while output scrolls.
 - `ctrl+shift+c` copies, `ctrl+shift+v` pastes.
 - In programs that use the mouse, a drag goes to the program. Hold `shift` to select instead.
+- A program can copy to your clipboard with OSC 52, also over SSH. It can never read it. A text over 1 MiB is refused.
+- A copy that fails shows a notice.
 - In a plain terminal, ``ctrl+` `` arrives as `ctrl+space`. Set `terminal_pass_nul = true` if a program needs `ctrl+space`.
 
 ### Links in terminal tabs

@@ -3,10 +3,12 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Called from the reader / waiter threads after new output, a title change or the child's exit.
 /// Calls are coalesced: after one call no other comes until the UI takes a [`Grid`] snapshot,
-/// so the callback only needs to wake the UI loop (it must not block).
+/// so the callback only needs to wake the UI loop (it must not block). A text the program copies
+/// calls once more when none waited: a hidden terminal gets no snapshots.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// A terminal colour. The UI maps `Default` and `Indexed(0..16)` through its theme.
@@ -110,6 +112,35 @@ pub struct Grid {
     pub hyperlinks: Vec<HyperlinkRun>,
     /// The emulator's selection where it crosses the view; `None` without one.
     pub selection: Option<SelectionSpan>,
+}
+
+/// The longest text, in bytes, a program may copy to the clipboard.
+pub const MAX_COPY: usize = 1024 * 1024;
+
+/// A text a program copied and when it came; the later one is the greater.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Copied {
+    pub at: Instant,
+    pub text: String,
+}
+
+/// What the program copied with OSC 52 since the last take: the newest text per target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Copies {
+    pub clipboard: Option<Copied>,
+    /// The primary selection.
+    pub primary: Option<Copied>,
+    /// A text longer than [`MAX_COPY`] came and was dropped.
+    pub too_long: bool,
+}
+
+impl Copies {
+    /// Adds `other`: per target the newer text stays, whichever terminal it came from.
+    pub fn merge(&mut self, other: Copies) {
+        self.clipboard = self.clipboard.take().max(other.clipboard);
+        self.primary = self.primary.take().max(other.primary);
+        self.too_long |= other.too_long;
+    }
 }
 
 /// How a selection grows from the cell it starts on.

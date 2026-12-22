@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
@@ -18,16 +18,16 @@ use ratatui::layout::Rect;
 use vr_config::{Context, KeyChord, TerminalPosition};
 use vr_core::place::{At, LocalPath, PlaceId};
 use vr_term::{
-    CommandMark, CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind, SelectionKind,
-    SpawnExtras, SpawnOptions, TermError, TermStatus, Terminal, encode_key, encode_mouse,
-    encode_paste,
+    CommandMark, Copied, Copies, CursorShape, Grid, KeyCode as T, Modifiers, MouseButton,
+    MouseKind, SelectionKind, SpawnExtras, SpawnOptions, TermError, TermStatus, Terminal,
+    encode_key, encode_mouse, encode_paste,
 };
 
 pub(crate) mod remote;
 
 use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
-use crate::app::{App, Focus, WHEEL_LINES};
+use crate::app::{App, Focus, NoticeLevel, WHEEL_LINES};
 use crate::event_loop::chord_from_key;
 use crate::folder_picker::DOUBLE_CLICK;
 use crate::ssh_conn::model::{ConnId, ConnState, NoticeKind, Placement, SavedConnection, TermId};
@@ -452,6 +452,14 @@ impl TermTab {
         }
     }
 
+    /// Moves the selection's end like [`TermTab::select_to`] and returns the selected text
+    /// ([`Terminal::select_end`]).
+    pub fn select_end(&mut self, row: usize, col: usize) -> Option<String> {
+        let text = self.term.as_ref()?.select_end(row, col);
+        self.refresh();
+        text
+    }
+
     /// Drops this terminal's selection; the next snapshot shows it gone.
     pub fn clear_selection(&self) {
         if let Some(t) = &self.term {
@@ -470,6 +478,12 @@ impl TermTab {
     pub(crate) fn set_term(&mut self, term: Terminal) {
         self.term = Some(term);
         self.refresh();
+    }
+
+    /// As the terminal's `Notify` does (tests).
+    #[cfg(test)]
+    pub(crate) fn mark_output(&self) {
+        self.output.store(true, Ordering::Release);
     }
 
     /// Moves the view `lines` up into the history (negative: down), clamped. A real
@@ -649,9 +663,25 @@ pub struct TerminalPanel {
     quit_confirmed: bool,
     /// Set by any terminal's `Notify`.
     wake: Arc<AtomicBool>,
+    program_copies: ProgramCopies,
     /// The terminal whose tab label is being renamed in place, with the text typed so far
     /// (AC-TM6).
     renaming: Option<(TermId, LineInput)>,
+}
+
+/// The shortest time between two texts of programs put on the clipboard: over SSH a long one
+/// takes a while to write, and keys wait for it.
+pub(crate) const COPY_PAUSE: Duration = Duration::from_millis(250);
+
+/// What programs copied and is not on the clipboard yet.
+#[derive(Default)]
+struct ProgramCopies {
+    waiting: Copies,
+    /// When the last one was put on the clipboard.
+    last: Option<Instant>,
+    /// The clipboard's [`set_at`](crate::clipboard::Clipboard::set_at) then: another time there
+    /// now is a copy of the user's.
+    set_at: Option<Instant>,
 }
 
 impl TerminalPanel {
@@ -685,6 +715,7 @@ impl TerminalPanel {
             tab_drag: None,
             quit_confirmed: false,
             wake: Arc::default(),
+            program_copies: ProgramCopies::default(),
             renaming: None,
         }
     }
@@ -756,7 +787,12 @@ impl TerminalPanel {
     /// release was missed (a motion without a button, a press, a key, the window's focus loss)
     /// and wherever the view changes under the drag.
     pub fn end_drag(&mut self) {
-        self.selecting = false;
+        if std::mem::take(&mut self.selecting) {
+            let tabs = self.tabs.iter().chain(&self.editor);
+            for term in tabs.filter_map(|t| t.term.as_ref()) {
+                term.select_release();
+            }
+        }
     }
 
     /// Hides every command-mark hover; the mouse event being routed shows it again while the
@@ -771,6 +807,19 @@ impl TerminalPanel {
     #[cfg(test)]
     pub(crate) fn selecting(&self) -> bool {
         self.selecting
+    }
+
+    /// A text a program copied waits for its turn (tests).
+    #[cfg(test)]
+    pub(crate) fn program_copy_waits(&self) -> bool {
+        self.program_copies.waiting != Copies::default()
+    }
+
+    /// Pretends the last text of a program was put on the clipboard at `at` (tests): later than
+    /// now keeps the next one waiting, `None` lets it go.
+    #[cfg(test)]
+    pub(crate) fn set_last_program_copy(&mut self, at: Option<Instant>) {
+        self.program_copies.last = at;
     }
 
     /// How many left presses in a row cell `cell` of terminal `term` got with this one at
@@ -2084,20 +2133,24 @@ fn spawn_size(app: &App) -> (u16, u16) {
 
 /// After a wake: the tab bar's titles of the other tabs are refreshed. Output leaves a
 /// scrolled-back view where it is (AC-F2): only a key, a paste or a scroll to the bottom returns
-/// to it. A selection lives in the emulator and moves with its text. True when the panel must
-/// be redrawn.
+/// to it. A selection lives in the emulator and moves with its text. What programs copied goes
+/// to the clipboard, from hidden terminals too. True when the panel must be redrawn.
 pub fn refresh(app: &mut App) -> bool {
     let mut changed = false;
     let shown = shown_editor(app);
     // An editor-strip terminal in full screen draws the tab bar with the panel hidden: the
     // panel tabs' labels are kept current there too.
     let bar_only = full_is_editor(app);
+    let mut copies = Copies::default();
     let p = &mut app.terminal;
     // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
     // others are refreshed so their strip labels stay current.
     for (k, tab) in p.editor.iter_mut().enumerate() {
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
+        }
+        if let Some(term) = &tab.term {
+            copies.merge(term.take_copies());
         }
         if shown != Some(k) {
             tab.refresh();
@@ -2108,6 +2161,9 @@ pub fn refresh(app: &mut App) -> bool {
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
+        if let Some(term) = &tab.term {
+            copies.merge(term.take_copies());
+        }
         // The active tab is snapshot by the next frame; a hidden panel draws nothing, and not
         // re-arming its Notify keeps a busy background program from waking the loop.
         if (p.visible && i != p.active) || bar_only {
@@ -2115,6 +2171,7 @@ pub fn refresh(app: &mut App) -> bool {
         }
         changed |= p.visible || bar_only;
     }
+    copy_program_text(app, copies);
     changed
 }
 
@@ -2447,15 +2504,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
 fn copy_chord_selection(app: &mut App, slot: Slot) {
     let text = app.terminal.tab(slot).and_then(TermTab::selection_text);
     let Some(text) = text else {
-        app.info(app.t("terminal.nothing_to_copy"));
+        nothing_to_copy(app);
         return;
     };
-    if let Err(e) = app.clipboard.set(&text) {
-        app.error(app.tf(
-            "terminal.copy_failed",
-            &[("error", &crate::clipboard::error_text(app.lang(), &e))],
-        ));
-    }
+    copy_text(app, &text);
 }
 
 pub(crate) fn copy_chord() -> KeyChord {
@@ -2722,12 +2774,13 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     }
     if app.terminal.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
         let (row, col) = clamp_cell(held_area, ev.column, ev.row);
-        if let Some(tab) = app.terminal.tab_mut(held) {
-            tab.select_to(row, col);
-        }
         if matches!(ev.kind, MK::Up(_)) {
-            copy_selection(app, held);
+            let tab = app.terminal.tab_mut(held);
+            let text = tab.and_then(|tab| tab.select_end(row, col));
+            copy_drag(app, text, (row, col));
             app.terminal.end_drag();
+        } else if let Some(tab) = app.terminal.tab_mut(held) {
+            tab.select_to(row, col);
         }
         return true;
     }
@@ -3151,20 +3204,88 @@ fn resize_to(app: &mut App, column: u16, row: u16) {
     app.terminal.height_percent = (percent as u16).clamp(HEIGHT_MIN, HEIGHT_MAX);
 }
 
-/// Copies the selection of the terminal in `slot` as a drag's release ends it: to the clipboard
-/// and to the primary selection (a middle click pastes it). A click selects nothing and
-/// leaves what the user copied elsewhere on the clipboard (AC-P3).
-fn copy_selection(app: &mut App, slot: Slot) {
-    let Some(text) = app.terminal.tab(slot).and_then(TermTab::selection_text) else {
+/// Copies the text a drag selected at its release on `cell`: to the clipboard and to the primary
+/// selection (a middle click pastes it). A click selects nothing and leaves what the user copied
+/// elsewhere on the clipboard (AC-P3); a drag to another cell without a text says so.
+fn copy_drag(app: &mut App, text: Option<String>, cell: (usize, usize)) {
+    let Some(text) = text else {
+        if app.terminal.last_click.is_some_and(|c| c.cell != cell) {
+            nothing_to_copy(app);
+        }
         return;
     };
-    app.clipboard.set_primary(&text);
-    if let Err(e) = app.clipboard.set(&text) {
-        app.error(app.tf(
-            "terminal.copy_failed",
-            &[("error", &crate::clipboard::error_text(app.lang(), &e))],
-        ));
+    if copy_text(app, &text) {
+        copy_primary(app, &text);
     }
+}
+
+/// Puts `text` on the clipboard, or says why it could not (false).
+fn copy_text(app: &mut App, text: &str) -> bool {
+    let done = app.clipboard.set(text);
+    copy_done(app, done)
+}
+
+/// Puts `text` in the primary selection, or says why it could not.
+fn copy_primary(app: &mut App, text: &str) {
+    let done = app.clipboard.set_primary(text);
+    copy_done(app, done);
+}
+
+fn copy_done(app: &mut App, done: Result<(), String>) -> bool {
+    let Err(e) = done else { return true };
+    let error = crate::clipboard::error_text(app.lang(), &e);
+    let text = app.tf("terminal.copy_failed", &[("error", &error)]);
+    notify_once(app, NoticeLevel::Error, text);
+    false
+}
+
+/// Shows the notice `text` unless it still stands: a program can copy in a loop, and an error
+/// stays until it is dismissed.
+fn notify_once(app: &mut App, level: NoticeLevel, text: String) {
+    if !app.notices.iter().any(|n| n.text == text) {
+        app.notify(level, text);
+    }
+}
+
+fn nothing_to_copy(app: &mut App) {
+    let text = app.t("terminal.nothing_to_copy").to_string();
+    notify_once(app, NoticeLevel::Info, text);
+}
+
+/// Puts what programs copied with OSC 52 on the clipboard and the primary selection, the newest
+/// text of each and at most once in [`COPY_PAUSE`]: until then it waits, and the loop comes back
+/// for it. A text older than a copy of the user's is dropped.
+fn copy_program_text(app: &mut App, copies: Copies) {
+    if copies.too_long {
+        let text = app.t("terminal.copy_too_long").to_string();
+        notify_once(app, NoticeLevel::Error, text);
+    }
+    let now = app.now();
+    let p = &mut app.terminal.program_copies;
+    p.waiting.merge(copies);
+    if p.waiting.clipboard.is_none() && p.waiting.primary.is_none() {
+        return;
+    }
+    if (p.last).is_some_and(|t| now.saturating_duration_since(t) < COPY_PAUSE) {
+        app.terminal.wake.store(true, Ordering::Release);
+        return;
+    }
+    let waiting = std::mem::take(&mut p.waiting);
+    let user = app.clipboard.set_at().filter(|t| Some(*t) != p.set_at);
+    let newer = |c: &Copied| user.is_none_or(|t| c.at > t);
+    let (clipboard, primary) = (
+        waiting.clipboard.filter(newer),
+        waiting.primary.filter(newer),
+    );
+    let mut done = true;
+    if let Some(c) = clipboard {
+        done = copy_text(app, &c.text);
+        app.terminal.program_copies.set_at = app.clipboard.set_at();
+    }
+    if let Some(c) = primary.filter(|_| done) {
+        copy_primary(app, &c.text);
+    }
+    app.terminal.program_copies.last = Some(app.now());
 }
 
 // ---- quit -----------------------------------------------------------------------------------

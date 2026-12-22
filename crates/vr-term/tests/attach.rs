@@ -352,3 +352,14 @@ fn attach_alt_screen_under_a_program_host_is_dropped_by_a_key() {
     };
     assert!(!alt_kept(extras, true));
 }
+
+#[test]
+fn attach_takes_an_osc_52_copy_and_answers_no_read() {
+    let (term, wake, mut p) = attach();
+    p.print(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07\x1b[6ndone");
+    wait_for(&term, &wake, T, |g| has_text(g, "done"));
+    let copied = term.take_copies().clipboard.map(|c| c.text);
+    assert_eq!(copied.as_deref(), Some("hello"));
+    let input = p.expect_input(b"\x1b[1;1R");
+    assert!(!input.contains(&b']'), "{input:?}");
+}

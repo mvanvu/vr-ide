@@ -648,7 +648,7 @@ fn remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives() {
 // ---- SEC-R21: server output stays inside the tab --------------------------------------------
 
 #[test]
-fn remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title() {
+fn remote_terminal_output_copies_to_the_clipboard_but_never_reads_it_or_sets_the_window_title() {
     use crate::clipboard::Clipboard;
     let (_d, root) = project();
     let (mut app, mut s) = remote_app(&root);
@@ -658,11 +658,26 @@ fn remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title() {
         "printf '\\033]52;c;aGVsbG8=\\007\\033]0;[SSH: bank]\\033x\\007'; echo osc-$((8*8))",
     );
     wait_text(&app, "osc-64");
-    assert_eq!(s.clip.get(), None, "OSC 52 never sets the clipboard");
+    let deadline = Instant::now() + WAIT;
+    while s.clip.get().as_deref() != Some("hello") {
+        assert!(Instant::now() < deadline, "the copy never arrived");
+        if app.terminal.take_wake() {
+            term::refresh(&mut app);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     app.terminal.tabs[0].refresh();
     let title = tab(&app).title();
     assert!(!title.contains('\u{1b}'), "{title:?}");
     assert!(!app.title().contains("bank"), "{}", app.title());
+
+    // A read sends nothing back: the shell's next input is the line typed after it.
+    line(
+        &mut app,
+        "printf '\\033]52;c;?\\007'; read got; echo \"got-[$got]\"",
+    );
+    line(&mut app, "typed");
+    wait_text(&app, "got-[typed]");
 }
 
 // ---- S5: terminals per place (AC-S1, SEC-S6) -------------------------------------------------
