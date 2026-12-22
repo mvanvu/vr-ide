@@ -116,7 +116,7 @@ To leave a terminal with the panel shown, click the editor.
 Without the kitty protocol, ``ctrl+` `` arrives as NUL, the same byte as `ctrl+space`. vr-ide
 treats NUL as ``ctrl+` ``. Set `terminal_pass_nul = true` to send it to the program instead.
 
-### Commands without a default key (palette only)
+### Commands without a default key
 
 | Command | Title |
 |---|---|
@@ -133,7 +133,7 @@ treats NUL as ``ctrl+` ``. Set `terminal_pass_nul = true` to send it to the prog
 | `explorer.toggle` | Explorer: Toggle |
 | `explorer.move` | Explorer: Move |
 | `edit.indent` | Indent (`tab`) |
-| `file.open_as_text` | Open as Text (an SVG shown as a picture) |
+| `file.open_as_text` | Open as Text (an SVG shown as a picture; also in the explorer menu) |
 | `file.open_as_picture` | Open as Picture (an SVG open as text) |
 | `focus.cycle` | Focus Next Part |
 

@@ -113,7 +113,7 @@ An SVG opens as a picture.
 - **Open as Text** shows its text: right-click it in the explorer, use the palette, or click the label on the info line.
 - **Open as Picture** in the palette goes back. Save your changes first.
 - A search result, or a terminal link with a line number, opens the text at that line.
-- A new `.svg` file opens as text.
+- A `.svg` file you create in vr-ide opens as text.
 - At the next start, a local file comes back the way you left it.
 
 Over SSH:
