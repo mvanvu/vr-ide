@@ -1,7 +1,7 @@
 # MP-4C SVG as text / as picture, New File svg, session: code
 
 ## Status
-Fix round 2 done: both findings fixed, compile check clean. Not run: any test (batch mode). Tests of rounds 1 and 2 are for MP-4T.
+Fix round 3 done (escalation): root cause found and closed in place_jobs.rs, two tests for it and two test findings of the MP-4T review in media_svg_tests.rs, compile check clean. Not run: any test (batch mode).
 
 ## Progress
 - 13:05 first developer: read spec AC-14 and the open, reload, session, search, link and menu code.
@@ -16,6 +16,12 @@ Fix round 2 done: both findings fixed, compile check clean. Not run: any test (b
 - 13:33 fix round 2: both findings changed, compile check started.
 - 13:39 check clean; one comment shortened, check run again.
 - 13:43 check clean, notes finished.
+- 13:53 fix round 3 (escalation): review rounds 1 and 2, the notes, place_jobs.rs (queue, open, switch, save, Save As, reload, check), the explorer's rename and the test helpers read.
+- 14:00 root cause written down (`## Fix round 3`); two test findings of the MP-4T review joined the round.
+- 14:05 `doc_key` and its three uses in place_jobs.rs; two tests, their helpers and the two test findings in media_svg_tests.rs; rustfmt on both files.
+- 14:06 compile check started as a background task; `cargo fmt --all --check` and the comment check clean; notes written while it ran.
+- 14:10 check clean (exit 0, no warning).
+- 14:11 notes finished; `rule-checks.sh notes-table` prints ok.
 
 ## Files
 All under `crates/vr-ide/src/`:
@@ -52,6 +58,11 @@ All under `crates/vr-ide/src/`:
 | click area | media.rs `play_at` | same pattern, `text_at` |
 | localized title | app.rs `cmd_title` | reused |
 | open then give the editor the keys | commands/explorer.rs `created` | moved into `file::open_as_text`, `created` calls it |
+| round 3: a key that names no file | place_jobs.rs `untitled_shadow` (a name with a NUL byte) | same idea in `doc_key` |
+| round 3: put the picture behind later jobs | place_jobs.rs `later_waits`, `blocked`, `PlaceJobs.last` | reused unchanged; only the keys grew |
+| round 3: a job the test ends itself | remote_file_tests.rs (a `run_paths` probe with its own work), media_svg_tests.rs `Held` | `busy` in media_svg_tests.rs, on `place_jobs::run_paths` |
+| round 3: Save As, wait for the queue, document ids in a test | media_svg_tests.rs `save_as`, `quiet`, `documents`, `is_text_of`, `is_picture_tab_of` | reused |
+| round 3: rename a server's file as the explorer does | media_tests.rs `Fx::rename` (private to it) | `explorer::rename_in_at` called directly, one call |
 
 ## Readers
 Read in the code, not tested:
@@ -70,14 +81,13 @@ Read in the code, not tested:
 - File watch: `replace_doc` keeps the path and the place, so the watch stays valid.
 - Session restore: the tab is new, so `docs.len() - 1` is still the opened one.
 - Callers left on `open_path` / `open_at`, a picture on purpose: explorer Enter and click, Open File, Go to File, recent files, welcome page, command line, links without a line.
-- Round 2, every place job and dialog that finds its tab by document id (`DocRef`), and what a switch to the picture does to it. All of them hold the tab's own file as a key, so the picture goes behind a waiting one:
-  - `start_save` and `finish_save` (ctrl+s, Save As, Replace, Keep mine, Save on close): own file and target.
-  - `save_as_remote` and `answer_replace` checks: the own file is new in round 2.
-  - `ask_change` check, `reload_remote`, `recheck_at`, `recheck_media`: own file. Reload asked during the read was dropped too; now it runs first.
-  - `open_as_picture` itself: `picture_ask`.
-  - dialogs with a `DocRef` (Save As, Replace, external change, close, deleted): `drain` waits while one is open, so the document cannot change under it; its answer is a waiting job then.
-  - explorer rename, move and delete: found by path; they run first, the picture then takes the new path. The delete's list of unsaved documents (id and revision) never has a tab that could switch.
+- Round 3 (replaces the round 2 list, whose sentence "all of them hold the tab's own file as a key" was wrong once the tab got a new path). "Open as Picture" (`show_picture`) is the only step that gives a text tab a new document. Every place job and dialog that finds its tab by document id (`DocRef`) or by path, and what that step does to it:
+  - By document, and the document is one of its keys (`doc_key`), so the picture goes behind it whatever path the tab has by then: `start_save` and `finish_save` (ctrl+s, Save As, Replace, Keep mine, Save on close); the Save As check in `save_as_remote`; the second check of `answer_replace` (both through `target_keys`); `to_picture` itself, which also has `picture_ask`.
+  - By document, with the tab's file as its only key: the check of `ask_change`, `reload_remote`, the running part of `recheck_at` and of `recheck_media`. Each has its own path check and ends when the tab's path is no longer the one it was asked for, so a new path ends it with or without a switch; with the same path the picture waits behind it by the file. None of them writes a file. Text typed and not saved is kept by `only_copy` (asked when the switch starts and again at its read's answer), not by the order of jobs, so a save question that never comes cannot lose text.
+  - By path: explorer rename, move and delete (`run_paths`), the start of `recheck_at`, `open_form`. Each acts on the tab that has the path when it starts. Asked before the picture, it runs first and the picture takes the new path; asked after it under a name the tab no longer has, the server refuses it and its own message says so. The delete's list of unsaved documents (id and revision) never has a tab that could switch.
+  - Dialogs with a `DocRef` (Save As, Replace, external change, close, deleted): `drain` waits while one is open, so the document cannot change under it; its answer then becomes one of the jobs above.
   - LOCAL: every job runs at once, none waits.
+- Round 3, `doc_key`: read by `PlaceJob::shares` only (through `blocked`, `later_waits` and the order test in `drain`). `recheck_media` takes the file from `keys.first()`; its keys come from `recheck_at` and hold no document. The key is never sent to a server and never shown (the notice shows `what`).
 - Round 2, `View.picture_ask`: read by `asked_tab` and `finish_open` only; a new `View` starts at 0; not in the session file.
 - Round 2, active tab: a search result's `TabMark` sees no extra switch from a late picture.
 - Round 1, `App.recent`: read by the welcome page and `/recent`; text over a picture now moves the file up there, LOCAL only (`open_form` in app.rs is LOCAL). A server path still never gets there.
@@ -104,6 +114,13 @@ All tests are MP-4T's, in `media_svg_tests.rs`, for LOCAL and SSH unless noted:
 - find box open, file changed on disk to other text of the same length between two switches: the new matches show
 - release of the mouse after a server's answer replaced the picture during a pan: `app.media.drag` is `None`, no text selected
 
+Round 3 (the brief's list), written before the code:
+- a job that finds its tab by an id or path that another job changes: test `media_svg_tests.rs::a_save_as_asked_after_the_picture_is_done_when_a_rename_came_first` and `media_svg_tests.rs::a_second_save_as_asked_after_the_picture_is_done_too`
+- a queue in which two jobs wait on each other for ever: the same two tests end in `quiet`, which fails when a job never leaves the queue; two asks on one tab: existing `media_svg_tests.rs::a_late_picture_leaves_the_tab_the_user_went_to`. By the code: a job waits only for entries before it; the picture moves back only behind a later entry and then has none after it
+- a claim that is not released on error, closed tab or dropped link: n-a: there is no claim beside the list entry. The document is one more key of the entry, and an entry leaves the list before its answer is applied, on an error, on a worker that ends without an answer, and in `clear`
+- a test that passes without the guard it names: both new tests look at the tab right after the rename's or the first Save As's answer was applied, where the old code either shows the picture or reads for it; see `## Fix round 3`
+- a test bound to a short real time: n-a for the result: the two held files are jobs that end when the test drops their sender; `PATIENCE` only bounds a wait that never ends
+
 ## For the tests
 - Routes: `App::open_text` app.rs:924; `place_jobs::{open_text_at_then 543, open_as_picture 629}`; `commands::file::open_as_text` file.rs:775; `run(&mut app, "file.open_as_text")` and `"file.open_as_picture"`.
 - State: `media::{svg_picture 511, svg_text 516, is, tab}`; `app.media.text_at` media.rs:113 (cells of the label after a frame); `app.media.drag`.
@@ -124,6 +141,11 @@ The whole final diff was read once against AC-13, AC-14, SEC-MP-14 and the failu
 - Known and accepted: a server file whose tab was closed while its text was on the way opens in a new tab, as every open on a server does.
 - Round 1: the diff of the three files read once against the findings, the failure cases and `## New states`. LOCAL keeps its direct route (`media::open` looks at the file itself). `seen` was the first idea for the check; it refuses a permitted link out of the folder, `read_media` does not.
 - Round 2: the diff of the four files read once against both findings, the failure cases and `## New states (round 2)`. Two picture requests that each let the other go first would never end; the number per tab rules that out.
+- Round 3: the diff of place_jobs.rs and media_svg_tests.rs read once against the finding, the brief's failure cases, `## Readers` and `## New states (round 3)`.
+  - The reviewer's way (the keys the switch was queued with) was traced first and leaves a rest: rename the file, rename its folder, picture, Save As. The Save As then holds a path that is neither the one the switch was queued with nor the one the tab has. So the order is now by the document, which no rename changes.
+  - First idea for the tests was to cut the link again and apply one answer; under a cut link the rename's answer also re-reads the explorer and re-registers the watch, which I could not run here. The tests hold two files with jobs of their own instead, on a link that answers.
+  - Checked that the new key changes no existing count: two jobs of one document always shared the tab's file already, except after a new path or on a document without a file (two Save As of one untitled document now run one after the other, in the order asked).
+  - A comment I wanted on `PlaceJob.keys` was refused by the comment guard (the block there is longer than 3 lines already); the sentence is on `doc_key` instead.
 
 ## Fix round 1
 | Finding | Reply | Change | How a test sees it |
@@ -149,6 +171,8 @@ The read of a server's file before the switch (place job on that file):
 - The file can still be deleted on the server between the good read and the picture's own first read (the next frame). That window is not closed.
 - An SVG is sent twice on a switch over SSH (the check, then the picture), once more for each time a later request goes first; at most 8 MiB each.
 - A link out of the server's folder whose permission was not given in this session keeps its text and shows the error; it is not asked for from this command.
+- Round 3: a Save As that still waits when the user closes its tab ends without a message, as every job of a closed tab does (`finish_save` says so in its comment). Not part of this finding and not changed.
+- Round 3: a waiting reload or save question is not ordered by the document; see `## Readers` for why nothing is lost there.
 
 ## Fix round 2
 Line numbers of place_jobs.rs, app.rs and commands/** in `## Files`, `## For the tests` and here are those after round 2; the round 1 table keeps its own.
@@ -187,6 +211,52 @@ What a test sees (SSH unless noted; `logo.svg` saved text tab, the read or check
 - a question of the save open: the queue is held as for every job; after the answer the save goes first again.
 - link lost: the disconnected message, text kept. Quit: nothing is written by the switch.
 
+## Fix round 3
+Escalation. Line numbers of place_jobs.rs here are those after round 3.
+
+Root cause: a job finds its tab by the document's id, but the queue orders jobs by file paths. The two were taken for the same thing ("every such job shares the tab's file"). A tab's path changes while jobs wait (explorer rename, Save As), its document id changes only at the switch to the picture. So a Save As that was queued under the old name and the switch that starts under the new name shared no key, the switch went first, and the Save As then looked for a document that was gone. Rounds 1 and 2 each added one more path to compare; the class stays open as long as paths stand in for the tab.
+
+| Finding | Reply | Change |
+|---|---|---|
+| major, Save As dropped when the tab got a new path before the switch starts | fixed, by the document instead of the queued keys | `doc_key` (place_jobs.rs:203): the tab's document as one more key of a job. `to_picture` (677), `start_save` (1021) and `target_keys` (1435, both Save As checks) hold it. `blocked`, `later_waits` and `drain` are unchanged: the switch now goes behind every waiting save or Save As of its tab, and waits for a running one, whatever name the tab has |
+
+Not taken: the reviewer's way (hand the switch the keys it was queued with). It closes the two listed cases but not the class: after "rename the file, rename its folder, picture, Save As" the waiting Save As holds `dir/b.svg`, the switch was queued with `dir/a.svg` and starts on `dir2/b.svg`.
+
+Asked in every order while the link hangs (rename R, Save As S, picture P, "Open as Text" T, search result with a line L):
+- S after P, any R or S before P: S is written, then the picture (new). R after P: R first, the picture takes the new name (as before).
+- P after S: P waits for S (as before, now also by the document).
+- T or L after P: `keep_text` ends P, the text stays (as before). P after T or L: the picture.
+- typed text: `only_copy` refuses P with one message, at its start and at its read's answer (as before); a save asked with it runs first, then the picture.
+- a save that fails: its own message, text kept or the picture decided with the tab as it is.
+
+What the new tests see (SSH, `a.svg` saved and open as text; the tests hold `a.svg` and `copy.svg` with jobs of their own):
+| Case | Result |
+|---|---|
+| rename to `b.svg`, picture, Save As `copy.svg`; `a.svg` let go | tab is `b.svg`, still text, same document id; a notice says the open of `b.svg` waits for the earlier call |
+| then `copy.svg` let go | `b.svg` and `copy.svg` on the server with the text, nothing on the other place, one tab, `copy.svg` as a picture |
+| Save As `b.svg`, picture, Save As `copy.svg` | the same two results |
+
+Red without the fix, by the code (nothing was run): after the first answer the old `to_picture` has the keys {`b.svg`} and the waiting Save As {`copy.svg`, `a.svg`}, so it does not move back. It then either shows the picture (the tab is no text, `is_text_of` fails) or its read still runs (the notice says "waiting for the server", not "waits for the earlier server call"). The Save As cannot start meanwhile, because `copy.svg` is held, so no order of answers lets the old code pass.
+
+Test findings of the MP-4T review, same file:
+| Finding | Reply | Change |
+|---|---|---|
+| 1 minor, `a_switch_asked_twice_...` stays green when the label's press is ignored | fixed | after the press: three jobs wait (the held file, the command, the press) |
+| 2 minor, the reverse order of `picture_and_save_as` goes red only by reply order | fixed | `picture_and_save_as` asserts for both orders that exactly one of the two requests says "waits for the earlier server call"; side by side both say "waiting for the server". Red when neither the tab's file nor its document is among the check's keys |
+| 3 minor, shared helpers | left alone, as the leader said |
+
+Expected values after this round: no count of waiting jobs changed (`hold_switch` 1, `picture_and_save_as` 2, the check test at least 3).
+
+## New states (round 3)
+One more key per job (`doc_key`), no new job, thread or stored value:
+- quit, workspace or place left: `clear` drops the entries with their keys.
+- tab closed: the entry still leaves the list at its turn; its `DocRef` finds nothing, as before.
+- error or a worker that ends without an answer: the entry is removed before the message.
+- link lost: each job gives its own disconnected message; the picture after a failed save looks at the tab again.
+- a second request on the tab: it shares the document, so it waits its turn; two Save As of one tab now run in the order asked even when the tab was renamed between them.
+- input changing (the path): this is the case the key is for.
+- a call that never returns: the entry stays, and the picture waits behind it, as behind any job on its file; every server call has its deadline.
+
 ## Commands
 - `rustfmt --edition 2024` on the 14 changed Rust files.
 - `run-heavy.sh cargo check -p vr-ide --all-targets`, full output in `qa-artifacts/MP-4C/check.log`:
@@ -206,57 +276,68 @@ exit 0
     Finished `dev` profile [unoptimized] target(s) in 20.22s
 exit 0
 ```
+- Round 3: `rustfmt --edition 2024` on place_jobs.rs and media_svg_tests.rs (14:05, the last edit of both), then the same check through `run-heavy.sh` as a background task (ended 14:10), no warning, full output in `qa-artifacts/MP-4C-r3/check.log`:
+```
+   Compiling vr-remote v0.3.1 (/home/vu-dev/DEV/vr-ide/crates/vr-remote)
+    Checking vr-ide v0.3.1 (/home/vu-dev/DEV/vr-ide/crates/vr-ide)
+    Finished `dev` profile [unoptimized] target(s) in 10.44s
+exit 0
+```
+- Round 3: `cargo fmt --all --check` (14:06, after the last edit), output in `qa-artifacts/MP-4C-r3/fmt.log`: no output, exit 0.
+- Round 3: `rule-checks.sh comments MP-4C`: every line tagged `other`.
 - No test, build or clippy run (batch mode). Snapshots expected to change: none.
 
 ## Tests for the gate
 - Changed: `commands::search::open_again_tests::the_result_of_an_open_server_picture_that_failed_reads_it_again` (file renamed to `a.png`, since a result opens an SVG as text).
 - New ones: MP-4T.
+- Round 3, in `media_svg_tests.rs`, compiled, not run:
+  - new `a_save_as_asked_after_the_picture_is_done_when_a_rename_came_first`: explorer rename, picture, Save As while the tab's file is busy. Fails when the switch does not go behind a Save As that was queued under the tab's old name.
+  - new `a_second_save_as_asked_after_the_picture_is_done_too`: Save As, picture, second Save As. Fails for the same reason; both run `a_new_name_then_the_picture_then_save_as`.
+  - changed `a_switch_asked_twice_while_the_file_is_busy_gives_one_text_tab`: also fails when the label's press asks nothing.
+  - changed helper `picture_and_save_as` (used by `save_as_and_the_picture_asked_together_are_both_done` and `a_replace_question_between_the_two_is_answered_before_the_picture`): also fails when the two requests run side by side.
+  - If one of the new tests is red at the gate, look first at: the count of five waiting jobs (two held files, the rename or first Save As, the picture, the Save As); the notice text `b.svg: waits for the earlier server call` (it relies on the server's path being shown as `b.svg`); each held file costs one wait of 300 ms (`JOB_WAIT`) when it is asked.
 
 ## Rule compliance
+Round 3. Earlier rounds' tables are in the commits of those rounds.
+
 | Rule | Status | Evidence |
 |---|---|---|
-| AC-13 | pass | en.toml:113, 114, 786, 787 and vi.toml:110, 111, 782, 783; README and docs are MP-4D |
-| AC-14 | pass | explorer_menu.rs:237, palette.rs:82, media_view.rs:80 (label), file.rs:805 (picture), session.rs:182, search.rs:1295 and 1318, links.rs:690; compiled, tests in MP-4T |
-| SEC-14 | pass | SEC-MP-14: app.rs:986 `replace_doc` takes a new document; place_jobs.rs:739 `only_copy` refuses unsaved text and a file that is gone, asked again after the read; place_jobs.rs:554 `find_form` keeps one tab per path; reload and recheck in `## Readers` |
-| USER-5 "One key per command, no alternative/fallback keys" | pass | no keymap file in the diff: both commands have no default key |
-| USER-21 "code, comments, tests never name the user's other projects, customers, hosts, accounts or company; neutral placeholders." | pass | `git diff -- crates`: only `a.png` as a name |
-| USER-25 "user texts use plain everyday language, short sentences" | pass | en.toml:786, 787, vi.toml:782, 783 |
-| BASE-1 | pass | `## Files`: files of the board row only, plus the capabilities line |
-| BASE-2 | pass | `open_path`, `open_at`, `open_at_then` and `DialogAction::OpenOutside` keep their signatures |
-| BASE-3 | pass | tests come with MP-4T (board row); `## Failure cases` and `## For the tests` are its input |
-| BASE-4 | pass | `## Commands`, rounds 1 and 2 included |
-| BASE-5 | pass | the check ran through `run-heavy.sh` (`## Commands`) |
-| BASE-6 | pass | `rule-checks.sh comments MP-4C`: every line tagged `other`, none `history`, `names-next-line` or `long-block` |
-| BASE-7 | pass | no commit made |
-| BASE-9 | pass | file.rs:794, 805 and explorer_menu.rs:305 check the tab or row again before they open |
+| BASE-1 | pass | `git status --short`: of the product tree only place_jobs.rs and media_svg_tests.rs changed; app.rs, commands/file.rs, commands/search.rs, media.rs and media_video_tests.rs not touched |
+| BASE-2 | pass | no signature, command, text or file format changed; `doc_key` is private and only widens the keys of three jobs |
+| BASE-3 | pass | `## Fix round 3`, "Red without the fix": reasoned from the code, nothing run (batch mode) |
+| BASE-4 | pass | `## Commands`, round 3 |
+| BASE-5 | pass | the check ran through `run-heavy.sh`; it ended with exit 0, nothing is running |
+| BASE-6 | pass | `rule-checks.sh comments MP-4C`: only `other`; the three new comments are English, at most 3 lines, say a trap, no history |
+| BASE-9 | pass | unchanged second look at the read's answer (place_jobs.rs:712 to 720: tab, choice, waiting jobs, path, unsaved text); `later_waits` there now also sees a job that holds the document |
 | BASE-11 | pass | no stash, checkout, restore or reset |
-| BASE-14 | pass | the check ran as a background task, no wait loop |
-| BASE-16 | pass | `## Reuse` and `## Fix round 1`; one line added to `.ai-dev-team/capabilities.md` |
+| BASE-14 | pass | the check was a background task; the turn ended until its end was announced |
+| BASE-16 | pass | `## Reuse`, round 3 rows |
 | BASE-18 | pass | no agent started |
-| BASE-19 | pass | `## Progress` |
-| BASE-20 | pass | `candidates` and `ask_outside` changed: every caller found by grep (palette.rs, media.rs, place_jobs.rs); round 2: `replace_doc` has three callers, two set the active tab themselves, `show_picture` leaves it on purpose |
-| BASE-23 | pass | `## Readers`, last line, and `## Files`: menu, palette, label, search, link, New File, session; LOCAL and SSH both in file.rs:775; "Open as Picture" LOCAL and SSH both in `to_picture`, place_jobs.rs:653 |
-| BASE-24 | pass | no index or history command |
-| BASE-32 | pass | D-MP-1, D-MP-3, D-MP-12 kept (`## Decisions`) |
-| BASE-34 | pass | round 1: the guard refused one read-only search (a shell loop with `sed -n`) as a file-writing script; the same lines were read with plain `grep` calls, nothing was written by either |
-| BASE-38 | pass | rustfmt on changed files only; `git status` shows no other file |
-| BASE-47 | pass | `## Readers`, round 2 list of every job that finds its tab by document id |
-| BASE-54 | pass | build output and log only in `qa-artifacts/MP-4C/` and `qa-artifacts/MP-4C-r1/` |
-| BASE-56 | pass | one flag through the existing routes; no option or setting added; round 2: one number per tab and one queue end, no option |
-| COST-1 | pass | `run-heavy.sh cargo check` only |
-| COST-2 | pass | no test, build or clippy run |
-| COST-3 | pass | no sleep or polling; the end of the check was announced |
-| COST-5 | pass | the background check ended; nothing left running |
-| COST-8 | pass | batched reads, edits in one pass; the refused search is under BASE-34 |
-| COST-16 | pass | check output in `qa-artifacts/MP-4C/check.log` and `qa-artifacts/MP-4C-r1/check.log`, `check-r2.log` |
-| COST-31 | pass | `## Failure cases`, `## New states (round 1)`, `## New states (round 2)`, `## Self-review` |
-| COST-37 | pass | `RUSTC_WRAPPER=sccache`, target dir of the task |
-| COST-38 | pass | the check ran after the last edit; `## Tests for the gate` |
+| BASE-19 | pass | `## Progress`: first round 3 line at 13:53, before the first edit |
+| BASE-23 | pass | menu, palette, label and key all end in `open_as_picture` → `to_picture` (677); Save As dialog, Replace answer, `file.save_as` with a path, ctrl+s and Save on close end in `target_keys` (1435) or `start_save` (1021); search result and "Open as Text" keep `keep_text`; rename is found by path (`## Readers`) |
+| BASE-24 | pass | no index or history command; only `git status` and `git diff` |
+| BASE-25 | pass | clippy (the workspace guard) not run: batch mode, it runs at the gate. `cargo fmt --all --check`: no output, exit 0 (`## Commands`) |
+| BASE-27 | pass | the new tests use `window(true)`: temporary folders of `two_places`, an in-process server |
+| BASE-32 | pass | D-MP-3 and D-MP-12 not touched: `only_copy`, `media.gone`, the session and Go to Line are as before |
+| BASE-38 | pass | `rustfmt` on place_jobs.rs and media_svg_tests.rs only |
+| BASE-42 | pass | the held files end when the test drops their sender; `PATIENCE` only bounds a hang; no result depends on an answer within `JOB_WAIT` |
+| BASE-47 | pass | `## Readers`, the round 3 list: by document with the key, by document with the file only, by path, dialogs, LOCAL |
+| BASE-54 | pass | logs and the copy of the notes in `qa-artifacts/MP-4C-r3/`; target dir `qa-artifacts/MP-4C-r1/target-dev` as the brief names it |
+| BASE-56 | pass | one private function of one line and one key more in three places; no new field, parameter, state or text |
+| COST-1 | pass | one `run-heavy.sh cargo check`, started once |
+| COST-3 | pass | no sleep, no reading of the running task's output |
+| COST-5 | pass | nothing left running |
+| COST-8 | pass | batched reads; one refused edit (BASE-6 guard on `PlaceJob.keys`) dropped, not routed around |
+| COST-16 | pass | `qa-artifacts/MP-4C-r3/check.log`, `fmt.log`; only their summary read |
+| COST-26 | pass | only the round's two files and the functions they call were read and changed |
+| COST-31 | pass | `## Failure cases` (round 3 list, before the code), `## New states (round 3)`, `## Self-review` |
+| COST-38 | pass | only the check, after the last edit (14:05, check ended 14:10); `## Tests for the gate` |
+| AC-14 | pass | both forms stay reachable in the same tab; the form asked last wins (`## Fix round 3`, orders); compiled, tests at the gate |
+| SEC-14 | pass | SEC-MP-14: the switch still puts in a fresh document (`show_picture`), refused over unsaved text at its start and at its answer; no route to an editable placeholder added |
+| USER-21 "README, docs, code comments, tests, test data, snapshots, mockups, commit messages and team notes never name the user's other projects, customers, hosts, key files, accounts or company" | pass | new names in code, tests and notes: `a.svg`, `b.svg`, `copy.svg`, `busy` |
 
-n-a: BASE-8 (no new dependency) · BASE-10 (merged into COST-26) · BASE-12, BASE-13 (nothing outside the repo, nothing untracked deleted) · BASE-15 (no process stopped) · BASE-17, BASE-22 (no toolchain change, no new config or key name) · BASE-21 (no secrets)
-n-a: BASE-25 (batch mode: the brief forbids clippy here, the guard runs at the gate) · BASE-26, BASE-28, BASE-36, BASE-39 (no rewrite, third-party code, app scope or schema) · BASE-27 (no test written) · BASE-29, BASE-30, BASE-31, BASE-33, BASE-40, BASE-41, BASE-43 (no browser, shared data, container or other environment)
-n-a: BASE-35, BASE-45, BASE-52 (leader records) · BASE-37, BASE-46, BASE-48 (no runtime defect, runtime evidence or machine state reported) · BASE-42, BASE-44, BASE-53, BASE-55 (no test settings, fake backend, stored server value or web screen) · BASE-49 (no program's usage had to be looked up) · BASE-50 (no draft test or temporary file in the project) · BASE-51 (no experiment on a project file)
-n-a: COST-4, COST-9 (merged) · COST-6, COST-7, COST-13 (no audit, page read or script kept) · COST-10, COST-11, COST-15, COST-18, COST-26, COST-28 (no test run in batch mode, no goldens) · COST-39 (no test written)
-n-a: COST-12, COST-14, COST-22, COST-27, COST-29, COST-32, COST-33, COST-34, COST-35, COST-36, COST-40 (leader rules) · COST-17, COST-19, COST-20, COST-21, COST-23, COST-24, COST-25, COST-30 (no images, sweep, re-check, long run, load or review)
+n-a: AC-13 (no text added or changed; the used keys `rfile.queued`, `rfile.job_open` exist in en.toml and vi.toml)
+n-a: BASE-15 (no process stopped) · BASE-51 (no red-proof mutation, debug line or experiment on a project file: batch mode allows no run; the copy in `qa-artifacts/MP-4C-r3/` is of the notes)
 
 DONE MP-4C
+

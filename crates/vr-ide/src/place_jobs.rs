@@ -197,6 +197,13 @@ fn later_waits(app: &App, keys: &[At]) -> bool {
         .is_some_and(|later| later.iter().any(|j| j.shares(keys)))
 }
 
+/// A tab's document as a key beside its file: the tab's path changes under a waiting job (a
+/// rename, a Save As), its document does not. The name holds a NUL byte, so no file has it and
+/// no folder is above it.
+fn doc_key(place: PlaceId, doc: u64) -> At {
+    At::new(place, format!("\0doc{doc}"))
+}
+
 /// Queues `start` behind the jobs on `keys`; [`drain`] calls it once their answers are applied.
 fn defer(app: &mut App, what: String, keys: Vec<At>, start: impl FnOnce(&mut App) + 'static) {
     let notice = app.tf("rfile.queued", &[("what", &what)]);
@@ -648,8 +655,8 @@ pub(crate) fn keep_text(app: &mut App, i: usize) {
 }
 
 /// Does the "Open as Picture" `ask` unless a later choice replaced it. The switch gives the tab
-/// a new document, which no job begun for the old one finds: jobs that wait on the file go first.
-/// A server's file is read once before the text goes.
+/// a new document, which no job begun for the old one finds: jobs that wait for the document or
+/// on the file go first. A server's file is read once before the text goes.
 fn to_picture(app: &mut App, doc_ref: DocRef, ask: u64) {
     let Some(i) = asked_tab(app, &doc_ref, ask) else {
         return;
@@ -667,7 +674,7 @@ fn to_picture(app: &mut App, doc_ref: DocRef, ask: u64) {
     let name = shown(app, &path);
     let place = place_of(app, i);
     let at = At::new(place, path.clone());
-    let keys = vec![at.clone()];
+    let keys = vec![at.clone(), doc_key(place, doc_ref.id)];
     let what = app.tf("rfile.job_open", &[("name", &name)]);
     if later_waits(app, &keys) {
         defer(app, what, keys, move |app| to_picture(app, doc_ref, ask));
@@ -1011,7 +1018,7 @@ fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::
     // are both files of that place.
     let place = place_of(app, i);
     let name = shown(app, &job.target);
-    let mut keys = vec![At::new(place, job.own.clone())];
+    let mut keys = vec![At::new(place, job.own.clone()), doc_key(place, job.doc.id)];
     if job.target != job.own {
         keys.push(At::new(place, job.target.clone()));
     }
@@ -1422,13 +1429,15 @@ fn untitled_shadow(target: &Path) -> PathBuf {
 
 // ---- save as ----------------------------------------------------------------------------------------
 
-/// The keys of a check of the Save As `target` of tab `i`: the tab's own file too, so an "Open
-/// as Picture" asked meanwhile waits and the check's answer still finds the document.
+/// The keys of a check of the Save As `target` of tab `i`: the tab's own file and its document
+/// too, so an "Open as Picture" asked meanwhile waits and the check's answer still finds the
+/// document.
 fn target_keys(app: &App, i: usize, target: &Path) -> Vec<At> {
     let place = place_of(app, i);
     std::iter::once(target)
         .chain(app.docs[i].path.as_deref())
         .map(|p| At::new(place, p))
+        .chain([doc_key(place, app.docs[i].id())])
         .collect()
 }
 

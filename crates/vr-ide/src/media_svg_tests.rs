@@ -679,6 +679,8 @@ fn a_switch_asked_twice_while_the_file_is_busy_gives_one_text_tab() {
     let label = fx.t.app.media.text_at;
     run(&mut fx.t.app, "file.open_as_text");
     click(&mut fx.t.app, (label.x, label.y));
+    // The held file, the command and the label's press.
+    assert_eq!(place_jobs::pending(&fx.t.app), 3, "the press asked nothing");
     // The picture stays until the text is there.
     fx.is_picture(0, SVG);
     quiet(&mut fx.t.app);
@@ -1003,6 +1005,10 @@ fn picture_and_save_as(name: &str, picture_first: bool) -> (Fx, Link) {
         run(&mut fx.t.app, "file.open_as_picture");
     }
     assert_eq!(place_jobs::pending(&fx.t.app), 2, "{name}");
+    // The second of the two waits for the first; side by side, both would say "waiting".
+    let said = notices(&fx.t.app);
+    let queued = said.matches("waits for the earlier server call").count();
+    assert_eq!(queued, 1, "{name}, picture first: {picture_first}: {said}");
     (fx, link)
 }
 
@@ -1061,6 +1067,78 @@ fn a_replace_question_between_the_two_is_answered_before_the_picture() {
             fx.is_picture_tab_of(name, 0);
         }
     }
+}
+
+/// A job on `name` that no server answers: it ends when the returned sender is dropped.
+fn busy(fx: &mut Fx, name: &str) -> Sender<()> {
+    let (go, wait) = mpsc::channel::<()>();
+    let keys = vec![fx.path(name)];
+    let work = move || {
+        let _ = wait.recv();
+    };
+    let app = &mut fx.t.app;
+    let r = place_jobs::run_paths(app, fx.place, keys, "busy".into(), work, |_, _, _| ());
+    assert!(r.is_none(), "{name} was not kept busy");
+    go
+}
+
+/// Runs the app until tab 0 has the name `name`.
+fn until_named(fx: &mut Fx, name: &str) {
+    let (path, end) = (Some(fx.path(name)), Instant::now() + PATIENCE);
+    while fx.t.app.docs[0].path != path {
+        assert!(Instant::now() < end, "never {name}: {}", notices(&fx.t.app));
+        std::thread::sleep(Duration::from_millis(1));
+        fx.t.app.tick(Instant::now());
+    }
+}
+
+/// `rename` asks for the name `b.svg` for the tab of `a.svg` while that file is busy; then the
+/// picture is asked for, then Save As `copy.svg`. The Save As waits with the name the tab had
+/// when it was asked, and the picture still goes behind it.
+fn a_new_name_then_the_picture_then_save_as(rename: impl FnOnce(&mut Fx)) {
+    let mut fx = window(true);
+    fx.text();
+    let before = documents(&fx.t.app);
+    let own = busy(&mut fx, "a.svg");
+    rename(&mut fx);
+    run(&mut fx.t.app, "file.open_as_picture");
+    let target = busy(&mut fx, "copy.svg");
+    save_as(&mut fx.t.app, "copy.svg");
+    assert_eq!(place_jobs::pending(&fx.t.app), 5, "{}", notices(&fx.t.app));
+    fx.t.app.notices.clear();
+    drop(own);
+    until_named(&mut fx, "b.svg");
+    // The picture had its turn in the same pass: it is neither shown nor being read.
+    fx.is_text_of("b.svg", 0, SVG);
+    assert_eq!(documents(&fx.t.app), before);
+    let said = notices(&fx.t.app);
+    let waits = "b.svg: waits for the earlier server call";
+    assert!(said.contains(waits), "{said}");
+    drop(target);
+    quiet(&mut fx.t.app);
+    let said = notices(&fx.t.app);
+    for name in ["b.svg", "copy.svg"] {
+        let file = fs::read_to_string(fx.disk.join(name));
+        assert_eq!(file.ok().as_deref(), Some(SVG), "{name}: {said}");
+    }
+    assert!(!fx.other.join("copy.svg").exists());
+    assert_eq!(fx.t.app.docs.len(), 1);
+    fx.is_picture_tab_of("copy.svg", 0);
+}
+
+#[test]
+fn a_save_as_asked_after_the_picture_is_done_when_a_rename_came_first() {
+    a_new_name_then_the_picture_then_save_as(|fx| {
+        let (dir, path) = (fx.t.local.clone(), fx.path("a.svg"));
+        let app = &mut fx.t.app;
+        let r = crate::commands::explorer::rename_in_at(app, fx.place, &dir, &path, "b.svg");
+        assert_eq!(r, Ok(None), "the rename did not wait");
+    });
+}
+
+#[test]
+fn a_second_save_as_asked_after_the_picture_is_done_too() {
+    a_new_name_then_the_picture_then_save_as(|fx| save_as(&mut fx.t.app, "b.svg"));
 }
 
 #[test]
