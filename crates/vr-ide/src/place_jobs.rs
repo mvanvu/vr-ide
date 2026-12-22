@@ -703,10 +703,16 @@ fn to_picture(app: &mut App, doc_ref: DocRef, ask: u64) {
         keys.clone(),
         what,
         move || {
-            // Not `seen`: it refuses a link out of the folder even after the user's yes.
-            fs.ok_or_else(place_gone)?
-                .read_media(&at, vr_media::MAX_SVG_FILE, false)
-                .map(|_| ())
+            let fs = fs.ok_or_else(place_gone)?;
+            // `read_media` counts as "seen as a picture", but the text may stay in the tab: only
+            // for a link out of the folder, which nothing else reads after the user's yes.
+            match fs.read_bytes(&at, vr_media::MAX_SVG_FILE) {
+                Err(e) if matches!(doc_failure(&e), Some(FsFailure::OutsideRoot { .. })) => {
+                    fs.read_media(&at, vr_media::MAX_SVG_FILE, false)
+                }
+                r => r,
+            }
+            .map(|_| ())
         },
         move |app, r, _| {
             let Some(i) = asked_tab(app, &doc_ref, ask) else {
@@ -1738,9 +1744,62 @@ fn recheck_media(app: &mut App, i: usize, what: String, keys: Vec<At>, quiet: bo
             };
             match seen {
                 Ok(seen) => crate::media::checked(app, i, is_absent(&seen), quiet),
-                // The next reconnect lists the files that changed meanwhile.
+                // The next reconnect asks again ([`recheck_media_tabs`]).
                 Err(e) if is_disconnected(&e) => {}
                 Err(_) => crate::media::checked(app, i, false, quiet),
+            }
+        },
+    );
+}
+
+/// SSH place `place` has its link again: each of its picture and video tabs reads its file again
+/// when it is shown (at once for a video's player), and one job asks which files are gone or
+/// back, for the marks of the hidden tabs. No notice.
+pub(crate) fn recheck_media_tabs(app: &mut App, place: PlaceId) {
+    let mut tabs = Vec::new();
+    for i in 0..app.docs.len() {
+        if place_of(app, i) != place || !crate::media::is(app, i) {
+            continue;
+        }
+        let Some(path) = app.docs[i].path.clone() else {
+            continue;
+        };
+        // A deleted file keeps its mark until the server says that it is back.
+        if app.docs[i].disk_state != DiskState::DeletedOnDisk {
+            crate::media::checked(app, i, false, true);
+        }
+        tabs.push(path);
+    }
+    let Some(fs) = fs_of(app, place).filter(|_| !tabs.is_empty()) else {
+        return;
+    };
+    let what = app.tf(
+        "rfile.job_check",
+        &[("name", &crate::remote::host(app, place))],
+    );
+    run_on(
+        app,
+        place,
+        Vec::new(),
+        what,
+        move || -> Vec<(PathBuf, bool)> {
+            tabs.into_iter()
+                .filter_map(|path| {
+                    let seen = fs.seen(&At::new(place, path.clone())).ok()?;
+                    Some((path, is_absent(&seen)))
+                })
+                .collect()
+        },
+        move |app, answers, _| {
+            for (path, gone) in answers {
+                let marked = find(app, place, &path)
+                    .filter(|&i| crate::media::is(app, i))
+                    .map(|i| app.docs[i].disk_state == DiskState::DeletedOnDisk);
+                // Asked again: this job holds no file, so its answer may be older than a change
+                // the watcher told meanwhile.
+                if marked.is_some_and(|m| m != gone) {
+                    recheck_at(app, place, &path, true);
+                }
             }
         },
     );

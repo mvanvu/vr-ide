@@ -176,6 +176,7 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
             say(app, id, NoticeLevel::Info, text);
             // A place that had given up and was retried is live in its section again.
             crate::commands::explorer::sync_places(app);
+            crate::place_jobs::recheck_media_tabs(app, id);
         }
         // Open files of this place the server changed while the link was down (AC-R14):
         // reloaded when unmodified, marked changed when modified, one notice names them.

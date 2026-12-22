@@ -240,6 +240,21 @@ pub struct RootInfo {
     pub ino: u64,
 }
 
+/// Moves the entries of `from` and below to `to`; what `to` and below held is dropped.
+fn move_entries<V>(map: &mut HashMap<PathBuf, V>, from: &Path, to: &Path) {
+    map.retain(|p, _| !p.starts_with(to));
+    let moved: Vec<PathBuf> = map
+        .keys()
+        .filter(|p| p.starts_with(from))
+        .cloned()
+        .collect();
+    for p in moved {
+        if let (Some(v), Ok(rest)) = (map.remove(&p), p.strip_prefix(from)) {
+            map.insert(to.join(rest), v);
+        }
+    }
+}
+
 /// What this place knows about a file it opened or saved.
 #[derive(Debug, Clone)]
 struct DocMeta {
@@ -273,6 +288,9 @@ pub(crate) struct Shared {
     pub(crate) remote: Remote,
     roots: Mutex<Vec<RootInfo>>,
     docs: Mutex<HashMap<PathBuf, DocMeta>>,
+    /// The version last seen (`None`: absent) of each file `read_media` read. Only for
+    /// [`RemoteFs::changed_docs`]: never the version a save expects.
+    media: Mutex<HashMap<PathBuf, Option<Token>>>,
     outside_ok: Mutex<HashSet<PathBuf>>,
     lost: Mutex<Vec<LostSave>>,
     cache: Cache,
@@ -385,21 +403,13 @@ impl Shared {
         if from == to {
             return;
         }
-        let mut docs = lock(&self.docs);
-        docs.retain(|p, _| !p.starts_with(to));
-        let moved: Vec<PathBuf> = docs
-            .keys()
-            .filter(|p| p.starts_with(from))
-            .cloned()
-            .collect();
-        for p in moved {
-            if let (Some(meta), Ok(rest)) = (docs.remove(&p), p.strip_prefix(from)) {
-                docs.insert(to.join(rest), meta);
-            }
-        }
+        move_entries(&mut lock(&self.docs), from, to);
+        move_entries(&mut lock(&self.media), from, to);
     }
 
     fn set_token(&self, p: &Path, token: Option<Token>, max_highlight: Option<u64>) {
+        // The file is held as text now: its text token is the one to compare.
+        lock(&self.media).remove(p);
         let mut docs = lock(&self.docs);
         let e = docs.entry(p.to_path_buf()).or_insert(DocMeta {
             token: None,
@@ -600,6 +610,7 @@ impl RemoteFs {
                 remote,
                 roots: Mutex::new(Vec::new()),
                 docs: Mutex::new(HashMap::new()),
+                media: Mutex::new(HashMap::new()),
                 outside_ok: Mutex::new(HashSet::new()),
                 lost: Mutex::new(Vec::new()),
                 cache: Cache::default(),
@@ -796,10 +807,15 @@ impl RemoteFs {
     /// a held save is left to that save's resend, which reports its own conflict.
     pub(crate) fn changed_docs(&self) -> Vec<PathBuf> {
         let held: HashSet<PathBuf> = lock(&self.sh.lost).iter().map(|l| l.path.clone()).collect();
-        let known: Vec<(PathBuf, Token)> = lock(&self.sh.docs)
+        let mut known: HashMap<PathBuf, Option<Token>> = lock(&self.sh.docs)
             .iter()
-            .filter(|(p, _)| !held.contains(*p))
-            .filter_map(|(p, m)| m.token.map(|t| (p.clone(), t)))
+            .filter_map(|(p, m)| m.token.map(|t| (p.clone(), Some(t))))
+            .collect();
+        // Over the text's token, which stays old when an SVG goes on as a picture.
+        known.extend(lock(&self.sh.media).iter().map(|(p, t)| (p.clone(), *t)));
+        let known: Vec<(PathBuf, Option<Token>)> = known
+            .into_iter()
+            .filter(|(p, _)| !held.contains(p))
             .collect();
         // A few hashes in flight at once: one by one, each a full round trip (and a read of the
         // file on the helper), many open files would hold `Reconnected` back for long.
@@ -808,7 +824,7 @@ impl RemoteFs {
         let check = || {
             while let Some((p, seen)) = known.get(next.fetch_add(1, Ordering::Relaxed)) {
                 match self.hash(p) {
-                    Ok(Some(now)) if now == *seen => {}
+                    Ok(now) if now == *seen => {}
                     Ok(_) => lock(&changed).push(p.clone()),
                     // Not answerable now (link down again, root closed): the next check or
                     // save finds out.
@@ -1188,7 +1204,11 @@ impl WorkspaceFs for RemoteFs {
     }
 
     fn seen(&self, path: &Path) -> Result<Seen, DocError> {
-        Ok(seen_of(self.hash(path)?.as_ref()))
+        let now = self.hash(path)?;
+        if let Some(known) = lock(&self.sh.media).get_mut(path) {
+            *known = now;
+        }
+        Ok(seen_of(now.as_ref()))
     }
 
     fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError> {
@@ -1207,6 +1227,7 @@ impl WorkspaceFs for RemoteFs {
         }
         let allow = self.sh.outside_allowed(path);
         let (bytes, token) = self.read_max(path, allow, max.min(MAX_FILE))?;
+        lock(&self.sh.media).insert(path.to_path_buf(), Some(token));
         Ok((bytes, seen_of(Some(&token))))
     }
 

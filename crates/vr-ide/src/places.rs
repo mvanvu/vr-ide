@@ -382,6 +382,7 @@ impl App {
         }));
         self.place_up(id, first, panel_tab);
         self.rewatch_place_tabs(id);
+        crate::place_jobs::recheck_media_tabs(self, id);
         Ok(id)
     }
 
