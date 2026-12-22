@@ -194,6 +194,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("links.rs", "local", 7),
     // The system opener's program is started on this machine.
     ("links.rs", "local-state", 1),
+    // A media tab of LOCAL: its size and whether the file is still there.
+    ("media.rs", "guarded", 2),
     // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the
     // package location), their folders and `/proc/self/exe`; never a server path.
     ("newest.rs", "local-state", 11),

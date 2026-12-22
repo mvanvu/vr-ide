@@ -319,6 +319,7 @@ fn handle_event(app: &mut App, event: Event) {
         // A button let go over another window never reports its release: a drag ends here.
         Event::FocusLost => {
             app.terminal.end_drag();
+            app.media.drag = None;
             app.clear_divider_hover();
         }
         _ => {}
@@ -366,7 +367,8 @@ where
     }
     Ok(StepOutcome {
         quit: app.quit,
-        next_wake: poll_interval(app),
+        next_wake: poll_interval(app)
+            .min(crate::media::next_wake(app, now).unwrap_or(Duration::MAX)),
     })
 }
 

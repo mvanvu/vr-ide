@@ -19,6 +19,7 @@ pub mod frontend;
 pub mod git;
 pub mod i18n;
 pub mod links;
+pub mod media;
 pub mod monitor;
 pub mod newest;
 pub mod place;

@@ -86,7 +86,8 @@ fn set_clipboard(app: &mut App, text: &str) -> CmdResult {
 }
 
 fn copy(app: &mut App, _: CmdArgs) -> CmdResult {
-    let Some(doc) = app.active_doc() else {
+    // A media tab has no text: the clipboard keeps what it holds.
+    let Some(doc) = app.active_doc().filter(|_| !crate::media::no_text(app)) else {
         return Ok(());
     };
     let text = selected_text(&doc.buffer).unwrap_or_else(|| current_line(&doc.buffer));

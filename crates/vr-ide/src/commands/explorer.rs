@@ -3354,6 +3354,7 @@ fn retarget(app: &mut App, place: PlaceId, from: &Path, to: &Path) {
             app.git.forget_doc(new);
         }
     }
+    crate::media::renamed(app);
     // The recent-files list holds LOCAL's files only (AC-R20).
     if place.is_local() {
         // Oldest first, so the moved entries keep their order at the front of the list.

@@ -73,7 +73,7 @@ pub fn app_entries(app: &crate::app::App, modified_only: bool) -> Vec<Entry> {
     let mut prefixes: Vec<(PlaceId, Option<String>)> = Vec::new();
     let mut out = Vec::new();
     for (i, d) in app.docs.iter().enumerate() {
-        if modified_only && !d.is_modified() {
+        if (modified_only && !d.is_modified()) || crate::media::is(app, i) {
             continue;
         }
         let place = crate::commands::file::doc_place(app, i);

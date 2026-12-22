@@ -140,6 +140,9 @@ pub enum SaveOutcome {
 /// Saves document `i` through `Document::save`. A file changed on disk is never replaced
 /// here: the external-change prompt opens and the user decides (D64).
 pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
+    if crate::media::refuse(app, i) {
+        return SaveOutcome::Failed;
+    }
     // A server document saves on a place job of its own place, through the server (R23),
     // whatever is focused.
     if on_server(app, i) {
@@ -216,6 +219,9 @@ pub fn prompt_external_change(app: &mut App, i: usize, on_save: bool) {
 /// the prompt. When no version can be read now, the prompt still opens: Keep mine then writes
 /// nothing and reads again.
 fn prompt_external_change_with(app: &mut App, i: usize, on_save: bool, error: Option<String>) {
+    if crate::media::is(app, i) {
+        return;
+    }
     let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
         return;
     };
@@ -278,7 +284,7 @@ fn save_overwrite(app: &mut App, args: CmdArgs) -> CmdResult {
 /// Without a path, asks for the file name ([`answer_save_as`]). With `CmdArgs::Path`, writes
 /// there (the caller has confirmed replacing an existing file).
 fn save_as(app: &mut App, args: CmdArgs) -> CmdResult {
-    if app.docs.is_empty() {
+    if app.docs.is_empty() || crate::media::refuse(app, app.active) {
         return Ok(());
     }
     let CmdArgs::Path(target) = args else {
@@ -322,6 +328,9 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
     let Some(i) = doc.find(app) else {
         return;
     };
+    if crate::media::refuse(app, i) {
+        return;
+    }
     let retry = |app: &mut App, w: DialogWidget, e: String| {
         reopen_with_error(app, w, DialogAction::SaveAs(doc.clone()), e);
     };
@@ -426,6 +435,9 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
     let Some(i) = doc.find(app) else {
         return;
     };
+    if crate::media::refuse(app, i) {
+        return;
+    }
     // A server document replaces through `place_jobs`; no local stat or write (SEC-R8).
     if on_server(app, i) {
         let msg = crate::place::not_available(app.lang(), "This command");
@@ -573,6 +585,9 @@ pub fn save_as_doc(
     target: &Path,
     seen: Option<&DiskVersion>,
 ) -> Result<(), SaveAsError> {
+    if let Some(text) = crate::media::refusal(app, i) {
+        return Err(SaveAsError::Failed(text));
+    }
     // `target` on the document's own place: a path of this disk for a LOCAL document only.
     let Some(local) = At::new(doc_place(app, i), target).local() else {
         // A server document saves through `place_jobs` (the server's file): this local write
@@ -774,6 +789,9 @@ pub fn answer_external_change(
 /// Keep mine on the save prompt: replaces only `seen`. Any refusal (a newer version, a
 /// conflict copy, an error, no version read) brings the prompt back with the reason in it.
 fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
+    if crate::media::refuse(app, i) {
+        return;
+    }
     // A server document keeps its text through `place_jobs`; no local write (SEC-R8).
     if on_server(app, i) {
         let msg = crate::place::not_available(app.lang(), "This command");
@@ -827,6 +845,9 @@ fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
 /// the recovery folder first (undo alone is lost on close or quit); when that write fails
 /// nothing is reloaded.
 pub fn reload_doc(app: &mut App, i: usize) {
+    if crate::media::is(app, i) {
+        return crate::media::reload(app, i);
+    }
     match app.keep_discarded(&[i]) {
         Ok(files) => {
             if let Some(f) = files.first() {
@@ -850,6 +871,9 @@ pub fn reload_doc(app: &mut App, i: usize) {
 
 /// The file of modified document `i` was deleted on disk: Save (recreate) / Close.
 pub fn prompt_deleted(app: &mut App, i: usize) {
+    if crate::media::is(app, i) {
+        return;
+    }
     let name = app.docs[i]
         .path
         .as_deref()

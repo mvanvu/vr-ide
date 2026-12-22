@@ -1013,10 +1013,11 @@ fn active_doc_place(app: &App) -> Option<PlaceId> {
     app.views.get(app.active).map(|v| v.place)
 }
 
-/// The active document when it is a file of `place` (git of another place never reads it).
+/// The active document when it is a text file of `place` (git of another place never reads it).
 fn active_doc_in(app: &App, place: PlaceId) -> Option<&vr_core::Document> {
     let doc = app.docs.get(app.active)?;
-    (active_doc_place(app)? == place).then_some(doc)
+    let ours = active_doc_place(app)? == place && !crate::media::is(app, app.active);
+    ours.then_some(doc)
 }
 
 /// Whether a document of `place` is open on `path`.
@@ -2600,9 +2601,7 @@ fn schedule_annotations(app: &mut App, git: &mut GitState) {
 /// else those of files other than the active one. A whole-file blame can take many seconds
 /// (SEC-7); the worker's lane runs one at a time.
 fn cancel_unneeded_file_blames(app: &App, git: &GitState) {
-    let want = app
-        .active_doc()
-        .filter(|_| active_doc_place(app) == Some(git.place))
+    let want = active_doc_in(app, git.place)
         .and_then(|d| d.path.as_deref())
         .filter(|_| git.annotations);
     for e in &git.repos {

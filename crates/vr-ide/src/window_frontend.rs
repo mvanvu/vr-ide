@@ -14,7 +14,10 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 use vr_config::Settings;
 use vr_window::app::{Pointer as Shape, StartError, Step, WindowHandler, WindowOps, WindowOptions};
-use vr_window::{CursorShape as Drawn, FontConfig, FontError, FontSet, Palette, PixelBackend, rgb};
+use vr_window::{
+    CursorShape as Drawn, FontConfig, FontError, FontSet, Palette, Picture, PixelBackend,
+    PlacedPicture, rgb,
+};
 
 use crate::app::App;
 use crate::commands::CmdArgs;
@@ -285,6 +288,9 @@ pub struct WindowApp<'a> {
     menu: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Warnings found before the window existed (the font), shown once it does.
     start_warnings: Vec<String>,
+    /// The media tab's pixels as the last picture given to the backend: the same pointer again
+    /// repaints nothing.
+    picture: Option<(Arc<[u8]>, Arc<Picture>)>,
 }
 
 impl<'a> WindowApp<'a> {
@@ -303,6 +309,7 @@ impl<'a> WindowApp<'a> {
             fonts,
             menu: None,
             start_warnings: Vec::new(),
+            picture: None,
         }
     }
 
@@ -425,6 +432,7 @@ impl WindowHandler for WindowApp<'_> {
             }
         };
         set_cards(terminal.backend_mut(), self.app);
+        set_pictures(terminal.backend_mut(), self.app, &mut self.picture);
         if !self.started {
             self.started = true;
             // The first frame is up: a window process started by a launcher leaves the
@@ -539,4 +547,30 @@ fn set_cards(backend: &mut PixelBackend, app: &App) {
     };
     backend.set_cards(cards, style);
     backend.set_popups(app.popups.clone());
+}
+
+/// Puts the picture of the last frame's media tab over its cells, or takes it away.
+fn set_pictures(
+    backend: &mut PixelBackend,
+    app: &App,
+    last: &mut Option<(Arc<[u8]>, Arc<Picture>)>,
+) {
+    let Some(p) = &app.media.placed else {
+        *last = None;
+        return backend.set_pictures(Vec::new());
+    };
+    let px = &p.pixels;
+    if !matches!(last, Some((rgba, _)) if Arc::ptr_eq(rgba, &px.rgba)) {
+        *last = Picture::new(px.width, px.height, px.rgba.clone())
+            .map(|picture| (px.rgba.clone(), Arc::new(picture)));
+    }
+    let color = |(r, g, b)| rgb(r, g, b);
+    let placed = last.as_ref().map(|(_, picture)| PlacedPicture {
+        picture: picture.clone(),
+        area: p.area,
+        offset: p.offset,
+        size: p.size,
+        checker: p.checker.map(|(a, b)| (color(a), color(b))),
+    });
+    backend.set_pictures(placed.into_iter().collect());
 }

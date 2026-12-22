@@ -143,6 +143,8 @@ pub struct View {
     pub follow_cursor: bool,
     /// Tab name of a generated read-only tab without a file (`/keys`); `None` for documents.
     pub title: Option<&'static str>,
+    /// The tab shows a picture or a video ([`crate::media`]); its document is empty.
+    pub media: bool,
     /// The place of the document's file (plan ssh-ws §1): saves, reloads, disk checks, its
     /// watch and its recovery name go to this place, whatever is focused later.
     pub place: vr_core::place::PlaceId,
@@ -155,6 +157,7 @@ impl Default for View {
             left: 0,
             follow_cursor: false,
             title: None,
+            media: false,
             place: vr_core::place::PlaceId::LOCAL,
         }
     }
@@ -178,6 +181,7 @@ pub struct App {
     /// Open documents, one per tab; `views[i]` belongs to `docs[i]`.
     pub docs: Vec<Document>,
     pub views: Vec<View>,
+    pub media: crate::media::Media,
     pub active: usize,
     /// Counts every change of the active tab; a late answer compares it with the count it saw.
     pub tab_switches: u64,
@@ -395,6 +399,7 @@ impl App {
             tip_seed: launch_seed(),
             docs: Vec::new(),
             views: Vec::new(),
+            media: Default::default(),
             active: 0,
             tab_switches: 0,
             tab_closes: 0,
@@ -916,6 +921,7 @@ impl App {
             .zip(&self.views)
             .position(|(d, v)| v.place.is_local() && d.path.as_deref() == Some(&path))
         {
+            crate::media::opened_again(self, i);
             self.set_active(i);
             self.remember_recent(&path);
             return Ok(());
@@ -923,11 +929,14 @@ impl App {
         // A running project replace never writes a file a tab opens on.
         let claim = commands::search::before_tab_opens(self, &path)
             .map_err(|m| anyhow::Error::new(commands::search::BeingReplaced(m)))?;
-        // place: local (LOCAL's file system)
-        let doc = match self
-            .local_fs()
-            .open_doc(&path, self.settings.max_highlight_bytes, false)
-        {
+        let opened = match crate::media::open(self, vr_core::place::PlaceId::LOCAL, &path, false) {
+            Some(media) => media,
+            // place: local (LOCAL's file system)
+            None => self
+                .local_fs()
+                .open_doc(&path, self.settings.max_highlight_bytes, false),
+        };
+        let doc = match opened {
             Ok(d) => d,
             Err(e) => {
                 if let Some((gate, c)) = claim {
@@ -935,7 +944,7 @@ impl App {
                 }
                 anyhow::bail!(
                     "{}: {}",
-                    path.display(),
+                    crate::ui::safe_text::sanitize(&path.display().to_string()),
                     crate::i18n::doc_error(self.lang(), &e)
                 );
             }
@@ -962,7 +971,8 @@ impl App {
             let msg = self.tf("app.watch_failed", &[("error", &e)]);
             self.warn(msg);
         }
-        if doc.read_only {
+        let media = crate::media::holds(self, &doc);
+        if doc.read_only && !media {
             let what = not_utf8_reason(&doc);
             self.warn(self.tf(
                 "app.opened_read_only",
@@ -974,6 +984,7 @@ impl App {
         self.docs.push(doc);
         self.views.push(View {
             follow_cursor: true,
+            media,
             place,
             ..View::default()
         });
@@ -1062,6 +1073,7 @@ impl App {
         self.tab_closes += 1;
         let doc = self.docs.remove(i);
         let place = self.views.remove(i).place;
+        crate::media::closed(self, doc.id());
         self.syntax.remove(i);
         // The watch is per place and path: another tab of the same file keeps needing it.
         let same_file = |app: &App, p: &Path| {
@@ -1091,6 +1103,9 @@ impl App {
     /// other tabs catch up when they are shown) and shows why highlighting is off, once.
     pub fn sync_syntax(&mut self) {
         let i = self.active;
+        if crate::media::is(self, i) {
+            return;
+        }
         let Some(doc) = self.docs.get(i) else {
             return;
         };
@@ -1142,8 +1157,11 @@ impl App {
         self.note_active_place();
     }
 
-    /// Warning for an edit attempt on a document that is open read-only (not UTF-8).
+    /// Warning for an edit attempt on a document that is open read-only (not UTF-8, a media tab).
     pub(crate) fn read_only_warning(&mut self) {
+        if crate::media::refuse(self, self.active) {
+            return;
+        }
         let Some(doc) = self.active_doc() else {
             return;
         };
@@ -1275,6 +1293,7 @@ impl App {
         commands::welcome_ws::sync(self);
         commands::dialog::tick(self, now);
         crate::place_jobs::drain(self);
+        crate::media::tick(self, now);
         crate::git::tick(self, now);
         crate::changes::tick(self, now);
         crate::newest::tick(self, now);
@@ -1616,6 +1635,9 @@ impl App {
         if self.focus == Focus::Editor && crate::changes::handle_diff_key(self, &key) {
             return;
         }
+        if crate::media::handle_key(self, &key) {
+            return;
+        }
         if self.focus == Focus::Editor && commands::edit::handle_builtin_key(self, &key) {
             return;
         }
@@ -1883,6 +1905,7 @@ impl App {
             self.input_count += 1;
             // A press is the user's choice of where the keys go.
             self.unseen_focus = None;
+            self.media.drag = None;
         }
         // A link stays underlined only while ctrl moves over it (the views set it again); the
         // link hook compares a ctrl+press with what the last frame showed.
@@ -1970,6 +1993,9 @@ impl App {
         // An editor-strip terminal shown in the editor area: the mouse there is its own and never
         // reaches the document under it.
         if inside(l.editor) && commands::terminal::editor_mouse(self, &ev) {
+            return;
+        }
+        if crate::media::handle_mouse(self, &ev) {
             return;
         }
         match ev.kind {
@@ -2170,6 +2196,9 @@ impl App {
         else {
             return;
         };
+        if crate::media::is(self, i) {
+            return crate::media::recheck(self, i);
+        }
         let doc = &mut self.docs[i];
         let before = doc.disk_state;
         // place: guarded (LOCAL's documents only, above)
@@ -2181,6 +2210,9 @@ impl App {
     /// modified buffer asks (or its tab is marked), an unmodified one reloads. A remote window
     /// reloads an unmodified buffer itself before it gets here.
     pub(crate) fn after_disk_check(&mut self, i: usize, before: DiskState, state: DiskState) {
+        if crate::media::is(self, i) {
+            return;
+        }
         let Some(path) = self.docs.get(i).and_then(|d| d.path.clone()) else {
             return;
         };

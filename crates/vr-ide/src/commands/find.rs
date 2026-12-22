@@ -447,7 +447,7 @@ fn switch_scope(app: &mut App) {
                 app.info(app.t("search.replace_running"));
                 return;
             }
-            if app.active_doc().is_none() {
+            if crate::media::no_text(app) {
                 app.info(app.t("find.in_file_no_file"));
                 return;
             }
@@ -516,7 +516,7 @@ pub fn close_box(app: &mut App) {
 fn open(app: &mut App, _: CmdArgs) -> CmdResult {
     if box_focused(app) {
         switch_scope(app);
-    } else if app.active_doc().is_none() || super::search::replacing(app) {
+    } else if crate::media::no_text(app) || super::search::replacing(app) {
         // A running project replace keeps its progress and its Esc in view.
         open_project(app, false);
     } else {
@@ -528,7 +528,7 @@ fn open(app: &mut App, _: CmdArgs) -> CmdResult {
 /// ctrl+r in the editor (T21): the replace field of the box in its scope. File scope: a read-only file only warns, with no replace row. Project
 /// scope (the box open on the project, or no file open): the project replace.
 fn replace_open(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.find.project() || app.active_doc().is_none() {
+    if app.find.project() || crate::media::no_text(app) {
         open_project(app, true);
         return Ok(());
     }

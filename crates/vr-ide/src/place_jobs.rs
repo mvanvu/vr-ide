@@ -523,6 +523,11 @@ pub fn open_at_then(
 ) -> Option<Result<(), String>> {
     // Already open: a second read would move the version the open tab's saves expect.
     if let Some(i) = find(app, place, &path) {
+        if allow_outside {
+            crate::media::allow_outside(app, i);
+        } else {
+            crate::media::opened_again(app, i);
+        }
         app.set_active(i);
         done(app, true);
         return Some(Ok(()));
@@ -536,6 +541,20 @@ pub fn open_at_then(
             }
         });
         return None;
+    }
+    // A picture's tab opens at once and reads its file itself, also after a reconnect.
+    if workspace_of(app, place).is_some()
+        && let Some(opened) = crate::media::open(app, place, &path, allow_outside)
+    {
+        let r = match opened {
+            Ok(doc) => {
+                add_doc_at(app, place, doc, &path);
+                Ok(())
+            }
+            Err(e) => Err(format!("{}: {}", shown(app, &path), error_text(app, &e))),
+        };
+        done(app, r.is_ok());
+        return Some(r);
     }
     let fs = fs_of(app, place);
     let max = app.settings.max_highlight_bytes;
@@ -586,9 +605,11 @@ fn add_doc_at(app: &mut App, place: PlaceId, mut doc: Document, path: &Path) {
     if let Some(e) = failed {
         app.warn(app.tf("app.watch_failed", &[("error", &e)]));
     }
+    let media = crate::media::holds(app, &doc);
     app.docs.push(doc);
     app.views.push(crate::app::View {
         follow_cursor: true,
+        media,
         place,
         ..Default::default()
     });
@@ -611,7 +632,7 @@ fn finish_open(
         let moved = r
             .as_ref()
             .is_ok_and(|d| tab.is_modified() || d.buffer.text() != tab.buffer.text());
-        if moved {
+        if moved && !crate::media::is(app, i) {
             app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
         }
         app.set_active(i);
@@ -661,7 +682,7 @@ const TARGET_MAX: usize = 120;
 
 /// "This link leads out of the workspace folder: open it?" (SEC-R12). `target` is the link
 /// text the server reported: shown made visible and cut, never logged (SEC-R26).
-fn ask_outside(app: &mut App, place: PlaceId, path: &Path, target: &[u8]) {
+pub(crate) fn ask_outside(app: &mut App, place: PlaceId, path: &Path, target: &[u8]) {
     let mut target = sanitize(&String::from_utf8_lossy(target));
     if target.chars().count() > TARGET_MAX {
         target = target.chars().take(TARGET_MAX - 1).collect();
@@ -759,6 +780,9 @@ pub fn save_remote(
 fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::SaveOutcome> {
     use crate::commands::file::SaveOutcome;
     let i = job.doc.find(app)?;
+    if crate::media::refuse(app, i) {
+        return Some(SaveOutcome::Failed);
+    }
     // A plain save goes to the path the tab has when it starts: an explorer rename or move
     // applied while it waited moved the tab, and the old path must not be written again.
     if matches!(job.how, How::Checked)
@@ -973,6 +997,9 @@ fn finish_save(
 /// The external-change question of document `i` about the server version now: the version is
 /// asked for first (a job), then the question opens with it (`error` shown first).
 fn ask_change(app: &mut App, i: usize, on_save: bool, error: Option<String>) {
+    if crate::media::is(app, i) {
+        return;
+    }
     let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
         return;
     };
@@ -1020,6 +1047,9 @@ fn ask_change(app: &mut App, i: usize, on_save: bool, error: Option<String>) {
 /// local file's). `seen`: the server version it is about; `None` when it could not be read
 /// (Keep mine then writes nothing and reads again).
 fn open_change(app: &mut App, i: usize, on_save: bool, seen: Option<Seen>, error: Option<String>) {
+    if crate::media::is(app, i) {
+        return;
+    }
     let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
         return;
     };
@@ -1181,6 +1211,9 @@ fn untitled_shadow(target: &Path) -> PathBuf {
 /// server file needs Replace first (with the version seen), a new name is written expecting
 /// no file there.
 pub fn save_as_remote(app: &mut App, widget: DialogWidget, doc: DocRef, i: usize, target: PathBuf) {
+    if crate::media::refuse(app, i) {
+        return;
+    }
     if app.docs[i].path.as_deref() == Some(target.as_path()) {
         save_remote(app, i, AfterSave::Nothing);
         return;
@@ -1252,7 +1285,7 @@ pub fn save_as_remote(app: &mut App, widget: DialogWidget, doc: DocRef, i: usize
 
 /// `file.save_as` with a path: the caller confirmed replacing what is there.
 pub fn save_as_confirmed(app: &mut App, i: usize, target: PathBuf) {
-    if app.docs.get(i).is_none() {
+    if app.docs.get(i).is_none() || crate::media::refuse(app, i) {
         return;
     }
     if let Err(e) = crate::commands::file::check_other_tabs(app, i, &target) {
@@ -1280,6 +1313,10 @@ pub fn save_as_confirmed(app: &mut App, i: usize, target: PathBuf) {
 /// caller). Text typed while the read runs is kept in recovery too before it is replaced: the
 /// bytes read are always taken, as the read made them the version the tab's saves expect.
 pub fn reload_remote(app: &mut App, i: usize) {
+    // Never the text route below: it would load an SVG's text and make the tab editable.
+    if crate::media::is(app, i) {
+        return crate::media::reload(app, i);
+    }
     let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
         return;
     };
@@ -1361,6 +1398,9 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
         });
         return;
     }
+    if crate::media::is(app, i) {
+        return recheck_media(app, i, what, keys);
+    }
     let doc = &app.docs[i];
     let before = doc.disk_state;
     let modified = doc.is_modified();
@@ -1435,6 +1475,39 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
                 return ask_change(app, i, false, None);
             }
             app.after_disk_check(i, now, state);
+        },
+    );
+}
+
+/// [`recheck_at`] of media tab `i`: asks only whether its file (the one of `keys`) is still
+/// there; the tab reads it again itself when it is shown, and no text is ever put in it.
+fn recheck_media(app: &mut App, i: usize, what: String, keys: Vec<At>) {
+    let place = place_of(app, i);
+    if place.is_local() {
+        return crate::media::recheck(app, i);
+    }
+    let fs = fs_of(app, place);
+    let doc_ref = DocRef::of(app, i);
+    let path = app.docs[i].path.clone();
+    let Some(at) = keys.first().cloned() else {
+        return;
+    };
+    run_on(
+        app,
+        place,
+        keys,
+        what,
+        move || fs.ok_or_else(place_gone)?.seen(&at),
+        move |app, seen, _| {
+            let Some(i) = doc_ref.find(app).filter(|&i| app.docs[i].path == path) else {
+                return;
+            };
+            match seen {
+                Ok(seen) => crate::media::checked(app, i, is_absent(&seen)),
+                // The next reconnect lists the files that changed meanwhile.
+                Err(e) if is_disconnected(&e) => {}
+                Err(_) => crate::media::checked(app, i, false),
+            }
         },
     );
 }

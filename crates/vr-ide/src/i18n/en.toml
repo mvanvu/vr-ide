@@ -764,6 +764,19 @@ kept_changed = "{list}: edited while the save ran, so the tab stays open under t
 kept_deleted = "{list}: edited while the delete ran, so the tab stays open with your text; saving writes the file again"
 queued = "{what}: waits for the earlier server call on this file"
 
+[media]
+loading = "Loading…"
+broken = "This file is damaged and cannot be shown"
+unsupported = "This file cannot be shown as a picture"
+too_large = "This file is too large to show"
+timed_out = "This picture took too long to draw"
+gone = "This file no longer exists"
+not_connected = "Not connected to the server; the file shows here once you reconnect"
+outside = "This link leads out of the workspace folder; open the file again to allow it"
+failed = "Cannot open this file: {error}"
+first_frame = "first frame only"
+refused = "{name} is only shown here; it cannot be edited or saved"
+
 [rconnect]
 bad_install_dir = "SSH: remote.install_dir is not allowed (use ~/<folder> or an absolute path of letters, digits and . _ / - outside /tmp, /var/tmp, /dev/shm and /run/user); nothing was started"
 tilde_user = "~{user} names another account's home, which server folders do not support; type the full path"

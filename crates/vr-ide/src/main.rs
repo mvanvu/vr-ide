@@ -9,8 +9,12 @@ use vr_ide::frontend::{self, Crossterm, Frontend, restore_terminal};
 use vr_ide::{cli, clipboard, detach, event_loop, recovery, reload, session, ui};
 
 fn main() -> Result<()> {
-    // ssh running vr-ide as its askpass program (SEC-S2-11): before every other dispatch, so no
-    // logger, config, panic hook, terminal or keyring code runs in that process.
+    // vr-ide drawing an untrusted SVG as its own child process (SEC-MP-5), then ssh running it as
+    // its askpass program (SEC-S2-11): before every other dispatch, so no logger, config, panic
+    // hook, terminal or keyring code runs in those processes.
+    if let Some(code) = vr_media::svg_child_if_asked() {
+        std::process::exit(code);
+    }
     if let Some(code) = vr_ide::ssh_conn::askpass_child::run_if_asked() {
         std::process::exit(code);
     }

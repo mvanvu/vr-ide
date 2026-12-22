@@ -760,6 +760,19 @@ kept_changed = "{list}: đã sửa trong lúc lưu nên thẻ vẫn mở dưới
 kept_deleted = "{list}: đã sửa trong lúc xoá nên thẻ vẫn mở cùng chữ của bạn; khi lưu sẽ ghi lại tệp"
 queued = "{what}: chờ lệnh trước đó trên tệp này xong"
 
+[media]
+loading = "Đang tải…"
+broken = "Tệp này bị hỏng nên không hiện được"
+unsupported = "Không hiện được tệp này dưới dạng hình"
+too_large = "Tệp này quá lớn để hiện"
+timed_out = "Vẽ hình này mất quá nhiều thời gian"
+gone = "Tệp này không còn nữa"
+not_connected = "Chưa kết nối máy chủ; tệp sẽ hiện ở đây khi kết nối lại"
+outside = "Liên kết này dẫn ra ngoài thư mục không gian làm việc; mở lại tệp để cho phép"
+failed = "Không mở được tệp này: {error}"
+first_frame = "chỉ có khung hình đầu"
+refused = "{name} chỉ để xem ở đây; không sửa hay lưu được"
+
 [rconnect]
 bad_install_dir = "SSH: remote.install_dir không hợp lệ (dùng ~/<thư mục> hoặc đường dẫn tuyệt đối gồm chữ, số và . _ / - nằm ngoài /tmp, /var/tmp, /dev/shm và /run/user); chưa chạy gì"
 tilde_user = "~{user} là thư mục nhà của tài khoản khác, thư mục trên máy chủ không hỗ trợ cách này; hãy gõ đường dẫn đầy đủ"

@@ -12,6 +12,7 @@ use vr_term::TermStatus;
 use crate::app::App;
 use crate::commands::terminal;
 use crate::theme::Theme;
+use crate::ui::safe_text::sanitize;
 
 /// The close button's glyph; it sits two cells before the label's end (`x` + a space).
 pub(crate) const CLOSE: &str = "x";
@@ -92,17 +93,16 @@ fn label<'a>(app: &'a App, i: usize, tag: Option<&str>, theme: &Theme) -> Vec<Sp
     } else {
         theme.tab_inactive
     };
-    let name = match app.views.get(i).and_then(|v| v.title) {
+    let name: std::borrow::Cow<str> = match app.views.get(i).and_then(|v| v.title) {
         // The diff tab is named after the file it shows.
         Some(title) if title == crate::changes::DIFF_TITLE => {
             crate::changes::diff_tab_name(app).map_or_else(|| title.into(), Into::into)
         }
         Some(title) => title.into(),
-        None => doc
-            .path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .map_or_else(|| app.t("file.untitled").into(), |n| n.to_string_lossy()),
+        None => doc.path.as_deref().and_then(|p| p.file_name()).map_or_else(
+            || app.t("file.untitled").into(),
+            |n| sanitize(&n.to_string_lossy()).into(),
+        ),
     };
     let mut spans = match tag {
         Some(tag) => vec![

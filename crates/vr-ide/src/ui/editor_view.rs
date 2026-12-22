@@ -277,6 +277,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         }
         return;
     }
+    if crate::media::is(app, app.active) {
+        return super::media_view::render(frame, area, app, theme);
+    }
     crate::git::sync_annotations(app);
     let active = app.active;
     let doc = &app.docs[active];

@@ -10,6 +10,7 @@ use vr_core::{DiskState, LineEnding};
 use crate::app::{App, Focus, NoticeLevel, encoding_name};
 use crate::remote::lifecycle::Tone;
 use crate::theme::Theme;
+use crate::ui::safe_text::sanitize;
 
 const MAX_NOTICE_ROWS: u16 = 3;
 
@@ -222,17 +223,23 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let (ln, col) = (pos.line + 1, pos.col + 1);
     let at = app.tf("status.position", &[("line", &ln), ("col", &col)]);
     let at_short = app.tf("status.position_short", &[("line", &ln), ("col", &col)]);
-    let plain = [
-        format!(" · {at} · {eol} · {} ", encoding_name(doc)),
-        format!(" · {at} "),
-        format!(" {at_short} "),
-    ];
+    let media = crate::media::is(app, app.active);
+    // A media tab has no text position, line ending or encoding.
+    let plain = if media {
+        [" ", " ", " "].map(String::from)
+    } else {
+        [
+            format!(" · {at} · {eol} · {} ", encoding_name(doc)),
+            format!(" · {at} "),
+            format!(" {at_short} "),
+        ]
+    };
     // With git, each position tier comes first with the full, then the short branch text; the
     // branch is given up before the file name, and only after every shorter form failed.
     let mut rights: Vec<String> = Vec::new();
     if let Some(g) = &git {
         for (i, r) in plain.iter().enumerate() {
-            let r = if i == 2 {
+            let r = if i == 2 && !media {
                 format!(" · {}", r.trim_start())
             } else {
                 r.clone()
@@ -249,7 +256,7 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         short.push(' ');
         short.push_str(s);
     };
-    if doc.read_only {
+    if doc.read_only && !media {
         flag(app.t("status.read_only"), app.t("status.read_only_short"));
     }
     // A server document's file lives on its server, not on this disk: the flag follows the
@@ -266,12 +273,12 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         DiskState::DeletedOnDisk => flag(app.t("status.deleted"), app.t("status.deleted_short")),
         DiskState::InSync => {}
     }
-    let path = app.active_name();
+    let path = sanitize(&app.active_name());
     let file = doc
         .path
         .as_deref()
         .and_then(|p| p.file_name())
-        .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        .map_or_else(String::new, |f| sanitize(&f.to_string_lossy()));
     // Room for the file name and a cut mark.
     let need = width_of(&file) + 1;
     // One cell of margin separates the path from the bar's edge.

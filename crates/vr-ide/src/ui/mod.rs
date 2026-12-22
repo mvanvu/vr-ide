@@ -10,6 +10,7 @@ pub mod explorer_menu;
 pub mod find_bar;
 pub mod folder_picker;
 pub mod layout;
+pub mod media_view;
 pub mod palette;
 pub mod safe_text;
 pub mod search_panel;
@@ -46,6 +47,7 @@ fn draw_frame(frame: &mut Frame, app: &mut App, theme: &Theme) {
     app.welcome_hits.clear();
     app.cards.clear();
     app.popups.clear();
+    app.media.placed = None;
     draw_layers(frame, app, theme);
 }
 
