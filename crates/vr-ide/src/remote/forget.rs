@@ -194,7 +194,7 @@ fn known_server(s: &crate::places::SshWorkspace) -> bool {
 }
 
 /// An open place other than `id` on the server with helper install id `install`.
-fn shared_with(app: &App, id: PlaceId, install: &[u8; 16]) -> Option<PlaceId> {
+pub(crate) fn shared_with(app: &App, id: PlaceId, install: &[u8; 16]) -> Option<PlaceId> {
     (app.places.all().iter())
         .find(|o| o.id() != id && known_server(o) && o.install_id == *install)
         .map(|o| o.id())

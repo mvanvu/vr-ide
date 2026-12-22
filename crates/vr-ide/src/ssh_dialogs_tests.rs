@@ -534,7 +534,11 @@ fn keygen_command_quotes_a_port_and_refuses_a_bad_host() {
     );
     assert_eq!(
         ssh_dialogs::keygen_command("2001:db8::1", 22).as_deref(),
-        Some("ssh-keygen -R '[2001:db8::1]:22'")
+        Some("ssh-keygen -R 2001:db8::1")
+    );
+    assert_eq!(
+        ssh_dialogs::keygen_command("2001:db8::1", 2222).as_deref(),
+        Some("ssh-keygen -R '[2001:db8::1]:2222'")
     );
     for bad in ["a;rm -rf ~", "-oProxyCommand=x", "a b", "$(id)", "h'x"] {
         assert_eq!(ssh_dialogs::keygen_command(bad, 22), None, "{bad}");
@@ -613,10 +617,13 @@ fn sshfp_mismatch_details_never_hint_ssh_keygen() {
     );
 }
 
+/// The saved host may be a name ssh stored no key under: without a checked command there is none
+/// to copy, and the text names no file.
 #[test]
-fn a_hint_that_is_not_a_checked_command_gives_the_saved_host() {
+fn a_hint_that_is_not_a_checked_command_gives_no_command() {
     let c = conn(1);
     for hint in [
+        "ssh-keygen -R '[host.example]:22'",
         "ssh-keygen -R host.example; rm -rf ~",
         "ssh-keygen -R [evil]:22",
         "ssh-keygen -R '[a b]:22'",
@@ -626,11 +633,17 @@ fn a_hint_that_is_not_a_checked_command_gives_the_saved_host() {
         let mut fx = Fx::new();
         let fail = Fail::HostKeyChanged { hint: hint.into() };
         ssh_dialogs::show_details(&mut fx.app, &c, &fail, None);
+        let msg = fx.message();
         assert!(
-            fx.message().ends_with("\n  ssh-keygen -R host.example"),
-            "{hint:?}: {}",
-            fx.message()
+            msg.starts_with("The host key of host.example is not the one saved"),
+            "{msg}"
         );
+        assert!(msg.ends_with("vr-ide does not connect."), "{hint:?}: {msg}");
+        assert!(
+            !msg.contains("ssh-keygen") && !msg.contains("known_hosts"),
+            "{hint:?}: {msg}"
+        );
+        assert_eq!(fx.buttons(), ["Close"], "{hint:?}");
         assert_eq!(fx.confirm().note, None, "no ssh said line without output");
     }
 }

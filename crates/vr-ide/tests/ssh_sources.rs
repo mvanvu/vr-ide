@@ -1170,6 +1170,30 @@ const KNOWN_HOSTS: &[Allowed] = &[
         "keeps_host_keys reads the first path",
     ),
     (
+        "crates/vr-ide/src/ssh_conn/attempt.rs",
+        "pub fn in_plain_known_hosts(own: &[u8]) -> bool {",
+        1,
+        "is the refused key in the file ssh-keygen -R edits",
+    ),
+    (
+        "crates/vr-ide/src/ssh_conn/attempt.rs",
+        "file == home.join(\".ssh/known_hosts\")",
+        1,
+        "a path compared with the one ssh named; the file is not opened",
+    ),
+    (
+        "crates/vr-ide/src/ssh_conn/registry.rs",
+        "attempt::in_plain_known_hosts(&own)",
+        1,
+        "asked for a failed connect",
+    ),
+    (
+        "crates/vr-ide/src/ssh_conn/connector.rs",
+        "attempt::in_plain_known_hosts(&own())",
+        1,
+        "asked for a failed reconnect",
+    ),
+    (
         "crates/vr-ide/src/ssh_conn/registry.rs",
         "\"ssh_attempt.no_known_hosts\"",
         1,

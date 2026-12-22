@@ -20,7 +20,7 @@ use crate::ssh_conn::model::{
     ConnId, Fail, Rejected, SavedConnection, Secret, SecretKind, SecretStore, StoreError,
     StoreKind, StoredSecret, TestOk,
 };
-use crate::ssh_conn::secret_store::binding;
+use crate::ssh_conn::secret_store::{binding, take_back};
 use crate::ssh_conn::store::{self, AuthChoice, Draft, Field, List, Problem, SaveError, Store};
 use crate::ui::dialog::{
     ConfirmDialog, DialogWidget, FormDialog, FormEvent, FormField, FormFocus, FormLine, Outcome,
@@ -950,6 +950,11 @@ fn run_save(job: SaveJob) -> SaveOutcome {
     };
     let put = job.secrets.set(&conn.id, kind, &stored);
     drop(stored);
+    // Another window may remove the entry while the keyring waits for its unlock.
+    if (job.store.load()).is_ok_and(|now| now.get(&conn.id).is_none()) {
+        take_back(&*job.secrets, &job.store, &conn.id, kind);
+        return SaveOutcome::NotWritten(SaveError::Gone);
+    }
     let Err(error) = put else {
         return SaveOutcome::Written { conn };
     };

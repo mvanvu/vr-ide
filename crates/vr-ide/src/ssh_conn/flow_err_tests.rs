@@ -88,6 +88,10 @@ struct Rig {
     launches: AtomicUsize,
     launch_ok: AtomicBool,
     relaunched: Mutex<Vec<(Remote, ServerHandle)>>,
+    /// ssh's names when its config changes them (default: those of the words ssh got).
+    names: Mutex<Option<GHost>>,
+    /// ssh's own lines of the newest master.
+    own: Mutex<Vec<u8>>,
     /// The restart closure of the newest connection that came up.
     restart: Mutex<Option<SharedRestart>>,
     /// Waits a [`GateClock`] may end.
@@ -192,15 +196,19 @@ impl Questions for FakeQuestions {
 struct FakeMaster {
     rig: Arc<Rig>,
     pid: i32,
+    /// The words ssh got: `[-p <port>] [user@]host`.
+    words: Vec<String>,
     /// Its login ended without coming up.
     failed: AtomicBool,
 }
 
 impl FakeMaster {
-    fn new(rig: &Arc<Rig>) -> FakeMaster {
+    fn new(rig: &Arc<Rig>, link: &Link) -> FakeMaster {
+        let words = link.ep.target.iter();
         FakeMaster {
             rig: rig.clone(),
             pid: rig.next_pid.fetch_add(1, Ordering::SeqCst),
+            words: words.map(|w| w.to_str().unwrap().to_string()).collect(),
             failed: AtomicBool::new(false),
         }
     }
@@ -234,13 +242,24 @@ impl MasterHandle for FakeMaster {
         self.pid
     }
 
+    /// As `ssh -G` answers for the words it got, unless the rig has other names.
     fn names(&self) -> Result<GHost, SshNamesError> {
+        if let Some(names) = self.rig.names.lock().unwrap().clone() {
+            return Ok(names);
+        }
+        let port = self.words.iter().skip_while(|w| *w != "-p").nth(1);
+        let (user, host) = (self.words.last().unwrap().split_once('@')).expect("a user");
         Ok(GHost {
-            user: "user".into(),
-            hostname: "host.example".into(),
+            user: user.into(),
+            hostname: host.into(),
             host_key_alias: None,
-            port: 22,
+            port: port.map_or(22, |p| p.parse().unwrap()),
         })
+    }
+
+    fn own_lines_now(&self) -> attempt::OwnLinesNow {
+        let rig = self.rig.clone();
+        Arc::new(move || rig.own.lock().unwrap().clone())
     }
 
     fn keeps_host_keys(&self) -> bool {
@@ -310,7 +329,7 @@ impl Backend for FakeBackend {
 
     fn spawn_master(
         &self,
-        _link: &Link,
+        link: &Link,
         _spec: &MasterSpec,
         _cancel: &AtomicBool,
     ) -> Result<Box<dyn MasterHandle>, MasterError> {
@@ -318,7 +337,7 @@ impl Backend for FakeBackend {
             return Err(e);
         }
         self.0.spawns.fetch_add(1, Ordering::SeqCst);
-        let m = FakeMaster::new(&self.0);
+        let m = FakeMaster::new(&self.0, link);
         self.0.push(format!("spawn:{}", m.pid));
         Ok(Box::new(m))
     }
@@ -414,13 +433,13 @@ impl Connectors for FlowConnectors {
     /// which ends as the rig scripts it.
     fn start_master(
         &self,
-        _link: &Link,
+        link: &Link,
         _spec: &MasterSpec,
         stop: &Stop,
         spawned: &mut dyn FnMut(&dyn MasterHandle),
     ) -> Result<Box<dyn MasterHandle>, FailReason> {
         self.0.restarts.fetch_add(1, Ordering::SeqCst);
-        let m = FakeMaster::new(&self.0);
+        let m = FakeMaster::new(&self.0, link);
         self.0.push(format!("restart:{}", m.pid));
         spawned(&m);
         match m.login(&|| stop.is_set()) {
@@ -541,6 +560,8 @@ fn new_rig() -> Arc<Rig> {
         launches: AtomicUsize::new(0),
         launch_ok: AtomicBool::new(false),
         relaunched: Mutex::default(),
+        names: Mutex::default(),
+        own: Mutex::default(),
         restart: Mutex::default(),
         permits: Mutex::new(0),
         install: tempfile::tempdir().unwrap(),
@@ -1542,6 +1563,37 @@ impl World {
         session::load_saved_connections(&mut self.app);
     }
 
+    /// Another window makes `change` to `web-prod`; a change it does not know is none.
+    fn meanwhile(&mut self, change: &str) {
+        let id = self.id;
+        match change {
+            "host" | "own port" => self.edit(id, |e| e.host = "moved.example".into()),
+            "twice" => {
+                self.edit(id, |e| e.host = "moved.example".into());
+                self.edit(id, |e| {
+                    e.host = "third.example".into();
+                    e.port = 2200;
+                });
+            }
+            "port" => self.edit(id, |e| e.port = 2200),
+            "back" => {
+                self.edit(id, |e| e.host = "moved.example".into());
+                self.edit(id, |e| e.host = "host.example".into());
+            }
+            "name" => self.edit(id, |e| e.name = "web-new".into()),
+            "deleted" => self.delete(),
+            _ => {}
+        }
+    }
+
+    /// The user types `text` into the open secret dialog and confirms it.
+    fn type_secret(&mut self, text: &str) {
+        for c in text.chars() {
+            self.key_at(KeyCode::Char(c), Instant::now());
+        }
+        self.key_at(KeyCode::Enter, Instant::now());
+    }
+
     /// The name and `user@host` of the explorer row of `web-prod`.
     fn row(&self) -> (String, String) {
         let view = self.app.explorer.ssh.as_ref().expect("the section");
@@ -1601,24 +1653,7 @@ fn a_changed_host_key_after_an_edit_names_and_copies_the_connected_server() {
         let id = w.id;
         w.edit(id, |e| e.port = port);
         w.connect_and_drop(None);
-        match change {
-            "host" | "own port" => w.edit(id, |e| e.host = "moved.example".into()),
-            "twice" => {
-                w.edit(id, |e| e.host = "moved.example".into());
-                w.edit(id, |e| {
-                    e.host = "third.example".into();
-                    e.port = 2200;
-                });
-            }
-            "port" => w.edit(id, |e| e.port = 2200),
-            "back" => {
-                w.edit(id, |e| e.host = "moved.example".into());
-                w.edit(id, |e| e.host = "host.example".into());
-            }
-            "name" => w.edit(id, |e| e.name = "web-new".into()),
-            "deleted" => w.delete(),
-            _ => {}
-        }
+        w.meanwhile(change);
         w.reconnect_held();
         w.rig.end_next(Err(MasterExit::HostKeyChanged));
         w.until_stopped();
@@ -1880,10 +1915,7 @@ fn a_reconnect_without_a_stored_secret_says_so_and_connect_asks_for_it() {
         w.until("the secret question", |w| {
             ssh_dialogs::is_asking(&w.app, id)
         });
-        for c in "pw".chars() {
-            w.key_at(KeyCode::Char(c), Instant::now());
-        }
-        w.key_at(KeyCode::Enter, Instant::now());
+        w.type_secret("pw");
         w.until("the typed secret", |w| w.rig.has("secret:typed"));
         w.rig.hold.store(false, Ordering::SeqCst);
         w.until("connected", |w| w.place().is_some());
@@ -1945,7 +1977,10 @@ fn a_reconnect_stopped_by_an_edit_says_so_and_offers_connect() {
         w.menu(SshAction::Details);
         let (_, body, _, _) = w.confirm();
         assert_eq!(line.trim(), "connection editedConnect", "{change}");
-        assert!(body.contains("was edited after it connected"), "{body}");
+        assert!(
+            body.contains("was edited, and vr-ide did not sign in with the old details"),
+            "{body}"
+        );
         assert!(
             body.contains("Choose Connect to use the new details"),
             "{body}"
@@ -1974,6 +2009,427 @@ fn a_reconnect_stopped_by_an_edit_says_so_and_offers_connect() {
         let target = &w.app.places.ssh(place).unwrap().target;
         assert_eq!(target.contains("moved.example"), change == "host");
     }
+}
+
+// ---- the server a failed connect names, and the host key command ----
+
+/// D-FIX5-13: a connect that meets a changed key names the server it tried in the row, the
+/// notice, Details and the command, whatever was edited while it ran or since; the next Connect
+/// names the edit.
+#[test]
+fn a_failed_connect_names_the_server_it_tried() {
+    let hint = "ssh-keygen -R host.example";
+    for change in ["host", "after", "twice", "port", "back", "name", "deleted"] {
+        let mut w = World::new();
+        w.connect_held();
+        w.meanwhile(change);
+        w.pass();
+        assert_eq!(w.row().1, "user@host.example", "{change}: while it runs");
+        w.rig.end_next(Err(MasterExit::HostKeyChanged));
+        w.until_ended();
+        w.pass();
+        if change == "after" {
+            w.meanwhile("host");
+            w.passes(3);
+        }
+        let name = if change == "name" {
+            "web-new"
+        } else {
+            "web-prod"
+        };
+        let row = (name.to_string(), "user@host.example".to_string());
+        assert_eq!(w.row(), row, "{change}");
+        let notice = format!(
+            "{name}: the host key of host.example changed; not connected (Details in its explorer \
+             menu)"
+        );
+        assert_eq!(w.told(&notice), 1, "{change}: {:?}", w.notices());
+        w.menu(SshAction::Details);
+        let (_, body, _, _) = w.confirm();
+        assert!(
+            body.contains("The host key of host.example is not"),
+            "{change}: {body}"
+        );
+        assert!(body.ends_with(&format!("\n  {hint}")), "{change}: {body}");
+        w.choose(0);
+        assert_eq!(w.app.clipboard.get().as_deref(), Some(hint), "{change}");
+        w.choose(1);
+        if change == "host" {
+            w.connect_held();
+            assert_eq!(w.row().1, "user@moved.example", "the edit is tried now");
+            w.rig.end_next(Err(MasterExit::HostKeyChanged));
+            w.until_ended();
+            let hint = "ssh-keygen -R moved.example".to_string();
+            assert_eq!(w.fail(), Some(Fail::HostKeyChanged { hint }));
+        }
+    }
+}
+
+/// D-FIX5-13: every other end of a connect edited while it ran names the server it tried.
+#[test]
+fn every_end_of_an_edited_connect_names_the_server_it_tried() {
+    let cases = [
+        (
+            MasterExit::AuthFailed,
+            Fail::Rejected(Rejected::Key),
+            "host.example did not accept the key file",
+        ),
+        (
+            MasterExit::Timeout,
+            Fail::Unreachable,
+            "host.example could not be reached",
+        ),
+        (
+            MasterExit::HostKeyFailed,
+            Fail::HostKeyUnknown,
+            "host.example showed a host key vr-ide has not seen",
+        ),
+    ];
+    for (exit, fail, says) in cases {
+        let mut w = World::new();
+        let id = w.id;
+        w.connect_held();
+        w.edit(id, |e| {
+            e.host = "moved.example".into();
+            e.port = 2222;
+            e.user = Some("other".into());
+        });
+        w.rig.end_next(Err(exit));
+        w.until_ended();
+        w.passes(3);
+        assert_eq!(w.fail(), Some(fail), "{exit:?}");
+        assert_eq!(w.row().1, "user@host.example", "{exit:?}");
+        w.menu(SshAction::Details);
+        let (_, body, _, _) = w.confirm();
+        assert!(body.contains(says), "{exit:?}: {body}");
+        let said = format!("{body} {:?}", w.notices());
+        assert!(!said.contains("moved.example"), "{exit:?}: {said}");
+    }
+}
+
+/// A Connect refused before it starts leaves the failure on the row, so the row still names the
+/// server that failed.
+#[test]
+fn a_connect_over_the_limit_keeps_the_name_of_the_server_that_failed() {
+    let mut w = World::new();
+    w.connect_held();
+    w.rig.end_next(Err(MasterExit::Timeout));
+    w.until_ended();
+    let ids: Vec<ConnId> = (2..=17)
+        .map(|k| {
+            let name = format!("web-prod ({k})");
+            save(&w.state, &name, &w.folder, AuthChoice::Default, "")
+        })
+        .collect();
+    w.meanwhile("host");
+    w.rig.hold.store(false, Ordering::SeqCst);
+    for id in ids {
+        w.menu_on(SshAction::Connect, id);
+        w.until("connected", |w| {
+            matches!(w.state_of(id), Some(ConnState::Connected { .. }))
+        });
+    }
+    w.menu(SshAction::Connect);
+    w.passes(5);
+    assert_eq!(w.told("16 connections are open; disconnect one first"), 1);
+    assert_eq!(w.fail(), Some(Fail::Unreachable));
+    assert_eq!(w.row().1, "user@host.example");
+}
+
+impl World {
+    /// A connect, or a reconnect after a drop, meets a changed host key: the text and buttons of
+    /// its Details, left open.
+    fn meets_a_changed_key(&mut self, reconnect: bool) -> (String, Vec<String>) {
+        if reconnect {
+            self.connect_and_drop(None);
+            self.reconnect_held();
+        } else {
+            self.connect_held();
+        }
+        self.rig.end_next(Err(MasterExit::HostKeyChanged));
+        self.until_stopped();
+        self.menu(SshAction::Details);
+        let (title, body, buttons, _) = self.confirm();
+        assert_eq!(title, "Host Key Changed");
+        (body, buttons)
+    }
+}
+
+/// D-FIX5-13: the command names the key ssh refused the way ssh stores it, on a connect and on a
+/// reconnect; a name vr-ide cannot check gives no command, never one for the saved host.
+#[test]
+fn the_removal_command_names_the_key_ssh_refused() {
+    let of = |alias: Option<&str>, hostname: &str, port| {
+        Some(GHost {
+            user: "user".into(),
+            hostname: hostname.into(),
+            host_key_alias: alias.map(String::from),
+            port,
+        })
+    };
+    let v6 = "[2001:db8::1]";
+    let real = "real.example";
+    let cases = [
+        (v6, 22, None, "2001:db8::1"),
+        (v6, 2222, None, "'[2001:db8::1]:2222'"),
+        ("web", 22, of(None, real, 22), "real.example"),
+        ("web", 22, of(None, real, 2222), "'[real.example]:2222'"),
+        ("web", 2222, of(Some("box-key"), real, 2222), "box-key"),
+        ("web", 22, of(None, "a;b", 22), ""),
+        ("web", 22, of(Some("a b"), real, 22), ""),
+    ];
+    for reconnect in [false, true] {
+        for (host, port, names, key) in &cases {
+            let mut w = World::new();
+            let id = w.id;
+            w.edit(id, |e| {
+                e.host = host.to_string();
+                e.port = *port;
+            });
+            *w.rig.names.lock().unwrap() = names.clone();
+            let (body, buttons) = w.meets_a_changed_key(reconnect);
+            let what = format!("{reconnect} {host} {port} {names:?}: {body}");
+            assert!(
+                body.contains(&format!("The host key of {host} is not")),
+                "{what}"
+            );
+            if key.is_empty() {
+                assert_eq!(buttons, ["Close"], "{what}");
+                assert!(!body.contains("ssh-keygen"), "{what}");
+                continue;
+            }
+            let command = format!("ssh-keygen -R {key}");
+            assert!(body.ends_with(&format!("\n  {command}")), "{what}");
+            w.choose(0);
+            assert_eq!(w.app.clipboard.get(), Some(command), "{what}");
+        }
+    }
+}
+
+/// D-FIX5-15: `ssh-keygen -R` edits only `~/.ssh/known_hosts`: when ssh says that the key it
+/// refused is in another file, no command is shown, and the text names no file.
+#[test]
+fn a_key_kept_in_another_file_gives_no_removal_command() {
+    let own = session::home_dir().unwrap().join(".ssh/known_hosts");
+    let own = own.to_str().unwrap();
+    let second = format!("{own}2");
+    let files = [
+        (own, true),
+        (second.as_str(), false),
+        ("/etc/ssh/ssh_known_hosts", false),
+        ("/srv/my keys/hosts", false),
+    ];
+    for reconnect in [false, true] {
+        for (file, command) in files {
+            let mut w = World::new();
+            *w.rig.own.lock().unwrap() = format!(
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
+                 Add correct host key in {own} to get rid of this message.\r\n\
+                 Offending ED25519 key in {file}:3\r\n\
+                 Host key for host.example has changed and you have requested strict checking.\r\n\
+                 Host key verification failed.\r\n"
+            )
+            .into_bytes();
+            let (body, buttons) = w.meets_a_changed_key(reconnect);
+            let what = format!("{reconnect} {file}: {body}");
+            assert_eq!(
+                body.contains("ssh-keygen -R host.example"),
+                command,
+                "{what}"
+            );
+            assert_eq!(body.contains("known_hosts"), command, "{what}");
+            assert_eq!(buttons.len(), if command { 2 } else { 1 }, "{what}");
+        }
+    }
+}
+
+/// D-FIX5-13: a secret typed for a connection another window removed meanwhile does not stay in
+/// the keyring; one that cannot be deleted is on the pending list and told once.
+#[test]
+fn a_typed_secret_of_a_removed_connection_is_not_kept() {
+    for (auth, class, kind) in [
+        (
+            AuthChoice::Password,
+            PromptClass::Password,
+            SecretKind::Password,
+        ),
+        (
+            AuthChoice::Key,
+            PromptClass::Passphrase,
+            SecretKind::Passphrase,
+        ),
+    ] {
+        for stuck in [false, true] {
+            let what = format!("{kind:?}, delete fails {stuck}");
+            let mut w = World::signing_in(auth);
+            let id = w.id;
+            w.connect_held();
+            w.rig.ask(class.clone(), "typed");
+            w.until("the secret question", |w| {
+                ssh_dialogs::is_asking(&w.app, id)
+            });
+            w.type_secret("pw");
+            w.until("the typed secret", |w| w.rig.has("secret:typed"));
+            w.delete();
+            if stuck {
+                w.keyring.fail(MemOp::Delete, Some(StoreError::Locked));
+            }
+            w.rig.hold.store(false, Ordering::SeqCst);
+            w.until("the secret deleted again", |w| {
+                w.keyring.calls().contains(&(MemOp::Delete, id, kind))
+            });
+            w.passes(20);
+            assert!(w.place().is_some(), "{what}: the connection stays up");
+            assert_eq!(w.keyring.holds(&id, kind), stuck, "{what}");
+            let word = if kind == SecretKind::Password {
+                "password"
+            } else {
+                "passphrase"
+            };
+            let told = format!(
+                "web-prod removed; its saved {word} could not be deleted from the keyring and is \
+                 deleted at the next start"
+            );
+            assert_eq!(w.told(&told), usize::from(stuck), "{:?}", w.notices());
+            let pending = Store::new(&w.state).load().unwrap().pending_delete;
+            assert_eq!(pending, if stuck { vec![id] } else { vec![] }, "{what}");
+        }
+    }
+}
+
+/// D-FIX5-13: an Edit saved while a connect waits for its secret stops it, and the row says the
+/// connection was edited, never that the server asked for a code; Connect uses the edit.
+#[test]
+fn an_edit_during_a_connect_says_so_and_connect_uses_it() {
+    for (when, lang) in [
+        ("before the prompt", crate::i18n::Lang::En),
+        ("in the keyring", crate::i18n::Lang::En),
+        ("in the dialog", crate::i18n::Lang::En),
+        ("before the prompt", crate::i18n::Lang::Vi),
+    ] {
+        let mut w = World::signing_in(AuthChoice::Password);
+        w.app.settings.language = lang;
+        let id = w.id;
+        let ring = w.keyring.clone();
+        let gets = ring.hold_gets();
+        w.connect_held();
+        if when == "before the prompt" {
+            w.meanwhile("host");
+        } else if when == "in the keyring" {
+            w.keep_secret(SecretKind::Password, b"stored");
+        }
+        w.rig.ask(PromptClass::Password, "auto");
+        if when != "before the prompt" {
+            w.until("the keyring asked", |w| {
+                let get = (MemOp::Get, id, SecretKind::Password);
+                w.keyring.calls().contains(&get)
+            });
+        }
+        if when == "in the keyring" {
+            w.meanwhile("host");
+        }
+        drop(gets);
+        if when == "in the dialog" {
+            w.until("the secret question", |w| {
+                ssh_dialogs::is_asking(&w.app, id)
+            });
+            w.meanwhile("host");
+            w.type_secret("pw");
+        }
+        w.until("the refusal", |w| w.rig.has("refuse:auto"));
+        w.rig.end_next(Err(MasterExit::AuthFailed));
+        w.until_ended();
+        w.pass();
+        assert_eq!(w.fail(), Some(Fail::Edited), "{when}");
+        assert!(!w.rig.has("secret:"), "{when}");
+        assert_eq!(w.row().1, "user@host.example", "{when}");
+        w.menu(SshAction::Details);
+        let (_, body, _, _) = w.confirm();
+        let (says, never) = match lang {
+            crate::i18n::Lang::En => ("Choose Connect to use the new details", "after it"),
+            crate::i18n::Lang::Vi => ("Chọn Kết nối để dùng thông tin mới", "sau khi kết nối"),
+        };
+        assert!(body.contains(says) && !body.contains(never), "{body}");
+        w.choose(0);
+        w.rig.hold.store(false, Ordering::SeqCst);
+        w.connect();
+        assert_eq!(w.row().1, "user@moved.example", "{when}");
+        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 2, "{when}");
+    }
+}
+
+/// D-FIX5-13: a reconnect refused because the server wants another sign-in than the connect used
+/// says so after an edit; without one the server asked for input, as before.
+#[test]
+fn a_reconnect_refused_for_another_sign_in_says_edited_only_after_an_edit() {
+    for (auth, class) in [
+        (AuthChoice::Default, PromptClass::Password),
+        (AuthChoice::Key, PromptClass::Password),
+        (AuthChoice::Default, PromptClass::Passphrase),
+    ] {
+        for (edit, fail) in [
+            (true, Fail::Edited),
+            (false, Fail::NeedsInput { jump: false }),
+        ] {
+            let mut w = World::signing_in(auth);
+            let id = w.id;
+            w.connect_and_drop(None);
+            if edit {
+                w.edit(id, |e| {
+                    e.auth = AuthKind::Password;
+                    e.host = "moved.example".into();
+                });
+            }
+            w.reconnect_held();
+            w.rig.ask(class.clone(), "auto");
+            w.until("the refusal", |w| w.rig.has("refuse:auto"));
+            w.rig.end_next(Err(MasterExit::AuthFailed));
+            w.until_stopped();
+            assert_eq!(w.fail(), Some(fail), "{auth:?} {class:?}");
+            assert_eq!(w.row().1, "user@host.example");
+        }
+    }
+}
+
+/// D-FIX5-13: a place kept after its connection ended is still on the server it was opened on:
+/// Remove compares that server, not the one an edit names.
+#[test]
+fn remove_of_a_kept_place_names_who_shares_the_server_it_is_on() {
+    let mut w = World::new();
+    let one = w.id;
+    let two = save(&w.state, "web-two", &w.folder, AuthChoice::Default, "");
+    let other = save(&w.state, "web-other", &w.folder, AuthChoice::Default, "");
+    session::load_saved_connections(&mut w.app);
+    w.edit(other, |e| e.host = "moved.example".into());
+    for (id, install) in [(one, 1), (two, 1), (other, 2)] {
+        w.menu_on(SshAction::Connect, id);
+        w.until("connected", |w| {
+            matches!(w.state_of(id), Some(ConnState::Connected { .. }))
+        });
+        let Some(ConnState::Connected { place }) = w.state_of(id) else {
+            unreachable!()
+        };
+        w.app.places.ssh_mut(place).unwrap().install_id = [install; 16];
+    }
+    w.drop_link();
+    w.until("the question", |w| asks_reconnect(&w.app).is_some());
+    w.choose(1);
+    w.meanwhile("host");
+    w.rig.hold.store(true, Ordering::SeqCst);
+    w.menu(SshAction::Retry);
+    w.until("the attempt with the edit", |w| {
+        w.rig.attempts.lock().unwrap().len() == 4
+    });
+    w.rig.end_next(Err(MasterExit::Timeout));
+    w.until_ended();
+    w.pass();
+    assert_eq!(w.row().1, "user@moved.example");
+    w.menu(SshAction::Remove);
+    let (_, body, _, _) = w.confirm();
+    assert!(
+        body.contains("web-two is open on the same server") && !body.contains("web-other"),
+        "{body}"
+    );
 }
 
 // ---- F16 Refusals ----

@@ -383,11 +383,11 @@ fn entry_of(app: &App, id: ConnId) -> Option<SavedConnection> {
     w.gone.iter().rev().find(|e| e.id == id).cloned()
 }
 
-/// The entry a text about `id` names: while it is up, the one of the server it runs on
+/// The entry a text about `id` names: the one of the server it runs on or last tried
 /// ([`registry::ConnView::shown`]), else [`entry_of`].
 fn named_entry(app: &App, id: ConnId) -> Option<SavedConnection> {
     (app.ssh.registry.list().iter())
-        .find(|v| v.entry.id == id && v.live.is_some())
+        .find(|v| v.entry.id == id)
         .map(|v| v.shown().into_owned())
         .or_else(|| entry_of(app, id))
 }
@@ -819,17 +819,12 @@ fn details(app: &mut App, id: ConnId) {
 
 /// S7: what Remove deletes, and while connected what its disconnect ends.
 fn ask_remove(app: &mut App, id: ConnId) {
-    let (Some(entry), Some(here)) = (entry_of(app, id), named_entry(app, id)) else {
+    let Some(entry) = entry_of(app, id) else {
         return;
     };
-    let connected = place_of(app, id).map(|place| leave_facts(app, id, place));
-    let shared_with = (app.ssh.registry.list().iter())
-        .filter(|v| v.entry.id != id && v.live.is_some())
-        .find(|v| {
-            let there = v.shown();
-            there.host == here.host && there.port == here.port && there.user == here.user
-        })
-        .map(|v| v.entry.name.clone());
+    let place = place_of(app, id);
+    let connected = place.map(|place| leave_facts(app, id, place));
+    let shared_with = same_server(app, &entry, place);
     // Up: the place's own clean-up matches its copies. Not up: the recovery prefix saved with
     // the entry at its last connect names them; they are kept when none is saved or another
     // may use them.
@@ -858,6 +853,32 @@ fn ask_remove(app: &mut App, id: ConnId) {
         shared_with,
     };
     ssh_dialogs::ask_remove(app, &entry, &facts);
+}
+
+/// The name of an open connection on the server Remove of `entry` cleans up. A `place` kept after
+/// its connection ended is matched by the server it was on: the entry may be edited since, or
+/// have failed on another server.
+fn same_server(app: &App, entry: &SavedConnection, place: Option<PlaceId>) -> Option<String> {
+    let views = app.ssh.registry.list();
+    let live = (views.iter()).find(|v| v.entry.id == entry.id && v.live.is_some());
+    if live.is_none()
+        && let Some(s) = place.and_then(|p| app.places.ssh(p))
+    {
+        let found = forget::shared_with(app, s.id(), &s.install_id)?;
+        let conn = app.places.ssh(found).and_then(|s| s.conn);
+        return Some(match conn.and_then(|c| entry_of(app, c)) {
+            Some(e) => e.name,
+            None => crate::remote::host(app, found),
+        });
+    }
+    let here = live.map_or_else(|| entry.clone(), |v| v.shown().into_owned());
+    (views.iter())
+        .filter(|v| v.entry.id != entry.id && v.live.is_some())
+        .find(|v| {
+            let there = v.shown();
+            there.host == here.host && there.port == here.port && there.user == here.user
+        })
+        .map(|v| v.entry.name.clone())
 }
 
 /// The recovery prefix saved with entry `id`, and those saved with every other entry.

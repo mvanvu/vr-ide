@@ -24,13 +24,16 @@ use super::attempt::{
     self, Backend, Ended, IdLock, Job, MasterBackend, MasterHandle, Msg, OwnLinesNow, Question,
     Questions, Reached, Reply,
 };
-use super::connector::{Connectors, HeldCopy, Masters, Restarter, SharedHeld, SshConnectors};
+use super::connector::{
+    Connectors, HeldCopy, Masters, Restarter, SharedHeld, SharedStop, SshConnectors,
+};
 use super::model::{
     AskWhy, AuthKind, Busy, ConnEvent, ConnId, ConnState, Fail, NoticeKind, Rejected,
     SavedConnection, Secret, SecretKind, SecretStore, Started, StoreError, StoreKind, StoredSecret,
     TermId, TestOk,
 };
 use super::secret_store::{self, GrantError};
+use super::store::{SaveError, Store};
 use crate::app::App;
 use crate::i18n::{self, Lang};
 use crate::places::PlaceId;
@@ -107,6 +110,8 @@ pub struct ConnView {
     /// A connect that waits for this window's own end of the connection to let the lock go
     /// (a Connect right after Disconnect): it shows Connecting and starts at the [`tick`] after.
     queued: Option<Started>,
+    /// The entry the last connect used, `None` while one waits ([`ConnView::shown`]).
+    tried: Option<Arc<SavedConnection>>,
 }
 
 impl std::fmt::Debug for ConnView {
@@ -138,6 +143,7 @@ impl ConnView {
             gone: false,
             refill: None,
             queued: None,
+            tried: None,
         }
     }
 
@@ -146,13 +152,19 @@ impl ConnView {
         self.attempt.is_some()
     }
 
-    /// The entry the screens name this connection by: while it is up, the server and sign-in it
-    /// was made with, under the saved name (an Edit is used, and named, from the next connect).
+    /// The entry the screens name this connection by: the server and sign-in it is up with, or
+    /// its running or failed connect used, under the saved name (an Edit is used, and named, from
+    /// the next connect).
     pub fn shown(&self) -> Cow<'_, SavedConnection> {
-        match &self.live {
-            Some(live) if self.edited() => Cow::Owned(SavedConnection {
+        let used = match (&self.live, &self.state) {
+            (Some(live), _) => Some(&live.entry),
+            (None, ConnState::Busy(_) | ConnState::Failed { .. }) => self.tried.as_deref(),
+            _ => None,
+        };
+        match used {
+            Some(used) if !same_link(used, &self.entry) => Cow::Owned(SavedConnection {
                 name: self.entry.name.clone(),
-                ..live.entry.clone()
+                ..used.clone()
             }),
             _ => Cow::Borrowed(&self.entry),
         }
@@ -240,8 +252,8 @@ pub struct LiveConn {
     pub place: PlaceId,
     pub entry: SavedConnection,
     pub held: SharedHeld,
-    /// Set by the [`Restarter`]: the last refused restart had no stored secret to send.
-    pub no_secret: Arc<AtomicBool>,
+    /// Written by the [`Restarter`].
+    pub last: SharedStop,
 }
 
 impl LiveConn {
@@ -297,11 +309,19 @@ impl Held {
 struct Storing {
     kind: SecretKind,
     binding: [u8; 32],
-    /// `None`: stored; `Some`: the keyring refused it and the secret comes back.
-    rx: Receiver<Option<Secret>>,
+    rx: Receiver<Stored>,
     /// A refused secret is held for this run; `false` once the held secret was dropped while the
     /// write ran ([`ConnView::drop_held`]).
     hold: bool,
+}
+
+enum Stored {
+    Kept,
+    Refused(Secret),
+    /// Another window removed the entry meanwhile, so the secret was taken back.
+    Removed {
+        deleted: bool,
+    },
 }
 
 struct TestRun {
@@ -556,7 +576,7 @@ impl Registry {
             ..
         } = self;
         for view in conns.iter_mut() {
-            pump_storing(view);
+            pump_storing(view, events);
             let Some(mut a) = view.attempt.take() else {
                 continue;
             };
@@ -752,10 +772,15 @@ fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
             let stored = StoredSecret { binding, secret };
             let back = match store.set(&id, kind, &stored) {
                 Ok(()) => {
-                    let _ = super::store::Store::new(&state_dir).set_secret_flag(id, kind, true);
-                    None
+                    let file = Store::new(&state_dir);
+                    match file.set_secret_flag(id, kind, true) {
+                        Err(SaveError::Gone) => Stored::Removed {
+                            deleted: secret_store::take_back(&*store, &file, &id, kind),
+                        },
+                        _ => Stored::Kept,
+                    }
                 }
-                Err(_) => Some(stored.secret),
+                Err(_) => Stored::Refused(stored.secret),
             };
             let _ = tx.send(back);
         });
@@ -774,19 +799,25 @@ fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
 /// the write ran (Disconnect, Remove, a rejection, a binding Edit). A kept secret also goes to
 /// the restarts of the live connection when that connection was made with the same binding
 /// (D-SSH2-88); one of another binding never reaches them (SEC-S2-9).
-fn pump_storing(view: &mut ConnView) {
+fn pump_storing(view: &mut ConnView, events: &mut Vec<ConnEvent>) {
     let Some(st) = &view.storing else {
         return;
     };
     match st.rx.try_recv() {
-        Ok(None) => {
+        Ok(Stored::Removed { deleted: true }) => view.storing = None,
+        Ok(end @ (Stored::Kept | Stored::Removed { .. })) => {
             match st.kind {
                 SecretKind::Password => view.entry.has_password = true,
                 SecretKind::Passphrase => view.entry.has_passphrase = true,
             }
             view.storing = None;
+            // This window's own Remove tells the deletions that failed itself.
+            if matches!(end, Stored::Removed { .. }) && !view.gone {
+                let kind = NoticeKind::SecretNotDeleted;
+                events.push(ConnEvent::Notice(kind, view.entry.id));
+            }
         }
-        Ok(Some(secret)) => {
+        Ok(Stored::Refused(secret)) => {
             if st.hold && st.binding == secret_store::binding(&view.entry, st.kind) {
                 let held = Held {
                     kind: st.kind,
@@ -899,7 +930,7 @@ fn on_question(a: &mut Attempt, ctx: &mut Ctx<'_>, q: Question, now: Instant) {
 fn on_secret_question(a: &mut Attempt, ctx: &mut Ctx<'_>, kind: SecretKind, reply: Box<dyn Reply>) {
     if expected_kind(&ctx.current.auth) != Some(kind) || edited_since(ctx, kind) {
         let _ = reply.refuse();
-        a.set_verdict(Fail::NeedsInput { jump: false }, None);
+        a.set_verdict(Fail::Edited, None);
         return;
     }
     if let Some(s) = a.given.take() {
@@ -985,7 +1016,7 @@ fn on_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, ans: KeyAnswer) {
     };
     if edited_since(ctx, kind) || matches!(ans.result, Err(GrantError::Newer { .. })) {
         let _ = reply.refuse();
-        a.set_verdict(Fail::NeedsInput { jump: false }, None);
+        a.set_verdict(Fail::Edited, None);
         return ctx.busy(Busy::Connecting);
     }
     let why = match (&ans.result, ans.store) {
@@ -998,7 +1029,7 @@ fn on_keyring(a: &mut Attempt, ctx: &mut Ctx<'_>, ans: KeyAnswer) {
         Ok(Some(_)) => None,
         Ok(None) => Some(Fail::NeedsInput { jump: false }),
         Err(GrantError::Mismatch { kind, .. }) => Some(Fail::SecretMismatch(*kind)),
-        Err(GrantError::Newer { .. }) => Some(Fail::NeedsInput { jump: false }),
+        Err(GrantError::Newer { .. }) => Some(Fail::Edited),
         Err(GrantError::Store(StoreError::Absent)) => Some(Fail::NoKeyring),
         Err(GrantError::Store(_)) => Some(Fail::KeyringLocked),
     };
@@ -1057,7 +1088,9 @@ fn outcome(
         (Some(SecretKind::Passphrase), _) => Rejected::Passphrase,
         (None, _) => Rejected::Key,
     };
-    let (mut fail, mut details) = attempt::fail_of(lang, ended, entry, rejected, a.names.as_ref());
+    let own = a.own_lines.as_ref().map(|read| read()).unwrap_or_default();
+    let names = (a.names.as_ref()).filter(|_| attempt::in_plain_known_hosts(&own));
+    let (mut fail, mut details) = attempt::fail_of(lang, ended, rejected, names);
     let blocking = matches!(fail, Fail::HostKeyChanged { .. } | Fail::HostKeyDnsMismatch);
     if exit.is_some()
         && !blocking
@@ -1257,12 +1290,14 @@ fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<I
     if started == Started::User {
         view.automation_stopped = false;
     }
-    let entry = view.entry.clone();
+    let entry = Arc::new(view.entry.clone());
     if live >= crate::ssh::MAX_SESSIONS {
         reg.events
             .push(ConnEvent::Notice(NoticeKind::TooManyConnections, id));
         return;
     }
+    // Only from here on: the return above leaves the state, and the name, of the connect before.
+    view.tried = Some(entry.clone());
     if testing {
         // One attempt per connection id (SEC-S2-19): a test of it runs in this window.
         let d = attempt::text_details(i18n::t(lang, "ssh_attempt.testing"));
@@ -1317,7 +1352,7 @@ fn connect_with(app: &mut App, id: ConnId, started: Started, kept: &mut Option<I
         sp,
         NewAttempt {
             grants: Grants::new(&entry.auth, started == Started::User),
-            entry: Arc::new(entry),
+            entry,
             started,
             test: false,
             lock: Some(lock),
@@ -1340,6 +1375,7 @@ fn queue(app: &mut App, id: ConnId, started: Started) {
     let reg = &mut app.ssh.registry;
     if let Some(v) = reg.get_mut(&id) {
         v.queued = Some(started);
+        v.tried = None;
         v.state = ConnState::Busy(Busy::Connecting);
         reg.events.push(ConnEvent::State(id));
     }
@@ -1600,7 +1636,7 @@ pub fn answer_secret(app: &mut App, id: ConnId, attempt: u64, secret: Option<Sec
         Some(_) if edited => {
             let _ = reply.refuse();
             a.cancelled_as = None;
-            a.set_verdict(Fail::NeedsInput { jump: false }, None);
+            a.set_verdict(Fail::Edited, None);
         }
         Some(secret) => {
             if !test {
@@ -1700,7 +1736,7 @@ fn place(app: &mut App, up: Up) {
     let refill = v.refill.take();
     let held = v.held.as_ref().map(Held::copy);
     let held: SharedHeld = Arc::new(std::sync::Mutex::new(held));
-    let no_secret = Arc::new(AtomicBool::new(false));
+    let last = SharedStop::default();
     let Some(target) = target else {
         remote.shutdown(true);
         end_on_worker(None, take_all(&masters), link, lock);
@@ -1717,7 +1753,7 @@ fn place(app: &mut App, up: Up) {
             secrets: reg.secrets.clone(),
             held: held.clone(),
             state_dir: state_dir.clone(),
-            no_secret: no_secret.clone(),
+            last: last.clone(),
             n: 0,
         };
         let restart = Box::new(move |s: &vr_remote::supervisor::Stop| restarter.restart(s));
@@ -1781,7 +1817,7 @@ fn place(app: &mut App, up: Up) {
             place,
             entry: Arc::unwrap_or_clone(entry),
             held,
-            no_secret,
+            last,
         });
     }
     reg.events.push(ConnEvent::State(id));

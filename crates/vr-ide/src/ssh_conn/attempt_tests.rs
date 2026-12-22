@@ -328,6 +328,18 @@ impl World {
         ConnId([7; 16])
     }
 
+    /// Writes `e` into the store file under its own id (`Store::save` makes a new one): a typed
+    /// secret stays only for an entry the file lists.
+    fn save_entry(&self, e: &SavedConnection) {
+        use crate::ssh_conn::store::{Draft, Store};
+        let store = Store::new(self.state.path());
+        let saved = store.save(None, &Draft::of(e), self.state.path()).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        let text = text.replace(&saved.conn.id.to_string(), &e.id.to_string());
+        std::fs::write(store.path(), text).unwrap();
+        assert!(store.load().unwrap().get(&e.id).is_some());
+    }
+
     fn state(&self) -> ConnState {
         let id = self.id();
         registry::list(&self.app)
@@ -1138,6 +1150,7 @@ fn locked_keyring_asks_the_user_or_stops_automation() {
 #[test]
 fn typed_secret_is_stored_only_after_the_login_succeeded() {
     let mut w = World::new(AuthKind::Password);
+    w.save_entry(&entry(AuthKind::Password));
     let n = w.connect(Started::User);
     w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
@@ -1151,7 +1164,9 @@ fn typed_secret_is_stored_only_after_the_login_succeeded() {
     assert_eq!(sets(&w.store), 0, "nothing stored before the login");
     w.rig.wait_result(Ok(()));
     w.settle("helper failure");
-    w.until("stored", |w| sets(&w.store) == 1);
+    w.until("stored", |w| {
+        sets(&w.store) == 1 && !w.app.ssh.registry.list()[0].storing()
+    });
     assert!(w.store.holds(&id, SecretKind::Password));
 }
 
@@ -1501,58 +1516,50 @@ fn details_are_one_sanitized_line_of_at_most_512_bytes() {
 
 #[test]
 fn changed_key_hint_names_the_host_as_ssh_stores_it() {
-    let e = entry(AuthKind::Default);
     let n = |alias: Option<&str>, hostname: &str, port: u16| GHost {
         user: "dev".into(),
         hostname: hostname.into(),
         host_key_alias: alias.map(String::from),
         port,
     };
-    assert_eq!(changed_key_hint(&e, None), "ssh-keygen -R box.example");
-    // The config's HostName, not the saved host (a Host alias of the config).
     assert_eq!(
-        changed_key_hint(&e, Some(&n(None, "real.example", 22))),
+        changed_key_hint(Some(&n(None, "real.example", 22))),
         "ssh-keygen -R real.example"
     );
     assert_eq!(
-        changed_key_hint(&e, Some(&n(None, "real.example", 2222))),
+        changed_key_hint(Some(&n(None, "real.example", 2222))),
         "ssh-keygen -R '[real.example]:2222'"
     );
     // ssh stores the key under a HostKeyAlias as it is, whatever the port.
     for port in [22, 2222] {
         assert_eq!(
-            changed_key_hint(&e, Some(&n(Some("box-key"), "real.example", port))),
+            changed_key_hint(Some(&n(Some("box-key"), "real.example", port))),
             "ssh-keygen -R box-key",
             "{port}"
         );
     }
     assert_eq!(
-        changed_key_hint(&e, Some(&n(None, "::1", 22))),
+        changed_key_hint(Some(&n(None, "::1", 22))),
         "ssh-keygen -R ::1"
     );
     assert_eq!(
-        changed_key_hint(&e, Some(&n(None, "::1", 2222))),
+        changed_key_hint(Some(&n(None, "::1", 2222))),
         "ssh-keygen -R '[::1]:2222'"
     );
-    // A name that fails the host rules falls back to the saved host and port, never to
-    // another of ssh's names.
+    // No name, or one that fails the host rules: no command, never one with another name.
+    assert_eq!(changed_key_hint(None), "");
     for bad in ["-oProxyCommand=x", "a\x1bb", "h;rm", "a b", "", "a'b"] {
         assert_eq!(
-            changed_key_hint(&e, Some(&n(None, bad, 2222))),
-            "ssh-keygen -R box.example",
+            changed_key_hint(Some(&n(None, bad, 2222))),
+            "",
             "hostname {bad:?}"
         );
         assert_eq!(
-            changed_key_hint(&e, Some(&n(Some(bad), "real.example", 22))),
-            "ssh-keygen -R box.example",
+            changed_key_hint(Some(&n(Some(bad), "real.example", 22))),
+            "",
             "alias {bad:?}"
         );
     }
-    let mut v6 = e.clone();
-    v6.host = "::1".into();
-    assert_eq!(changed_key_hint(&v6, None), "ssh-keygen -R ::1");
-    v6.port = 2200;
-    assert_eq!(changed_key_hint(&v6, None), "ssh-keygen -R '[::1]:2200'");
 }
 
 #[test]
@@ -2350,7 +2357,7 @@ fn an_edit_saved_while_the_keyring_answers_asks_nobody_and_gives_nothing() {
     assert!(w.asked_secret().is_none(), "nobody is asked");
     w.rig.wait_result(Err(MasterExit::Refused));
     w.settle("failure");
-    assert_eq!(w.failed(), Some(Fail::NeedsInput { jump: false }));
+    assert_eq!(w.failed(), Some(Fail::Edited));
 }
 
 /// CWE-451, SEC-S2-9: a password typed into the dialog of the old host after an Edit of the
@@ -2372,7 +2379,7 @@ fn a_password_typed_after_an_edit_of_the_host_is_not_given() {
     assert!(!has(&w.rig.log, "secret:p:typed"), "not given");
     w.rig.wait_result(Err(MasterExit::Refused));
     w.settle("failure");
-    assert_eq!(w.failed(), Some(Fail::NeedsInput { jump: false }));
+    assert_eq!(w.failed(), Some(Fail::Edited));
     assert_eq!(sets(&w.store), 0);
 }
 

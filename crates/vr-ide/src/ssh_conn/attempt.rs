@@ -610,20 +610,23 @@ pub fn details(raw: &[u8]) -> Option<String> {
     Some(clean[from..].trim_start().to_string())
 }
 
-/// The command that removes the old key of `entry` from known_hosts, naming the host the way ssh
-/// stores it: from `names` (ssh's own, from the master's config read) the host key alias as
-/// set, else the host name, as `[host]:port` when the port is not 22. Each name must pass the
-/// target validator's host rules; without names, or when the name fails them, the saved host
-/// and port are used.
-pub fn changed_key_hint(entry: &SavedConnection, names: Option<&GHost>) -> String {
+/// `ssh-keygen -R` edits only `~/.ssh/known_hosts`: `false` when ssh's own lines say that the key
+/// it refused is in another file, where that command would remove a key that was not refused.
+pub fn in_plain_known_hosts(own: &[u8]) -> bool {
+    master::changed_key_file(own).is_none_or(|file| {
+        crate::session::home_dir().is_some_and(|home| file == home.join(".ssh/known_hosts"))
+    })
+}
+
+/// ssh stores a key under the HostKeyAlias as set, whatever the port, else under the host name,
+/// as `[host]:port` when the port is not 22. Empty without `names` or when the name fails the
+/// target's host rules: a command for another name may remove a valid key.
+pub fn changed_key_hint(names: Option<&GHost>) -> String {
     let valid = |h: &str| crate::ssh::host_name_ok(h) || crate::ssh::v6_ok(h);
-    let (host, port) = match names {
-        Some(n) => match &n.host_key_alias {
-            Some(alias) if valid(alias) => return format!("ssh-keygen -R {alias}"),
-            None if valid(&n.hostname) => (n.hostname.as_str(), n.port),
-            _ => (entry.host.as_str(), entry.port),
-        },
-        None => (entry.host.as_str(), entry.port),
+    let (host, port) = match names.map(|n| (n.host_key_alias.as_deref(), n)) {
+        Some((Some(alias), _)) if valid(alias) => return format!("ssh-keygen -R {alias}"),
+        Some((None, n)) if valid(&n.hostname) => (n.hostname.as_str(), n.port),
+        _ => return String::new(),
     };
     if port == 22 {
         format!("ssh-keygen -R {host}")
@@ -683,7 +686,6 @@ fn names_text(lang: Lang, e: &SshNamesError) -> String {
 pub fn fail_of(
     lang: Lang,
     ended: &Ended,
-    entry: &SavedConnection,
     rejected: Rejected,
     names: Option<&GHost>,
 ) -> (Fail, Option<String>) {
@@ -718,7 +720,7 @@ pub fn fail_of(
             match exit {
                 MasterExit::HostKeyChanged => (
                     Fail::HostKeyChanged {
-                        hint: changed_key_hint(entry, names),
+                        hint: changed_key_hint(names),
                     },
                     d,
                 ),
