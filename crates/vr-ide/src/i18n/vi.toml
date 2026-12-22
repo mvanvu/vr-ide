@@ -773,6 +773,10 @@ outside = "Liên kết này dẫn ra ngoài thư mục không gian làm việc; 
 failed = "Không mở được tệp này: {error}"
 first_frame = "chỉ có khung hình đầu"
 refused = "{name} chỉ để xem ở đây; không sửa hay lưu được"
+play = "Mở bằng trình phát trên máy này (Enter)"
+opening = "Đang mở…"
+not_video = "{name} không phải là video nên không được mở"
+no_player = "Không có trình phát nào trên máy này mở được {name}"
 
 [rconnect]
 bad_install_dir = "SSH: remote.install_dir không hợp lệ (dùng ~/<thư mục> hoặc đường dẫn tuyệt đối gồm chữ, số và . _ / - nằm ngoài /tmp, /var/tmp, /dev/shm và /run/user); chưa chạy gì"

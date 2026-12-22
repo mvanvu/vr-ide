@@ -165,6 +165,7 @@ fn main() -> Result<()> {
         clipboard::system()
     };
     let (mut app, warnings) = App::load_workspace(workspace, clipboard);
+    vr_ide::media::start(&mut app);
     if !window {
         enter_terminal(&app)?;
     }

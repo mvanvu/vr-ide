@@ -92,6 +92,8 @@ mod links_tests;
 #[cfg(test)]
 mod media_tests;
 #[cfg(test)]
+mod media_video_tests;
+#[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]
 mod newest_tests;

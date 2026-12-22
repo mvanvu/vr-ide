@@ -9,24 +9,30 @@
 //! when something is missing, so a hidden tab never reads or decodes. Workers read through the
 //! tab's place, decode at most [`MAX_DECODES`] at a time and answer over a channel that [`tick`]
 //! drains.
+//!
+//! A video is never played here: its tab shows the first frame and a link that [`play`] opens in
+//! the desktop's own player. A server's video is copied to this machine for both.
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use vr_core::place::{At, PlaceId};
+use vr_core::place::{At, LocalPath, PlaceId};
 use vr_core::{DiskState, DocError, Document};
 use vr_fs::{PlaceFs, Seen};
-use vr_media::{Image, Kind, MediaError};
+use vr_media::{Cover, Image, Kind, MediaError};
 use vr_remote::fs::{FsFailure, doc_failure};
 
 use crate::app::{App, Focus};
+use crate::links::Opener;
+use crate::media_copy::{CopyError, Store};
+use crate::media_player::{self, LaunchError, Limiter};
 use crate::ui::safe_text::sanitize;
 
 /// Decodes running at once, over all tabs.
@@ -39,6 +45,12 @@ const MAX_SVG_SIDE: u32 = 4096;
 const MIN_DELAY: Duration = Duration::from_millis(20);
 /// How long a tab waits after a read that found no connection.
 const RETRY: Duration = Duration::from_secs(2);
+/// The box a cover is made for. Fixed, so a resized window needs no new one.
+const COVER_BOX: (u32, u32) = (4096, 4096);
+/// An opener that fails later than this after its start had a player that ran.
+const PLAYER_STARTS: Duration = Duration::from_secs(5);
+/// How long leaving vr-ide waits for the programs of cancelled workers to be gone.
+const END_WAIT: Duration = Duration::from_millis(500);
 /// What `+`, `-` and the wheel step through, in percent.
 const ZOOMS: [u32; 16] = [
     10, 25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400, 600, 800, 1200, 1600,
@@ -66,6 +78,19 @@ fn decode(ask: &Ask<'_>) -> Result<Image, MediaError> {
     }
 }
 
+type MakeCover = dyn Fn(&Path, &AtomicBool) -> Result<Cover, MediaError> + Send + Sync;
+type StartPlayer = dyn Fn(&LocalPath) -> Result<Opener, LaunchError> + Send + Sync;
+
+/// What the workers of videos share.
+#[derive(Clone)]
+struct Videos {
+    cover: Arc<MakeCover>,
+    /// The copies of server videos. Without a folder until [`start`]: no test finds the real one.
+    store: Arc<Store>,
+    /// Upgraded by a worker while it may have a program running: [`Media::children`].
+    children: Weak<()>,
+}
+
 /// The media tabs of the window and their workers.
 pub struct Media {
     /// By document id: tab indices move, ids do not.
@@ -74,6 +99,14 @@ pub struct Media {
     rx: Receiver<Answer>,
     gate: Arc<Gate>,
     decode: Arc<Decode>,
+    videos: Videos,
+    /// Its strong count is one more than the workers that may have a program running.
+    children: Arc<()>,
+    player: Arc<StartPlayer>,
+    limiter: Limiter,
+    launched: (Sender<Launched>, Receiver<Launched>),
+    /// The cover and the link of the last frame: a click there opens the player.
+    pub(crate) play_at: Vec<Rect>,
     budget: usize,
     /// Counts drawn frames of media tabs: the order hidden tabs give their pixels back in.
     clock: u64,
@@ -87,12 +120,23 @@ pub struct Media {
 impl Default for Media {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
+        let children = Arc::new(());
         Media {
             tabs: BTreeMap::new(),
             tx,
             rx,
             gate: Arc::default(),
             decode: Arc::new(decode),
+            videos: Videos {
+                cover: Arc::new(|path, cancel| vr_media::video_cover(path, COVER_BOX, cancel)),
+                store: Arc::new(Store::at(Vec::new())),
+                children: Arc::downgrade(&children),
+            },
+            children,
+            player: Arc::new(media_player::launch),
+            limiter: Limiter::default(),
+            launched: mpsc::channel(),
+            play_at: Vec::new(),
             budget: MAX_PIXELS,
             clock: 0,
             next_job: 0,
@@ -221,7 +265,10 @@ impl Shown {
 enum Body {
     /// Nothing yet, or its pixels were given back while it was hidden.
     Empty,
+    /// A picture, or a video's cover.
     Picture(Shown),
+    /// A video there is no cover of, and its size when known.
+    NoCover(Option<(u32, u32)>),
     Failed(Failure),
 }
 
@@ -243,14 +290,28 @@ impl Drop for Job {
     }
 }
 
+/// A click whose player has not started yet. A tab closed meanwhile starts none.
+struct Launch {
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
 pub(crate) struct Tab {
     pub(crate) kind: Kind,
     /// The file must be read, as soon as the tab is drawn.
     load: bool,
-    /// `load` waits until then. Set by an answer, never by the state of the link: a read can fail
-    /// before the place reports the drop, or after it is back.
+    /// `load` waits until then. Never set by the state of the link: a read can fail before the
+    /// place reports the drop, or after it is back.
     retry_at: Option<Instant>,
     job: Option<Job>,
+    launch: Option<Launch>,
+    /// A video's length, when known.
+    length: Option<Duration>,
     body: Body,
     /// The version of the file `body` was read from.
     seen: Option<Seen>,
@@ -277,6 +338,8 @@ impl Tab {
             load: true,
             retry_at: None,
             job: None,
+            launch: None,
+            length: None,
             body: Body::Empty,
             seen: None,
             size,
@@ -297,6 +360,21 @@ impl Tab {
             Body::Picture(s) => Some(s),
             _ => None,
         }
+    }
+
+    /// Whether the file was read and can be shown, with a picture or without.
+    fn loaded(&self) -> bool {
+        matches!(self.body, Body::Picture(_) | Body::NoCover(_))
+    }
+
+    /// Whether the desktop's player may be asked to open it.
+    pub(crate) fn playable(&self) -> bool {
+        self.kind == Kind::Video && !matches!(self.body, Body::Failed(_))
+    }
+
+    /// Whether a click is on its way to the player.
+    pub(crate) fn opening(&self) -> bool {
+        self.launch.is_some()
     }
 
     /// Reads the file again at the next frame that shows the tab.
@@ -447,6 +525,38 @@ fn visible(app: &App) -> Option<usize> {
 
 // ---- open, close, change -----------------------------------------------------------------------
 
+/// For the real program, once: copies of server videos go to the user's own folder, and what a
+/// killed vr-ide left there is deleted.
+pub fn start(app: &mut App) {
+    start_with(app, Store::new());
+}
+
+pub(crate) fn start_with(app: &mut App, store: Store) {
+    let store = Arc::new(store);
+    app.media.videos.store = store.clone();
+    // Leftovers that stay for want of a thread go at the next start.
+    let _ = std::thread::Builder::new()
+        .name("vr-media-sweep".into())
+        .spawn(move || store.sweep());
+}
+
+/// Ends every worker and deletes the copies of server videos. Only once vr-ide really ends: the
+/// copies cannot be made again. The user's own player keeps running.
+pub(crate) fn shutdown(app: &mut App) {
+    for tab in app.media.tabs.values_mut() {
+        tab.launch = None;
+        if let Some(job) = &tab.job {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+    // A reload in a terminal keeps this process: a program not reaped now would stay in it.
+    let end = Instant::now() + END_WAIT;
+    while Arc::strong_count(&app.media.children) > 1 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.media.videos.store.remove_all();
+}
+
 /// The document of a new tab on `path` when it names a picture or a video, decided before
 /// anything is read; `None` for every other file. The caller puts it in a tab as any document.
 pub(crate) fn open(
@@ -546,6 +656,7 @@ pub(crate) fn checked(app: &mut App, i: usize, gone: bool, quiet: bool) {
         DiskState::InSync
     };
     let before = app.docs[i].disk_state;
+    let now = app.now();
     app.docs[i].set_disk_state(state);
     app.dirty = true;
     if gone {
@@ -563,6 +674,11 @@ pub(crate) fn checked(app: &mut App, i: usize, gone: bool, quiet: bool) {
     }
     if let Some(tab) = tab_mut(app, i) {
         tab.read_again();
+        // A video still being written changes all the time: one cover once that stops, not one
+        // per change.
+        if tab.kind == Kind::Video && !matches!(tab.body, Body::Failed(_)) {
+            tab.retry_at = Some(now + RETRY);
+        }
     }
 }
 
@@ -600,6 +716,20 @@ enum Work {
         known: Option<Seen>,
     },
     Render(Arc<[u8]>),
+    Video(Source),
+}
+
+/// Where a video comes from.
+enum Source {
+    Local(LocalPath),
+    Server {
+        /// `None` without a connection.
+        fs: Option<PlaceFs>,
+        at: At,
+        allow_outside: bool,
+        /// The version the tab shows.
+        known: Option<Seen>,
+    },
 }
 
 enum Out {
@@ -612,10 +742,59 @@ enum Out {
         image: Image,
     },
     Rendered(Image),
+    Video {
+        /// `None` for a file of this machine: it is never read whole.
+        seen: Option<Seen>,
+        size: u64,
+        /// `None` without the programs that make one, or when they failed.
+        cover: Option<Cover>,
+    },
     Cancelled,
     Failed(Failure),
     /// The link's target.
     Outside(Vec<u8>),
+}
+
+/// Why no player opened a video.
+enum Trouble {
+    NotVideo,
+    NoPlayer,
+    Failed(Failure),
+    /// The tab or vr-ide is gone: nobody is told.
+    Cancelled,
+}
+
+impl From<CopyError> for Trouble {
+    fn from(e: CopyError) -> Self {
+        match e {
+            CopyError::NotVideo => Trouble::NotVideo,
+            CopyError::TooLarge => Trouble::Failed(Failure::TooLarge),
+            CopyError::Closed => Trouble::Cancelled,
+            CopyError::Io(e) => Trouble::Failed(Failure::Other(sanitize(&e.to_string()))),
+        }
+    }
+}
+
+impl From<LaunchError> for Trouble {
+    fn from(e: LaunchError) -> Self {
+        match e {
+            LaunchError::NotVideo => Trouble::NotVideo,
+            LaunchError::NoOpener => Trouble::NoPlayer,
+            LaunchError::Failed(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Trouble::Failed(Failure::Gone)
+            }
+            LaunchError::Failed(e) => Trouble::Failed(Failure::Other(sanitize(&e.to_string()))),
+        }
+    }
+}
+
+/// What the thread of a launch reports.
+struct Launched {
+    /// The tab whose launch is over; `None` for a player that failed after its start.
+    doc: Option<u64>,
+    /// The file's name as shown: the tab may be closed by then.
+    name: String,
+    trouble: Option<Trouble>,
 }
 
 struct Answer {
@@ -663,9 +842,11 @@ fn run(
     max: (u32, u32),
     gate: &Gate,
     decode: &Decode,
+    videos: &Videos,
     cancel: &AtomicBool,
 ) -> Out {
     let (bytes, read): (Arc<[u8]>, _) = match work {
+        Work::Video(from) => return run_video(from, videos, cancel),
         Work::Render(bytes) => (bytes, None),
         Work::Read {
             fs,
@@ -680,6 +861,8 @@ fn run(
         },
     };
     let turn = gate.enter();
+    // Before the look at `cancel`, so `shutdown` waits for a program started right after it.
+    let _child = (kind == Kind::Svg).then(|| videos.children.upgrade());
     if cancel.load(Ordering::SeqCst) {
         return Out::Cancelled;
     }
@@ -704,6 +887,60 @@ fn run(
     }
 }
 
+/// Looks at a video and makes its cover. A cover that cannot be made is no failure: the player
+/// may still open the file.
+fn run_video(from: Source, videos: &Videos, cancel: &AtomicBool) -> Out {
+    let (file, seen, size) = match from {
+        Source::Local(file) => {
+            let opened = vr_core::open_regular(file.as_path());
+            // place: local (a file of this machine by type)
+            match opened.and_then(|f| f.metadata()) {
+                Ok(m) => (file, None, m.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Out::Failed(Failure::Denied(file.as_path().to_path_buf()));
+                }
+                Err(e) => return read_failure(DocError::Io(e)),
+            }
+        }
+        Source::Server {
+            fs,
+            at,
+            allow_outside,
+            known,
+        } => {
+            let Some(fs) = fs else {
+                return Out::Failed(Failure::NotConnected);
+            };
+            let (bytes, seen) = match fs.read_media(&at, vr_media::MAX_IMAGE_FILE, allow_outside) {
+                Ok((_, seen)) if known.as_ref() == Some(&seen) => return Out::Same,
+                Ok(read) => read,
+                Err(e) => return read_failure(e),
+            };
+            if cancel.load(Ordering::SeqCst) {
+                return Out::Cancelled;
+            }
+            match videos.store.copy(&at, &seen, &bytes).map_err(Trouble::from) {
+                Ok(file) => (file, Some(seen), bytes.len() as u64),
+                Err(Trouble::Failed(f)) => return Out::Failed(f),
+                Err(Trouble::Cancelled) => return Out::Cancelled,
+                Err(_) => return Out::Failed(Failure::Unsupported),
+            }
+        }
+    };
+    let _child = videos.children.upgrade();
+    if cancel.load(Ordering::SeqCst) {
+        return Out::Cancelled;
+    }
+    let made =
+        std::panic::catch_unwind(AssertUnwindSafe(|| (videos.cover)(file.as_path(), cancel)));
+    let cover = match made {
+        Ok(Err(MediaError::Cancelled)) => return Out::Cancelled,
+        Ok(Ok(cover)) => Some(cover),
+        _ => None,
+    };
+    Out::Video { seen, size, cover }
+}
+
 /// Called for the tab a frame shows, with the picture's area in device pixels: starts the read
 /// or the render it is missing. One worker per tab; a newer need waits for its answer.
 pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
@@ -722,7 +959,7 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
     };
     tab.shown_at = clock;
     tab.area = area;
-    if tab.kind == Kind::Video || area.0 == 0 || area.1 == 0 {
+    if area.0 == 0 || area.1 == 0 {
         return;
     }
     let max = tab.svg_box();
@@ -735,7 +972,7 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
     let work = if tab.load {
         let Some(fs) = fs.filter(|_| connected) else {
             // `load` stays set: the first frame after the reconnect reads it.
-            if tab.picture().is_none() {
+            if !tab.loaded() {
                 tab.body = Body::Failed(Failure::NotConnected);
             }
             return;
@@ -748,16 +985,28 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
         if matches!(tab.body, Body::Failed(_)) {
             tab.body = Body::Empty;
         }
-        Work::Read {
-            fs,
-            at: At::new(place, path.clone()),
-            max: if tab.kind == Kind::Svg {
-                vr_media::MAX_SVG_FILE
-            } else {
-                vr_media::MAX_IMAGE_FILE
+        let at = At::new(place, path.clone());
+        let allow_outside = tab.allow_outside;
+        let known = tab.seen.clone().filter(|_| tab.loaded());
+        match (tab.kind, at.local()) {
+            (Kind::Video, Some(file)) => Work::Video(Source::Local(file)),
+            (Kind::Video, None) => Work::Video(Source::Server {
+                fs: Some(fs),
+                at,
+                allow_outside,
+                known,
+            }),
+            (kind, _) => Work::Read {
+                fs,
+                at,
+                max: if kind == Kind::Svg {
+                    vr_media::MAX_SVG_FILE
+                } else {
+                    vr_media::MAX_IMAGE_FILE
+                },
+                allow_outside,
+                known,
             },
-            allow_outside: tab.allow_outside,
-            known: tab.seen.clone().filter(|_| tab.picture().is_some()),
         }
     } else {
         match &tab.source {
@@ -779,16 +1028,17 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
         stale: false,
         cancel: cancel.clone(),
     });
-    let (tx, gate, decode) = (
+    let (tx, gate, decode, videos) = (
         app.media.tx.clone(),
         app.media.gate.clone(),
         app.media.decode.clone(),
+        app.media.videos.clone(),
     );
     let spawned = std::thread::Builder::new()
         .name("vr-media".into())
         .spawn(move || {
             let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                run(work, kind, max, &gate, &*decode, &cancel)
+                run(work, kind, max, &gate, &*decode, &videos, &cancel)
             }))
             .unwrap_or(Out::Failed(Failure::Broken));
             let _ = tx.send(Answer {
@@ -802,7 +1052,7 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
         && let Some(tab) = app.media.tabs.get_mut(&doc)
     {
         tab.job = None;
-        if tab.picture().is_none() {
+        if !tab.loaded() {
             tab.body = Body::Failed(Failure::Other(e.to_string()));
         }
     }
@@ -860,6 +1110,25 @@ fn apply(app: &mut App, a: Answer) {
                 None => Body::Failed(Failure::Broken),
             };
         }
+        Out::Video { seen, size, cover } => {
+            tab.seen = seen;
+            tab.size = Some(size);
+            tab.length = cover.as_ref().and_then(|c| c.duration);
+            let own = cover.as_ref().map(|c| (c.width, c.height));
+            let shown = cover.and_then(|c| {
+                Shown::new(Image {
+                    format: "",
+                    width: c.width,
+                    height: c.height,
+                    frames: vec![c.frame?],
+                    truncated: false,
+                })
+            });
+            tab.body = match shown {
+                Some(shown) => Body::Picture(shown),
+                None => Body::NoCover(own.filter(|&(w, h)| w > 0 && h > 0)),
+            };
+        }
         // An SVG that rendered before stays as it was.
         Out::Failed(_) if !reads => {}
         Out::Failed(f) => {
@@ -873,7 +1142,7 @@ fn apply(app: &mut App, a: Answer) {
                 _ => {}
             }
             let keep = matches!(f, Failure::Gone | Failure::NotConnected);
-            if !(keep && tab.picture().is_some()) {
+            if !(keep && tab.loaded()) {
                 tab.seen = None;
                 tab.source = None;
                 tab.body = Body::Failed(f);
@@ -935,6 +1204,9 @@ pub(crate) fn tick(app: &mut App, now: Instant) {
     while let Ok(a) = app.media.rx.try_recv() {
         apply(app, a);
     }
+    while let Ok(l) = app.media.launched.1.try_recv() {
+        launch_over(app, l);
+    }
     let Some(tab) = visible(app).and_then(|i| tab_mut(app, i)) else {
         return;
     };
@@ -964,6 +1236,143 @@ pub(crate) fn next_wake(app: &App, now: Instant) -> Option<Duration> {
     let tab = tab(app, visible(app)?)?;
     tab.picture().filter(|s| s.frames.len() > 1)?;
     Some(tab.next_frame?.saturating_duration_since(now))
+}
+
+// ---- the desktop's player ------------------------------------------------------------------------
+
+/// Opens the video of tab `i` in the desktop's own player. Only a click or a press of Enter
+/// comes here.
+fn play(app: &mut App, i: usize) {
+    let now = app.now();
+    let place = app.views[i].place;
+    let connected = crate::place_jobs::connected(app, place);
+    let fs = app.places.fs(place).filter(|_| connected);
+    let name = name(app, i);
+    let doc = app.docs[i].id();
+    let Some(path) = app.docs[i].path.clone() else {
+        return;
+    };
+    let Some(tab) = app.media.tabs.get_mut(&doc).filter(|t| t.playable()) else {
+        return;
+    };
+    // Asked during a launch too: every press in between moves the pause on.
+    if !app.media.limiter.allow(now) || tab.launch.is_some() {
+        return;
+    }
+    let at = At::new(place, path);
+    let from = match at.local() {
+        Some(file) => Source::Local(file),
+        None => Source::Server {
+            // The copy of an older version only while no newer one can be read.
+            known: tab
+                .seen
+                .clone()
+                .filter(|_| !connected || (tab.job.is_none() && !tab.load)),
+            fs,
+            at,
+            allow_outside: tab.allow_outside,
+        },
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    tab.launch = Some(Launch {
+        cancel: cancel.clone(),
+    });
+    app.dirty = true;
+    let (tx, store, player) = (
+        app.media.launched.0.clone(),
+        app.media.videos.store.clone(),
+        app.media.player.clone(),
+    );
+    let spawned = std::thread::Builder::new()
+        .name("vr-media-play".into())
+        .spawn(move || {
+            // `move`: the store is let go before the wait for the opener below.
+            let started = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                start_player(from, &store, &*player, &cancel)
+            }))
+            .unwrap_or(Err(Trouble::Failed(Failure::Broken)));
+            let began = Instant::now();
+            let (opener, trouble) = match started {
+                Ok(opener) => (Some(opener), None),
+                Err(t) => (None, Some(t)),
+            };
+            let _ = tx.send(Launched {
+                doc: Some(doc),
+                name: name.clone(),
+                trouble,
+            });
+            // Without a player installed the opener starts and then fails; some openers stay
+            // until the user closes the player.
+            let status = opener.and_then(|o| o.join().ok()).flatten();
+            if status.is_some_and(|s| !s.success()) && began.elapsed() < PLAYER_STARTS {
+                let _ = tx.send(Launched {
+                    doc: None,
+                    name,
+                    trouble: Some(Trouble::NoPlayer),
+                });
+            }
+        });
+    if let Err(e) = spawned {
+        if let Some(tab) = app.media.tabs.get_mut(&doc) {
+            tab.launch = None;
+        }
+        let text = failure_text(app, &Failure::Other(sanitize(&e.to_string())));
+        app.error(text);
+    }
+}
+
+/// On the launch's own thread: finds the file, or copies it from the server, and starts the
+/// player on it.
+fn start_player(
+    from: Source,
+    store: &Store,
+    player: &StartPlayer,
+    cancel: &AtomicBool,
+) -> Result<Opener, Trouble> {
+    let start = |file: &LocalPath| {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Trouble::Cancelled);
+        }
+        player(file).map_err(Trouble::from)
+    };
+    let (fs, at, allow_outside, known) = match from {
+        Source::Local(file) => return start(&file),
+        Source::Server {
+            fs,
+            at,
+            allow_outside,
+            known,
+        } => (fs, at, allow_outside, known),
+    };
+    if let Some(file) = known.and_then(|seen| store.get(&at, &seen)) {
+        match start(&file) {
+            // Deleted between the two calls: copied again.
+            Err(Trouble::Failed(Failure::Gone)) => {}
+            done => return done,
+        }
+    }
+    let fs = fs.ok_or(Trouble::Failed(Failure::NotConnected))?;
+    let (bytes, seen) = fs
+        .read_media(&at, vr_media::MAX_IMAGE_FILE, allow_outside)
+        .map_err(|e| match read_failure(e) {
+            Out::Failed(f) => Trouble::Failed(f),
+            _ => Trouble::Failed(Failure::Outside),
+        })?;
+    start(&store.copy(&at, &seen, &bytes)?)
+}
+
+fn launch_over(app: &mut App, l: Launched) {
+    if let Some(tab) = l.doc.and_then(|id| app.media.tabs.get_mut(&id)) {
+        tab.launch = None;
+        app.dirty = true;
+    }
+    let text = match l.trouble {
+        None | Some(Trouble::Cancelled) => return,
+        Some(Trouble::NotVideo) => app.tf("media.not_video", &[("name", &l.name)]),
+        Some(Trouble::NoPlayer) => app.tf("media.no_player", &[("name", &l.name)]),
+        Some(Trouble::Failed(f)) => format!("{}: {}", l.name, failure_text(app, &f)),
+    };
+    app.error(text);
 }
 
 // ---- what a frame shows ----------------------------------------------------------------------------
@@ -996,34 +1405,49 @@ pub(crate) fn message(app: &App, i: usize) -> String {
     let Some(tab) = tab(app, i) else {
         return String::new();
     };
-    let text = match &tab.body {
-        Body::Picture(_) => "",
-        Body::Empty => app.t("media.loading"),
-        Body::Failed(f) => match f {
-            Failure::Broken => app.t("media.broken"),
-            Failure::Unsupported => app.t("media.unsupported"),
-            Failure::TooLarge => app.t("media.too_large"),
-            Failure::TimedOut => app.t("media.timed_out"),
-            Failure::Gone => app.t("media.gone"),
-            Failure::NotConnected => app.t("media.not_connected"),
-            Failure::Denied(path) => {
-                let e = DocError::PermissionDenied(path.clone());
-                let error = sanitize(&crate::i18n::doc_error(app.lang(), &e));
-                return app.tf("media.failed", &[("error", &error)]);
-            }
-            Failure::Outside => app.t("media.outside"),
-            Failure::Other(e) => return app.tf("media.failed", &[("error", e)]),
-        },
+    match &tab.body {
+        Body::Picture(_) | Body::NoCover(_) => String::new(),
+        Body::Empty => app.t("media.loading").to_string(),
+        Body::Failed(f) => failure_text(app, f),
+    }
+}
+
+fn failure_text(app: &App, f: &Failure) -> String {
+    let text = match f {
+        Failure::Broken => app.t("media.broken"),
+        Failure::Unsupported => app.t("media.unsupported"),
+        Failure::TooLarge => app.t("media.too_large"),
+        Failure::TimedOut => app.t("media.timed_out"),
+        Failure::Gone => app.t("media.gone"),
+        Failure::NotConnected => app.t("media.not_connected"),
+        Failure::Denied(path) => {
+            let e = DocError::PermissionDenied(path.clone());
+            let error = sanitize(&crate::i18n::doc_error(app.lang(), &e));
+            return app.tf("media.failed", &[("error", &error)]);
+        }
+        Failure::Outside => app.t("media.outside"),
+        Failure::Other(e) => return app.tf("media.failed", &[("error", e)]),
     };
     text.to_string()
 }
 
-/// `1920 × 1080 · PNG · 412 KB · 63 %`; of a file without a picture, its size when known.
+/// `1920 × 1080 · PNG · 412 KB · 63 %`, of a video `1920 × 1080 · 1:23 · 412 KB`; what is not
+/// known is left out.
 pub(crate) fn info(app: &App, i: usize) -> String {
     let Some(tab) = tab(app, i) else {
         return String::new();
     };
     let mut parts = Vec::new();
+    if tab.kind == Kind::Video {
+        let own = match &tab.body {
+            Body::NoCover(own) => *own,
+            _ => tab.picture().map(|s| s.own),
+        };
+        parts.extend(own.map(|(w, h)| format!("{w} × {h}")));
+        parts.extend(tab.length.map(length_text));
+        parts.extend(tab.size.map(size_text));
+        return parts.join(" · ");
+    }
     if let Some(s) = tab.picture() {
         if s.sized {
             parts.push(format!("{} × {}", s.own.0, s.own.1));
@@ -1039,6 +1463,17 @@ pub(crate) fn info(app: &App, i: usize) -> String {
         }
     }
     parts.join(" · ")
+}
+
+/// `1:23`, from an hour on `1:02:03`.
+fn length_text(d: Duration) -> String {
+    let s = d.as_secs();
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 fn size_text(n: u64) -> String {
@@ -1061,17 +1496,27 @@ fn size_text(n: u64) -> String {
 
 // ---- keys and mouse --------------------------------------------------------------------------------
 
-/// The keys of a picture with the focus; true when used.
-pub(crate) fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
+/// The keys of a picture or a video with the focus; true when used. `held`: an Enter that is
+/// still down from an earlier press, which may have opened this very tab; it starts no player.
+pub(crate) fn handle_key(app: &mut App, key: &KeyEvent, held: bool) -> bool {
     let Some(i) = active(app).filter(|_| app.focus == Focus::Editor) else {
         return false;
     };
+    if tab(app, i).is_some_and(|t| t.kind == Kind::Video) {
+        if key.code != KeyCode::Enter || !key.modifiers.is_empty() {
+            return false;
+        }
+        if !held {
+            play(app, i);
+        }
+        return true;
+    }
     let (w, h) = cell_px(app);
     let (dx, dy) = (4 * w as i32, 2 * h as i32);
     // `+` needs shift on most keyboards.
     let typed = (key.modifiers - KeyModifiers::SHIFT).is_empty();
     let plain = key.modifiers.is_empty();
-    let Some(tab) = tab_mut(app, i).filter(|t| t.kind != Kind::Video) else {
+    let Some(tab) = tab_mut(app, i) else {
         return false;
     };
     match key.code {
@@ -1090,8 +1535,8 @@ pub(crate) fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     true
 }
 
-/// The wheel zooms and a drag pans in the editor area of a media tab; true when the event was
-/// the tab's (nothing reaches the empty document under it).
+/// The wheel zooms and a drag pans in the editor area of a picture, a press on a video's cover or
+/// link opens it; true when the event was the tab's (nothing reaches the empty document under it).
 pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     // A release that ends no pan ends a text selection begun before this tab came up.
     if ev.kind == MouseEventKind::Up(MouseButton::Left) && app.media.drag.take().is_none() {
@@ -1100,7 +1545,15 @@ pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     let Some(i) = active(app) else {
         return false;
     };
-    let inside = app.layout.editor.contains((ev.column, ev.row).into());
+    let at = (ev.column, ev.row).into();
+    let inside = app.layout.editor.contains(at);
+    if tab(app, i).is_some_and(|t| t.kind == Kind::Video) {
+        let hit = inside && app.media.play_at.iter().any(|r| r.contains(at));
+        if hit && ev.kind == MouseEventKind::Down(MouseButton::Left) {
+            play(app, i);
+        }
+        return inside;
+    }
     let (w, h) = cell_px(app);
     match (ev.kind, app.media.drag) {
         (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown, _) if inside => {
@@ -1137,6 +1590,26 @@ pub(crate) mod testing {
         f: impl Fn(&Ask<'_>) -> Result<Image, MediaError> + Send + Sync + 'static,
     ) {
         app.media.decode = Arc::new(f);
+    }
+
+    /// Makes covers with `f` instead of the programs of this machine.
+    pub(crate) fn cover_with(
+        app: &mut App,
+        f: impl Fn(&Path, &AtomicBool) -> Result<Cover, MediaError> + Send + Sync + 'static,
+    ) {
+        app.media.videos.cover = Arc::new(f);
+    }
+
+    /// Starts players with `f`; it runs on the launch's own thread.
+    pub(crate) fn play_with(
+        app: &mut App,
+        f: impl Fn(&LocalPath) -> Result<Opener, LaunchError> + Send + Sync + 'static,
+    ) {
+        app.media.player = Arc::new(f);
+    }
+
+    pub(crate) fn opening(app: &App, i: usize) -> bool {
+        tab(app, i).is_some_and(Tab::opening)
     }
 
     pub(crate) fn set_budget(app: &mut App, bytes: usize) {
@@ -1424,6 +1897,49 @@ pub(crate) mod testing {
         assert_eq!(geometry((9, 9), (0, 0), Zoom::Fit, (0, 0)).1, (1, 1));
         let (_, size) = geometry((32_767, 32_767), (10, 10), Zoom::At(16.0), (5, 5));
         assert_eq!(size, (524_272, 524_272));
+    }
+
+    #[test]
+    fn a_launch_of_a_closed_tab_starts_no_player() {
+        let (_dir, mut app) = app_with(&["a.mp4"]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        tab_mut(&mut app, 0).unwrap().launch = Some(Launch {
+            cancel: cancel.clone(),
+        });
+        let path = app.docs[0].path.clone().unwrap();
+        let file = At::new(PlaceId::LOCAL, path).local().unwrap();
+        app.close_doc(0);
+        let store = Store::at(Vec::new());
+        let player = |_: &LocalPath| -> Result<Opener, LaunchError> { panic!("a player started") };
+        let r = start_player(Source::Local(file), &store, &player, &cancel);
+        assert!(matches!(r, Err(Trouble::Cancelled)));
+    }
+
+    #[test]
+    fn the_exit_waits_only_for_workers_that_may_run_a_program() {
+        for (file, waited_for) in [("a.png", 0), ("a.svg", 1)] {
+            let (_dir, mut app) = app_with(&[file]);
+            let (entered, inside) = mpsc::channel();
+            let (go, wait) = mpsc::channel::<()>();
+            let (entered, wait) = (Mutex::new(entered), Mutex::new(wait));
+            decode_with(&mut app, move |_| {
+                entered.lock().unwrap().send(()).unwrap();
+                let _ = wait.lock().unwrap().recv();
+                Err(MediaError::Cancelled)
+            });
+            ensure(&mut app, 0, (80, 40));
+            inside.recv_timeout(Duration::from_secs(20)).unwrap();
+            let running = Arc::strong_count(&app.media.children) - 1;
+            drop(go);
+            assert_eq!(running, waited_for, "{file}");
+        }
+    }
+
+    #[test]
+    fn lengths_read_like_a_player() {
+        for (secs, want) in [(0, "0:00"), (83, "1:23"), (3723, "1:02:03")] {
+            assert_eq!(length_text(Duration::from_secs(secs)), want);
+        }
     }
 
     #[test]

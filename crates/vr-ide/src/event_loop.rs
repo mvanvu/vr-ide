@@ -153,6 +153,9 @@ pub fn exit_with(
     crate::recovery::GLOBAL.set_tui_active(false);
     let result = finish(result, app, dir);
     after_recovery();
+    // First of the bounded waits: from here a second SIGTERM ends the process at once, and the
+    // copies of server videos would stay until the next start.
+    crate::media::shutdown(app);
     // A file opened just before quitting is still queued for the recent-files list.
     app.close_recent_files(Duration::from_millis(500));
     // Before the terminals go: their shells name the folders the session keeps.

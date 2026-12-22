@@ -1635,7 +1635,7 @@ impl App {
         if self.focus == Focus::Editor && crate::changes::handle_diff_key(self, &key) {
             return;
         }
-        if crate::media::handle_key(self, &key) {
+        if crate::media::handle_key(self, &key, enter_ignored) {
             return;
         }
         if self.focus == Focus::Editor && commands::edit::handle_builtin_key(self, &key) {

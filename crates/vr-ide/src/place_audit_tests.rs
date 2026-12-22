@@ -198,6 +198,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("links.rs", "local-state", 2),
     // A media tab of LOCAL: its size and whether the file is still there.
     ("media.rs", "guarded", 2),
+    // The size of a video of this machine (`LocalPath`).
+    ("media.rs", "local", 1),
     // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the
     // package location), their folders and `/proc/self/exe`; never a server path.
     ("newest.rs", "local-state", 11),

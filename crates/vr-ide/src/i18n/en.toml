@@ -777,6 +777,10 @@ outside = "This link leads out of the workspace folder; open the file again to a
 failed = "Cannot open this file: {error}"
 first_frame = "first frame only"
 refused = "{name} is only shown here; it cannot be edited or saved"
+play = "Open in the player on this computer (Enter)"
+opening = "Opening…"
+not_video = "{name} is not a video, so it was not opened"
+no_player = "No player on this computer could open {name}"
 
 [rconnect]
 bad_install_dir = "SSH: remote.install_dir is not allowed (use ~/<folder> or an absolute path of letters, digits and . _ / - outside /tmp, /var/tmp, /dev/shm and /run/user); nothing was started"
