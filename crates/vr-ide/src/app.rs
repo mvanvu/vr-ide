@@ -966,7 +966,10 @@ impl App {
             }
         };
         match picture {
-            Some(i) => self.replace_doc(i, doc),
+            Some(i) => {
+                self.replace_doc(i, doc);
+                self.remember_recent(&path);
+            }
             None => self.add_doc(doc, &path),
         }
         Ok(())

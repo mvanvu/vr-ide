@@ -608,26 +608,22 @@ fn open_form(
 }
 
 /// Shows the SVG open as text in tab `i` as a picture, in the same tab. Refused while the tab
-/// holds the only copy of its text: unsaved changes, or a file that is gone.
+/// holds the only copy of its text: unsaved changes, or a file that is gone. A server's file is
+/// read once before the text goes: only a file that is still there can replace it.
 pub fn open_as_picture(app: &mut App, i: usize) {
-    if !crate::media::svg_text(app, i) {
+    if !crate::media::svg_text(app, i) || only_copy(app, i) {
         return;
     }
     let Some(path) = app.docs[i].path.clone() else {
         return;
     };
     let name = shown(app, &path);
-    if app.docs[i].is_modified() {
-        return app.warn(app.tf("media.svg_unsaved", &[("name", &name)]));
-    }
-    if app.docs[i].disk_state == DiskState::DeletedOnDisk {
-        return app.warn(app.t("media.gone"));
-    }
     let place = place_of(app, i);
-    let keys = vec![At::new(place, path.clone())];
+    let at = At::new(place, path.clone());
+    let keys = vec![at.clone()];
+    let what = app.tf("rfile.job_open", &[("name", &name)]);
+    let doc_ref = DocRef::of(app, i);
     if blocked(app, &keys) {
-        let doc_ref = DocRef::of(app, i);
-        let what = app.tf("rfile.job_open", &[("name", &name)]);
         defer(app, what, keys, move |app| {
             if let Some(i) = doc_ref.find(app) {
                 open_as_picture(app, i);
@@ -635,9 +631,72 @@ pub fn open_as_picture(app: &mut App, i: usize) {
         });
         return;
     }
-    match crate::media::open(app, place, &path, false) {
+    if place.is_local() {
+        return show_picture(app, i, &path);
+    }
+    if !connected(app, place) {
+        return app.warn(app.tf("rfile.not_opened_disconnected", &[("name", &name)]));
+    }
+    let fs = fs_of(app, place);
+    run_on(
+        app,
+        place,
+        keys,
+        what,
+        move || {
+            // Not `seen`: it refuses a link out of the folder even after the user's yes.
+            fs.ok_or_else(place_gone)?
+                .read_media(&at, vr_media::MAX_IMAGE_FILE, false)
+                .map(|_| ())
+        },
+        move |app, r, _| {
+            let Some(i) = doc_ref.find(app) else {
+                return;
+            };
+            if app.docs[i].path.as_deref() != Some(path.as_path()) {
+                return;
+            }
+            match r {
+                // Typed into while the read ran: the text stays.
+                Ok(()) if only_copy(app, i) => {}
+                Ok(()) => show_picture(app, i, &path),
+                Err(e) if is_disconnected(&e) => {
+                    app.warn(app.tf("rfile.not_opened_disconnected", &[("name", &name)]));
+                }
+                Err(DocError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {
+                    app.docs[i].set_disk_state(DiskState::DeletedOnDisk);
+                    app.warn(app.t("media.gone"));
+                }
+                Err(e) => app.error(format!("{name}: {}", error_text(app, &e))),
+            }
+        },
+    );
+}
+
+/// Whether tab `i` holds the only copy of its text; says so when it does.
+fn only_copy(app: &mut App, i: usize) -> bool {
+    let doc = &app.docs[i];
+    if doc.is_modified() {
+        let name = doc.path.as_deref().map(|p| shown(app, p));
+        let name = name.unwrap_or_default();
+        app.warn(app.tf("media.svg_unsaved", &[("name", &name)]));
+        return true;
+    }
+    if doc.disk_state == DiskState::DeletedOnDisk {
+        app.warn(app.t("media.gone"));
+        return true;
+    }
+    false
+}
+
+/// Puts the picture of `path` in the place of its text in tab `i`.
+fn show_picture(app: &mut App, i: usize, path: &Path) {
+    match crate::media::open(app, place_of(app, i), path, false) {
         Some(Ok(doc)) => app.replace_doc(i, doc),
-        Some(Err(e)) => app.error(format!("{name}: {}", error_text(app, &e))),
+        Some(Err(e)) => {
+            let name = shown(app, path);
+            app.error(format!("{name}: {}", error_text(app, &e)));
+        }
         None => {}
     }
 }
