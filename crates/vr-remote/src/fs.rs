@@ -903,9 +903,9 @@ impl RemoteFs {
         lock(&self.sh.lost).len()
     }
 
-    /// Re-sends and reports every lost save, with its own `save_id` and bytes (SEC-R15). It leaves
-    /// the list with its answer; a passing failure ([`is_passing`]) keeps it for the next call. One
-    /// that a newer save of its path replaced meanwhile is neither sent nor reported.
+    /// Re-sends and reports every lost save, with its own `save_id` and bytes (SEC-R15), but one a
+    /// newer save of its path replaced meanwhile. It leaves the list only with an answer about its
+    /// file: any failure but `ChangedOnDisk` keeps it for the next call and the next save.
     pub fn resend_lost_saves(&self) -> Vec<(PathBuf, Result<Resent, DocError>)> {
         let paths: Vec<PathBuf> = lock(&self.sh.lost).iter().map(|l| l.path.clone()).collect();
         paths
@@ -913,8 +913,15 @@ impl RemoteFs {
             .filter_map(|p| {
                 let _turn = self.sh.turns.take(&p);
                 let l = self.sh.lost_save(&p)?;
-                let r = match self.resend(&l) {
-                    Err(e) if is_passing(&e) => return Some((p, Err(e))),
+                let sent = match self.resend(&l) {
+                    // No word about the file, which may have the save all the same.
+                    Err(e) if !matches!(e, DocError::ChangedOnDisk) => match self.hash(&p) {
+                        Ok(Some(now)) if now.sha256 == l.sha256 => Ok(now),
+                        _ => return Some((p, Err(e))),
+                    },
+                    r => r,
+                };
+                let r = match sent {
                     Ok(t) if l.own => {
                         self.sh.set_token(&p, Some(t), None);
                         Ok(Resent::Own(l.sha256))
@@ -929,8 +936,9 @@ impl RemoteFs {
             .collect()
     }
 
-    /// Sends `l` again, over the version it expects or an older lost save that landed. The
-    /// caller has the turn of its path, and takes it from the list once the answer is noted.
+    /// Sends `l` again, over the version it expects or an older lost save that landed;
+    /// `ChangedOnDisk`: neither is there any more. The caller has the turn of its path, and takes
+    /// it from the list once the answer is noted.
     fn resend(&self, l: &LostSave) -> Result<Token, DocError> {
         let send = |expect| {
             self.send_write(

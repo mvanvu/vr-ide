@@ -545,6 +545,18 @@ fn saved_late(app: &mut App, i: usize, sha: [u8; 32]) -> Option<u64> {
     Some(rev)
 }
 
+/// The server may have a text of tab `i` that it was sent, or the one before: until an answer
+/// tells, the tab is modified at every text, also when it is undone to its last saved one. The
+/// next save that works, read that is taken or [`saved_late`] ends that.
+fn saved_nowhere(app: &mut App, i: usize) {
+    let doc = &mut app.docs[i];
+    let state = doc.disk_state;
+    // No text has this revision.
+    doc.mark_saved_at(u64::MAX);
+    doc.set_disk_state(state);
+    app.dirty = true;
+}
+
 /// [`saved_late`] for the file as `fresh` was just read from it.
 fn read_own_save(app: &mut App, i: usize, fresh: &Document) -> bool {
     let bytes = fresh.to_bytes();
@@ -1170,10 +1182,14 @@ fn finish_save(
     let unanswered = &mut app.views[i].unanswered;
     match &wrote.result {
         Ok(()) => unanswered.clear(),
-        Err(DocError::Io(_)) if app.docs[i].path.as_deref() == Some(target) => {
+        Err(DocError::Io(e)) if app.docs[i].path.as_deref() == Some(target) => {
             unanswered.push((wrote.sha, rev));
             let over = unanswered.len().saturating_sub(MAX_UNANSWERED);
             unanswered.drain(..over);
+            // The link may stay up, and then no reconnect tells what became of the save.
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                saved_nowhere(app, i);
+            }
         }
         Err(_) => {}
     }
@@ -1942,10 +1958,10 @@ pub(crate) fn recheck_media_tabs(app: &mut App, place: PlaceId) {
     );
 }
 
-/// Saves of `place` whose answer was lost with the link are on the server now, each file with the
-/// bytes of that sha256. The tab that sent them is saved at that text; when it was unmodified at
-/// an older one, it takes the server's, and one notice names those files.
-pub fn saves_resent(app: &mut App, place: PlaceId, saves: Vec<(PathBuf, [u8; 32])>) {
+/// Lost saves of `place` were sent again. A file with a sha256 has those bytes: they are the saved
+/// text of the tab that sent them, and an unmodified tab at an older one takes them (one notice).
+/// One without may have the save or not: its tab is saved nowhere, and any tab on it is checked.
+pub fn saves_resent(app: &mut App, place: PlaceId, saves: Vec<(PathBuf, Option<[u8; 32]>)>) {
     let mut behind = Vec::new();
     for (path, sha) in saves {
         let Some(i) = find(app, place, &path) else {
@@ -1960,8 +1976,23 @@ pub fn saves_resent(app: &mut App, place: PlaceId, saves: Vec<(PathBuf, [u8; 32]
             });
             continue;
         }
+        let Some(sha) = sha else {
+            if !app.views[i].unanswered.is_empty() {
+                saved_nowhere(app, i);
+            }
+            recheck_at(app, place, &path, true);
+            continue;
+        };
+        let gone = app.docs[i].disk_state == DiskState::DeletedOnDisk;
         let clean = !app.docs[i].is_modified();
-        if let Some(rev) = saved_late(app, i, sha)
+        let rev = saved_late(app, i, sha);
+        if gone {
+            // Deleted since, or before a save that made the file again: only a look tells.
+            app.docs[i].set_disk_state(DiskState::DeletedOnDisk);
+            recheck_at(app, place, &path, true);
+            continue;
+        }
+        if let Some(rev) = rev
             && clean
             && app.docs[i].buffer.revision() != rev
         {

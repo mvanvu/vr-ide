@@ -612,8 +612,9 @@ fn told_changed(got: &[RemoteEvent]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The files told to have the user's own lost save, each with the sha256 told.
-fn told_resent(got: &[RemoteEvent]) -> Vec<(PathBuf, [u8; 32])> {
+/// The files told to have the user's own lost save, each with the sha256 told; without one when
+/// the file may have it or not.
+fn told_resent(got: &[RemoteEvent]) -> Vec<(PathBuf, Option<[u8; 32]>)> {
     got.iter()
         .filter_map(|e| match e {
             RemoteEvent::SavesResent(s) => Some(s.clone()),
@@ -850,7 +851,8 @@ fn reconnect_a_second_drop_during_the_resend_loses_nothing() {
         assert!(doc.is_modified());
         assert_eq!(doc.disk_state, DiskState::InSync);
         assert_eq!(w.place.lost_saves(), 1, "landed {landed}");
-        until(&events, |e| *e == RemoteEvent::Reconnected);
+        let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+        assert_eq!(told_resent(&got), [], "the next reconnect tells");
 
         sup.retry();
         let got = until(&events, |e| *e == RemoteEvent::Reconnected);
@@ -886,8 +888,54 @@ fn reconnect_a_lost_save_sent_again_is_told_with_its_text() {
     for landed in [true, false] {
         let (w, got) = in_the_window(landed, |_| {}, |_, _| {});
         let sha256: [u8; 32] = Sha256::digest(b"one\ntwo\n").into();
-        assert_eq!(told_resent(&got), [(w.at("a.txt"), sha256)], "{landed}");
+        let told = [(w.at("a.txt"), Some(sha256))];
+        assert_eq!(told_resent(&got), told, "{landed}");
         assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+    }
+}
+
+/// A folder the helper cannot write to until this is dropped. Root can write all the same.
+struct ReadOnly(PathBuf);
+
+impl ReadOnly {
+    fn new(dir: &Path) -> ReadOnly {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        ReadOnly(dir.to_path_buf())
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// The folder cannot be written any more, so sending the save again says nothing about the file.
+#[test]
+fn reconnect_a_lost_save_that_cannot_be_sent_again_is_told_by_what_the_file_has() {
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    for landed in [true, false] {
+        let w = Window::to_lose(landed);
+        let (events, _log, sup) = w.supervise();
+        let mut doc = w.open("a.txt");
+        type_at_end(&mut doc, "two\n");
+        w.lose(&mut doc, landed);
+        let locked = ReadOnly::new(&w.root);
+        agree(&events, &sup);
+        let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+        drop(locked);
+        let sha256: [u8; 32] = Sha256::digest(b"one\ntwo\n").into();
+        let told = [(w.at("a.txt"), landed.then_some(sha256))];
+        assert_eq!(told_resent(&got), told, "landed {landed}");
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+        assert_eq!(w.place.lost_saves(), usize::from(!landed));
+        type_at_end(&mut doc, "three\n");
+        w.place.save_doc(&mut doc, SaveHow::Checked).unwrap();
+        assert_eq!(w.text("a.txt"), "one\ntwo\nthree\n", "landed {landed}");
+        assert_eq!(w.place.lost_saves(), 0);
+        sup.stop();
     }
 }
 

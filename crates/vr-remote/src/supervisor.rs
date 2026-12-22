@@ -614,9 +614,17 @@ impl Worker {
         let mut resent = Vec::new();
         for (path, r) in self.fs.resend_lost_saves() {
             match r {
-                Ok(Resent::Own(sha256)) => resent.push((path, sha256)),
+                Ok(Resent::Own(sha256)) => resent.push((path, Some(sha256))),
                 Ok(Resent::Other) | Err(DocError::ChangedOnDisk) => changed.push(path),
-                Err(e) => tracing::debug!(error = %e, "a lost save was not sent again"),
+                Err(e) => {
+                    tracing::debug!(error = %e, "a lost save was not sent again");
+                    // The link is down again: the next reconnect tells.
+                    let down = matches!(&e, DocError::Io(e)
+                        if e.kind() == std::io::ErrorKind::NotConnected);
+                    if !down {
+                        resent.push((path, None));
+                    }
+                }
             }
         }
         if !changed.is_empty() {

@@ -1559,6 +1559,67 @@ mod fs_conformance {
         assert_eq!(place.lost_saves(), 0);
     }
 
+    /// A lost save of `/w/a.txt` sent again and answered with `answer` (`None`: never), then the
+    /// file looked at: it has the lost save, or the text before it. What was told, and how many
+    /// saves are kept.
+    #[allow(clippy::type_complexity)]
+    fn resend_that_fails(
+        answer: Option<RpcError>,
+        landed: bool,
+    ) -> (Vec<(PathBuf, Result<Resent, DocError>)>, usize, [u8; 32]) {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, before) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (_doc, first, body) = lose_a_save(&place, &mut f, doc);
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.resend_lost_saves());
+        let (id, again, _) = f.write_past_cancels();
+        assert_eq!(again, first);
+        if let Some(e) = answer {
+            f.res(id, Err(e));
+        }
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+        let saved = token_of(&body, 9);
+        let now = if landed { saved } else { before };
+        f.res(id, Ok(Response::Token(now)));
+        (t.join().unwrap(), place.lost_saves(), saved.sha256)
+    }
+
+    fn disk_full() -> RpcError {
+        RpcError::Io {
+            kind: 0,
+            msg: "no space left".into(),
+        }
+    }
+
+    #[test]
+    fn lost_save_that_landed_is_told_although_sending_it_again_fails() {
+        for answer in [Some(disk_full()), Some(RpcError::Denied), None] {
+            let (r, kept, sha256) = resend_that_fails(answer.clone(), true);
+            assert!(
+                matches!(&r[..], [(_, Ok(Resent::Own(s)))] if *s == sha256),
+                "{answer:?}: {r:?}"
+            );
+            assert_eq!(kept, 0, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn lost_save_that_cannot_be_sent_again_stays_known() {
+        for answer in [Some(disk_full()), Some(RpcError::Denied), None] {
+            let (r, kept, _) = resend_that_fails(answer.clone(), false);
+            assert!(
+                matches!(
+                    &r[..],
+                    [(_, Err(DocError::Io(_) | DocError::PermissionDenied(_)))]
+                ),
+                "{answer:?}: {r:?}"
+            );
+            assert_eq!(kept, 1, "{answer:?}");
+        }
+    }
+
     #[test]
     fn lost_saves_keep_one_per_path_and_a_newer_save_drops_it() {
         let (place, mut f) = fake_with(Some(Duration::from_millis(200)));

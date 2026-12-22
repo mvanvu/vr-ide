@@ -13,7 +13,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_core::DiskState;
 use vr_media::MediaError;
 use vr_remote::error::ConnectError;
-use vr_remote::fs::RemoteFs;
+use vr_remote::fs::{CALL_DEADLINE, RemoteFs};
 use vr_remote::remote::{LinkState, Remote};
 use vr_remote::supervisor::{Attempt, Clock, Connector, Stop, Supervisor};
 use vr_remote::testkit::{self, ServerHandle};
@@ -115,7 +115,7 @@ impl Gate {
     }
 
     /// Whoever asks from now on waits.
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut s = self.state.lock().unwrap();
         s.from = Some(s.asked.len());
     }
@@ -130,6 +130,12 @@ impl Gate {
         self.open_but(None);
     }
 
+    /// Lets the place jobs go on; the supervisor stays where it is held.
+    pub(crate) fn open_jobs(&self) {
+        self.state.lock().unwrap().from = None;
+        self.moved.notify_all();
+    }
+
     /// Lets every asker go on but number `only`.
     fn open_but(&self, only: Option<usize>) {
         let mut s = self.state.lock().unwrap();
@@ -142,9 +148,9 @@ impl Gate {
     }
 }
 
-/// A server file system whose place jobs wait at `gate`.
-fn gated(remote: &Remote, gate: &Arc<Gate>) -> RemoteFs {
-    let rfs = RemoteFs::new(remote.clone());
+/// A server file system whose place jobs wait at `gate`, with the base deadline `base`.
+fn gated(remote: &Remote, gate: &Arc<Gate>, base: Duration) -> RemoteFs {
+    let rfs = RemoteFs::with_deadline(remote.clone(), base);
     let gate = gate.clone();
     rfs.set_locate_hook(move |path| gate.ask(path));
     rfs
@@ -175,6 +181,11 @@ pub(crate) struct Fx {
 
 /// A window with a supervised SSH place that serves `files`.
 pub(crate) fn server(files: &[(&str, &[u8])]) -> Fx {
+    server_with(files, CALL_DEADLINE)
+}
+
+/// [`server`] whose requests get no answer after `deadline` (and a little more per size).
+pub(crate) fn server_with(files: &[(&str, &[u8])], deadline: Duration) -> Fx {
     let (tmp, install) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let base = tmp.path().canonicalize().unwrap();
     let (dir, prefix) = (base.join("w"), base.join("srv"));
@@ -200,7 +211,7 @@ pub(crate) fn server(files: &[(&str, &[u8])]) -> Fx {
 
     let (remote, handle) = testkit::remote_at(install.path(), &prefix);
     let gate = Arc::default();
-    let rfs = gated(&remote, &gate);
+    let rfs = gated(&remote, &gate, deadline);
     assert_eq!(rfs.open_root(&dir).unwrap(), dir);
     let links = Links::default();
     links.lock().unwrap().push((remote.clone(), handle));
@@ -251,7 +262,7 @@ impl Fx {
         fs::write(self.disk.join(name), body).unwrap();
     }
 
-    fn delete(&self, name: &str) {
+    pub(crate) fn delete(&self, name: &str) {
         fs::remove_file(self.disk.join(name)).unwrap();
     }
 
@@ -339,7 +350,7 @@ impl Fx {
         self.app.places.ssh_mut(self.place).unwrap().state = state;
         let (install, prefix) = (self._dirs[1].path(), self.base.join("srv"));
         let (remote, handle) = testkit::remote_at(install, &prefix);
-        let server = gated(&remote, &self.gate);
+        let server = gated(&remote, &self.gate, CALL_DEADLINE);
         for dir in &folders {
             server.open_root(dir).unwrap();
         }
