@@ -1138,12 +1138,15 @@ impl Explorer {
         (self.rows.iter()).position(|r| r.ssh == Some(SshRowKind::Connection(id)))
     }
 
-    /// The row of the connection that holds `place`, while that place is down.
+    /// The row of the connection that holds `place`, while that place's tree is not listed.
     fn row_of_down_place(&self, place: PlaceId) -> Option<usize> {
-        self.section(place).filter(|s| !s.live)?;
         let conns = &self.ssh.as_ref()?.conns;
-        let id = conns.iter().find(|c| c.place == Some(place))?.id;
-        self.connection_row(id)
+        let c = conns.iter().find(|c| c.place == Some(place))?;
+        let live = self.section(place)?.live;
+        if live && super::explorer_ssh::lists_tree(&c.state) {
+            return None;
+        }
+        self.connection_row(c.id)
     }
 
     /// With a folder open, moves a cursor that sits on a section row (header or add row) to

@@ -4055,7 +4055,7 @@ mod ssh_snapshots {
     }
 }
 
-// ---- a place that is down shows only its connection's row (D-FIX5-5) ------------------------
+// ---- a place that is down shows only its connection's row ------------------------------------
 
 /// The SSH view with one connection, on `place`, in `state`.
 fn show_one(app: &mut App, place: PlaceId, state: crate::ssh_conn::model::ConnState) {
@@ -4291,4 +4291,22 @@ fn a_down_place_without_a_saved_connection_keeps_its_root_rows() {
         .filter(|r| r.starts_with('S'))
         .collect();
     assert_eq!(rows, [format!("S{} w", ssh.0)]);
+}
+
+/// The view can name the drop before the section's link is seen down (one tick apart).
+#[test]
+fn the_cursor_moves_to_the_connection_row_when_only_the_view_knows_of_the_drop() {
+    use crate::ssh_conn::model::ConnState;
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    show_one(app, ssh, ConnState::Connected { place: ssh });
+    cursor_to(app, ssh, &w.join("src"));
+    show_one(app, ssh, offline());
+    assert!(app.explorer.section(ssh).unwrap().live);
+    assert_eq!(
+        app.explorer.cursor,
+        connection_row(app),
+        "{:?}",
+        placed_rows(app)
+    );
 }
