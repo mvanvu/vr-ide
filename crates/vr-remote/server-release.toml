@@ -1,14 +1,14 @@
 # Committed. Written by scripts/build-server.sh --release; read by crates/vr-remote/build.rs.
-# An app of this version downloads vr-server-<triple> from the v0.3.0 release and keeps it
+# An app of this version downloads vr-server-<triple> from the v0.3.1 release and keeps it
 # only when its sha256 and size match these values.
-version = "0.3.0"
+version = "0.3.1"
 
 [[build]]
 triple = "x86_64-unknown-linux-musl"
-sha256 = "6a761046abf5659b5714158c15fa38704e4b4511dcdf380ea83b43382732c3d9"
-size = 4182096
+sha256 = "6a1e06fca8442ff0273530dbb43c47be80ee3b0e51c303970a19e8d84357089a"
+size = 4187688
 
 [[build]]
 triple = "aarch64-unknown-linux-musl"
-sha256 = "ec42e6f588f73377bd059026d6782ed60f1bb234e2b6d6769536973a220ae3a5"
-size = 3718272
+sha256 = "bc5edd8ecae4bcb62a53af93cd3c6be96b5e49c19be4b7c781660ffd77654e1c"
+size = 3721712
