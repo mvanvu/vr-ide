@@ -796,7 +796,7 @@ fn as_text(app: &mut App, _: CmdArgs) -> CmdResult {
     let path = app.docs.get(i).and_then(|d| d.path.clone());
     match path.filter(|_| crate::media::svg_picture(app, i)) {
         Some(path) => open_as_text(app, doc_place(app, i), path, false),
-        None if crate::media::svg_text(app, i) => {}
+        None if crate::media::svg_text(app, i) => crate::place_jobs::keep_text(app, i),
         None => app.info(app.t("media.svg_only")),
     }
     Ok(())
@@ -804,9 +804,9 @@ fn as_text(app: &mut App, _: CmdArgs) -> CmdResult {
 
 fn as_picture(app: &mut App, _: CmdArgs) -> CmdResult {
     let i = app.active;
-    if crate::media::svg_text(app, i) {
+    if crate::media::svg_text(app, i) || crate::media::svg_picture(app, i) {
         crate::place_jobs::open_as_picture(app, i);
-    } else if !crate::media::svg_picture(app, i) {
+    } else {
         app.info(app.t("media.svg_only"));
     }
     Ok(())

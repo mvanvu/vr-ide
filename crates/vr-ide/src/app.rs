@@ -148,6 +148,9 @@ pub struct View {
     /// The place of the document's file (plan ssh-ws §1): saves, reloads, disk checks, its
     /// watch and its recovery name go to this place, whatever is focused later.
     pub place: vr_core::place::PlaceId,
+    /// The user's last "Open as Picture" on this tab ([`crate::place_jobs::open_as_picture`]);
+    /// 0 once the text was asked for later. An answer of an older choice changes nothing.
+    pub picture_ask: u64,
 }
 
 impl Default for View {
@@ -159,6 +162,7 @@ impl Default for View {
             title: None,
             media: false,
             place: vr_core::place::PlaceId::LOCAL,
+            picture_ask: 0,
         }
     }
 }
@@ -967,6 +971,7 @@ impl App {
         };
         match picture {
             Some(i) => {
+                self.set_active(i);
                 self.replace_doc(i, doc);
                 self.remember_recent(&path);
             }
@@ -975,9 +980,9 @@ impl App {
         Ok(())
     }
 
-    /// Puts `doc`, just opened from the file of tab `i`, in place of that tab's document: the
-    /// tab keeps its position and its watch, and nothing begun for the old document finds the
-    /// new one. The caller made sure that no unsaved text is lost.
+    /// Shows `doc`, just opened from the file of tab `i`, in that tab, which keeps its position and
+    /// watch. The active tab does not change, and nothing begun for the old document finds the new
+    /// one. The caller made sure that no unsaved text is lost.
     pub(crate) fn replace_doc(&mut self, i: usize, mut doc: Document) {
         doc.buffer.set_options(self.buffer_options());
         let place = self.views[i].place;
@@ -1001,7 +1006,6 @@ impl App {
         };
         self.syntax.reset(i);
         self.find.forget_matches();
-        self.set_active(i);
         self.sync_syntax();
         self.sync_place();
     }

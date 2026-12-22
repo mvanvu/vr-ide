@@ -1297,6 +1297,7 @@ fn open_result(
     }
     if let Some(i) = tab_of(app, place, path).filter(|&i| !crate::media::svg_picture(app, i)) {
         crate::media::opened_again(app, i);
+        crate::place_jobs::keep_text(app, i);
         app.set_active(i);
         return Ok(true);
     }

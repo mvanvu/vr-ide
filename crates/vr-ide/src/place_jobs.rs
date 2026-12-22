@@ -142,6 +142,11 @@ pub struct PlaceJobs {
     /// taken out: the jobs that answer starts take its place, so only the jobs before `.0` and
     /// those it started already come first.
     applying: Option<(usize, usize)>,
+    /// Jobs the answer being applied put behind every other one; [`drain`] moves them to the
+    /// end of the list.
+    last: Vec<PlaceJob>,
+    /// Counts the user's "Open as Picture" ([`crate::app::View::picture_ask`]).
+    asked: u64,
 }
 
 /// Drops every job not applied yet (the workspace changed: their answers are about files of the
@@ -182,6 +187,14 @@ fn blocked(app: &App, keys: &[At]) -> bool {
         }
         None => jobs.list.iter().any(|j| j.shares(keys)),
     }
+}
+
+/// Whether, while [`drain`] applies an answer, a job on one of `keys` asked after it waits.
+fn later_waits(app: &App, keys: &[At]) -> bool {
+    let jobs = &app.place_jobs;
+    jobs.applying
+        .and_then(|(at, len)| jobs.list.get(at..len))
+        .is_some_and(|later| later.iter().any(|j| j.shares(keys)))
 }
 
 /// Queues `start` behind the jobs on `keys`; [`drain`] calls it once their answers are applied.
@@ -339,6 +352,7 @@ pub fn drain(app: &mut App) {
                 let added: Vec<PlaceJob> = jobs.drain(len..).collect();
                 let n = added.len();
                 jobs.splice(at..at, added);
+                jobs.append(&mut app.place_jobs.last);
                 at += n;
             }
             Ok(_) => at += 1,
@@ -549,6 +563,9 @@ fn open_form(
     as_text: bool,
     done: impl FnOnce(&mut App, bool) + 'static,
 ) -> Option<Result<(), String>> {
+    if let Some(i) = find(app, place, &path).filter(|_| as_text) {
+        keep_text(app, i);
+    }
     // Already open: a second read would move the version the open tab's saves expect.
     if let Some(i) = find_form(app, place, &path, as_text) {
         if allow_outside {
@@ -607,11 +624,41 @@ fn open_form(
     )
 }
 
-/// Shows the SVG open as text in tab `i` as a picture, in the same tab. Refused while the tab
-/// holds the only copy of its text: unsaved changes, or a file that is gone. A server's file is
-/// read once before the text goes: only a file that is still there can replace it.
+/// The user chose to see the SVG of tab `i` as a picture, in the same tab. Refused while the tab
+/// holds the only copy of its text: unsaved changes, or a file that is gone.
 pub fn open_as_picture(app: &mut App, i: usize) {
-    if !crate::media::svg_text(app, i) || only_copy(app, i) {
+    let Some(view) = app.views.get_mut(i) else {
+        return;
+    };
+    app.place_jobs.asked += 1;
+    let ask = app.place_jobs.asked;
+    view.picture_ask = ask;
+    app.set_active(i);
+    to_picture(app, DocRef::of(app, i), ask);
+}
+
+/// The user chose the text of tab `i`: an "Open as Picture" still on its way changes nothing
+/// any more. A queued open that [`drain`] starts is an older choice and does not count.
+pub(crate) fn keep_text(app: &mut App, i: usize) {
+    if app.place_jobs.applying.is_none()
+        && let Some(view) = app.views.get_mut(i)
+    {
+        view.picture_ask = 0;
+    }
+}
+
+/// Does the "Open as Picture" `ask` unless a later choice replaced it. The switch gives the tab
+/// a new document, which no job begun for the old one finds: jobs that wait on the file go first.
+/// A server's file is read once before the text goes.
+fn to_picture(app: &mut App, doc_ref: DocRef, ask: u64) {
+    let Some(i) = asked_tab(app, &doc_ref, ask) else {
+        return;
+    };
+    if !crate::media::svg_text(app, i) {
+        // A save or a rename before it gave the file another kind of name.
+        if !crate::media::is(app, i) {
+            app.info(app.t("media.svg_only"));
+        }
         return;
     }
     let Some(path) = app.docs[i].path.clone() else {
@@ -622,13 +669,18 @@ pub fn open_as_picture(app: &mut App, i: usize) {
     let at = At::new(place, path.clone());
     let keys = vec![at.clone()];
     let what = app.tf("rfile.job_open", &[("name", &name)]);
-    let doc_ref = DocRef::of(app, i);
+    if later_waits(app, &keys) {
+        defer(app, what, keys, move |app| to_picture(app, doc_ref, ask));
+        if let Some(job) = app.place_jobs.list.pop() {
+            app.place_jobs.last.push(job);
+        }
+        return;
+    }
+    if only_copy(app, i) {
+        return;
+    }
     if blocked(app, &keys) {
-        defer(app, what, keys, move |app| {
-            if let Some(i) = doc_ref.find(app) {
-                open_as_picture(app, i);
-            }
-        });
+        defer(app, what, keys, move |app| to_picture(app, doc_ref, ask));
         return;
     }
     if place.is_local() {
@@ -641,20 +693,20 @@ pub fn open_as_picture(app: &mut App, i: usize) {
     run_on(
         app,
         place,
-        keys,
+        keys.clone(),
         what,
         move || {
             // Not `seen`: it refuses a link out of the folder even after the user's yes.
             fs.ok_or_else(place_gone)?
-                .read_media(&at, vr_media::MAX_IMAGE_FILE, false)
+                .read_media(&at, vr_media::MAX_SVG_FILE, false)
                 .map(|_| ())
         },
         move |app, r, _| {
-            let Some(i) = doc_ref.find(app) else {
+            let Some(i) = asked_tab(app, &doc_ref, ask) else {
                 return;
             };
-            if app.docs[i].path.as_deref() != Some(path.as_path()) {
-                return;
+            if later_waits(app, &keys) || app.docs[i].path.as_deref() != Some(path.as_path()) {
+                return to_picture(app, doc_ref, ask);
             }
             match r {
                 // Typed into while the read ran: the text stays.
@@ -667,10 +719,20 @@ pub fn open_as_picture(app: &mut App, i: usize) {
                     app.docs[i].set_disk_state(DiskState::DeletedOnDisk);
                     app.warn(app.t("media.gone"));
                 }
+                Err(DocError::Io(io)) if io.kind() == std::io::ErrorKind::FileTooLarge => {
+                    app.error(format!("{name}: {}", app.t("media.too_large")));
+                }
                 Err(e) => app.error(format!("{name}: {}", error_text(app, &e))),
             }
         },
     );
+}
+
+/// The tab of `doc_ref` while `ask` is still the user's last choice for it.
+fn asked_tab(app: &App, doc_ref: &DocRef, ask: u64) -> Option<usize> {
+    doc_ref
+        .find(app)
+        .filter(|&i| app.views[i].picture_ask == ask)
 }
 
 /// Whether tab `i` holds the only copy of its text; says so when it does.
@@ -691,7 +753,17 @@ fn only_copy(app: &mut App, i: usize) -> bool {
 
 /// Puts the picture of `path` in the place of its text in tab `i`.
 fn show_picture(app: &mut App, i: usize, path: &Path) {
-    match crate::media::open(app, place_of(app, i), path, false) {
+    let place = place_of(app, i);
+    // place: guarded (LOCAL's file only; a server's was read by the caller)
+    let size = place.is_local().then(|| std::fs::metadata(path).ok());
+    if size
+        .flatten()
+        .is_some_and(|m| m.len() > vr_media::MAX_SVG_FILE)
+    {
+        let name = shown(app, path);
+        return app.error(format!("{name}: {}", app.t("media.too_large")));
+    }
+    match crate::media::open(app, place, path, false) {
         Some(Ok(doc)) => app.replace_doc(i, doc),
         Some(Err(e)) => {
             let name = shown(app, path);
@@ -766,7 +838,12 @@ fn finish_open(
         Ok(doc) => {
             // Still open here: the SVG's picture, which the text takes the tab of.
             match find(app, place, path) {
-                Some(i) => app.replace_doc(i, doc),
+                // The user chose the picture again meanwhile.
+                Some(i) if app.views[i].picture_ask != 0 => {}
+                Some(i) => {
+                    app.set_active(i);
+                    app.replace_doc(i, doc);
+                }
                 None => add_doc_at(app, place, doc, path),
             }
             return Ok(());
@@ -1292,7 +1369,7 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
         // The target is a file of the document's own place.
         let place = place_of(app, i);
         let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
-        let keys = vec![At::new(place, target.clone())];
+        let keys = target_keys(app, i, &target);
         if blocked(app, &keys) {
             let doc = doc.clone();
             defer(app, what, keys, move |app| {
@@ -1345,6 +1422,16 @@ fn untitled_shadow(target: &Path) -> PathBuf {
 
 // ---- save as ----------------------------------------------------------------------------------------
 
+/// The keys of a check of the Save As `target` of tab `i`: the tab's own file too, so an "Open
+/// as Picture" asked meanwhile waits and the check's answer still finds the document.
+fn target_keys(app: &App, i: usize, target: &Path) -> Vec<At> {
+    let place = place_of(app, i);
+    std::iter::once(target)
+        .chain(app.docs[i].path.as_deref())
+        .map(|p| At::new(place, p))
+        .collect()
+}
+
 /// The Save As name typed in a remote window: a server folder is refused by name, an existing
 /// server file needs Replace first (with the version seen), a new name is written expecting
 /// no file there.
@@ -1362,7 +1449,7 @@ pub fn save_as_remote(app: &mut App, widget: DialogWidget, doc: DocRef, i: usize
     // The typed name is a file of the document's own place (plan ssh-ws §1, typed paths).
     let place = place_of(app, i);
     let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
-    let keys = vec![At::new(place, target.clone())];
+    let keys = target_keys(app, i, &target);
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
             if let Some(i) = doc.find(app) {
