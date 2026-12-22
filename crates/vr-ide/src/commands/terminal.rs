@@ -18,16 +18,16 @@ use ratatui::layout::Rect;
 use vr_config::{Context, KeyChord, TerminalPosition};
 use vr_core::place::{At, LocalPath, PlaceId};
 use vr_term::{
-    CommandMark, CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind, SelectionKind,
-    SpawnExtras, SpawnOptions, TermError, TermStatus, Terminal, encode_key, encode_mouse,
-    encode_paste,
+    CommandMark, Copies, CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind,
+    SelectionKind, SpawnExtras, SpawnOptions, TermError, TermStatus, Terminal, encode_key,
+    encode_mouse, encode_paste,
 };
 
 pub(crate) mod remote;
 
 use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
-use crate::app::{App, Focus, WHEEL_LINES};
+use crate::app::{App, Focus, NoticeLevel, WHEEL_LINES};
 use crate::event_loop::chord_from_key;
 use crate::folder_picker::DOUBLE_CLICK;
 use crate::ssh_conn::model::{ConnId, ConnState, NoticeKind, Placement, SavedConnection, TermId};
@@ -459,6 +459,14 @@ impl TermTab {
             t.select_to(row, col);
             self.refresh();
         }
+    }
+
+    /// Moves the selection's end like [`TermTab::select_to`] and returns the selected text
+    /// ([`Terminal::select_end`]).
+    pub fn select_end(&mut self, row: usize, col: usize) -> Option<String> {
+        let text = self.term.as_ref()?.select_end(row, col);
+        self.refresh();
+        text
     }
 
     /// Drops this terminal's selection; the next snapshot shows it gone.
@@ -2144,14 +2152,15 @@ fn spawn_size(app: &App) -> (u16, u16) {
 
 /// After a wake: the tab bar's titles of the other tabs are refreshed. Output leaves a
 /// scrolled-back view where it is (AC-F2): only a key, a paste or a scroll to the bottom returns
-/// to it. A selection lives in the emulator and moves with its text. True when the panel must
-/// be redrawn.
+/// to it. A selection lives in the emulator and moves with its text. What programs copied goes
+/// to the clipboard, from hidden terminals too. True when the panel must be redrawn.
 pub fn refresh(app: &mut App) -> bool {
     let mut changed = false;
     let shown = shown_editor(app);
     // An editor-strip terminal in full screen draws the tab bar with the panel hidden: the
     // panel tabs' labels are kept current there too.
     let bar_only = full_is_editor(app);
+    let mut copies = Vec::new();
     let p = &mut app.terminal;
     // Editor-strip terminals: the one in the editor area is snapshot by the next frame; the
     // others are refreshed so their strip labels stay current.
@@ -2159,6 +2168,7 @@ pub fn refresh(app: &mut App) -> bool {
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
+        copies.extend(tab.term.as_ref().map(Terminal::take_copies));
         if shown != Some(k) {
             tab.refresh();
         }
@@ -2168,12 +2178,16 @@ pub fn refresh(app: &mut App) -> bool {
         if !tab.output.swap(false, Ordering::AcqRel) {
             continue;
         }
+        copies.extend(tab.term.as_ref().map(Terminal::take_copies));
         // The active tab is snapshot by the next frame; a hidden panel draws nothing, and not
         // re-arming its Notify keeps a busy background program from waking the loop.
         if (p.visible && i != p.active) || bar_only {
             tab.refresh();
         }
         changed |= p.visible || bar_only;
+    }
+    for c in copies {
+        copy_program_text(app, c);
     }
     changed
 }
@@ -2507,15 +2521,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
 fn copy_chord_selection(app: &mut App, slot: Slot) {
     let text = app.terminal.tab(slot).and_then(TermTab::selection_text);
     let Some(text) = text else {
-        app.info(app.t("terminal.nothing_to_copy"));
+        nothing_to_copy(app);
         return;
     };
-    if let Err(e) = app.clipboard.set(&text) {
-        app.error(app.tf(
-            "terminal.copy_failed",
-            &[("error", &crate::clipboard::error_text(app.lang(), &e))],
-        ));
-    }
+    copy_text(app, &text);
 }
 
 pub(crate) fn copy_chord() -> KeyChord {
@@ -2782,12 +2791,13 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     }
     if app.terminal.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
         let (row, col) = clamp_cell(held_area, ev.column, ev.row);
-        if let Some(tab) = app.terminal.tab_mut(held) {
-            tab.select_to(row, col);
-        }
         if matches!(ev.kind, MK::Up(_)) {
-            copy_selection(app, held);
+            let tab = app.terminal.tab_mut(held);
+            let text = tab.and_then(|tab| tab.select_end(row, col));
+            copy_drag(app, text, (row, col));
             app.terminal.end_drag();
+        } else if let Some(tab) = app.terminal.tab_mut(held) {
+            tab.select_to(row, col);
         }
         return true;
     }
@@ -3211,19 +3221,53 @@ fn resize_to(app: &mut App, column: u16, row: u16) {
     app.terminal.height_percent = (percent as u16).clamp(HEIGHT_MIN, HEIGHT_MAX);
 }
 
-/// Copies the selection of the terminal in `slot` as a drag's release ends it: to the clipboard
-/// and to the primary selection (a middle click pastes it). A click selects nothing and
-/// leaves what the user copied elsewhere on the clipboard (AC-P3).
-fn copy_selection(app: &mut App, slot: Slot) {
-    let Some(text) = app.terminal.tab(slot).and_then(TermTab::selection_text) else {
+/// Copies the text a drag selected at its release on `cell`: to the clipboard and to the primary
+/// selection (a middle click pastes it). A click selects nothing and leaves what the user copied
+/// elsewhere on the clipboard (AC-P3); a drag to another cell without a text says so.
+fn copy_drag(app: &mut App, text: Option<String>, cell: (usize, usize)) {
+    let Some(text) = text else {
+        if app.terminal.last_click.is_some_and(|c| c.cell != cell) {
+            nothing_to_copy(app);
+        }
         return;
     };
+    copy_text(app, &text);
     app.clipboard.set_primary(&text);
-    if let Err(e) = app.clipboard.set(&text) {
-        app.error(app.tf(
-            "terminal.copy_failed",
-            &[("error", &crate::clipboard::error_text(app.lang(), &e))],
-        ));
+}
+
+/// Puts `text` on the clipboard, or says why it could not.
+fn copy_text(app: &mut App, text: &str) {
+    if let Err(e) = app.clipboard.set(text) {
+        let error = crate::clipboard::error_text(app.lang(), &e);
+        let text = app.tf("terminal.copy_failed", &[("error", &error)]);
+        notify_once(app, NoticeLevel::Error, text);
+    }
+}
+
+/// Shows the notice `text` unless it still stands: a program can copy in a loop, and an error
+/// stays until it is dismissed.
+fn notify_once(app: &mut App, level: NoticeLevel, text: String) {
+    if !app.notices.iter().any(|n| n.text == text) {
+        app.notify(level, text);
+    }
+}
+
+fn nothing_to_copy(app: &mut App) {
+    let text = app.t("terminal.nothing_to_copy").to_string();
+    notify_once(app, NoticeLevel::Info, text);
+}
+
+/// Puts what a program copied with OSC 52 on the clipboard and the primary selection.
+fn copy_program_text(app: &mut App, copies: Copies) {
+    if copies.too_long {
+        let text = app.t("terminal.copy_too_long").to_string();
+        notify_once(app, NoticeLevel::Error, text);
+    }
+    if let Some(text) = copies.clipboard {
+        copy_text(app, &text);
+    }
+    if let Some(text) = copies.primary {
+        app.clipboard.set_primary(&text);
     }
 }
 

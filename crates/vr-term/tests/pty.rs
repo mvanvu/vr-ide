@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use common::*;
 use vr_core::testutil::tie_to_test;
 use vr_term::{
-    Color, CursorShape, KILL_GRACE, KeyCode, KeyEvent, MAX_PENDING_INPUT, Modes, SpawnOptions,
-    TermError, TermStatus, Terminal, encode_key,
+    Color, Copies, CursorShape, KILL_GRACE, KeyCode, KeyEvent, MAX_COPY, MAX_PENDING_INPUT, Modes,
+    SpawnOptions, TermError, TermStatus, Terminal, encode_key,
 };
 
 const T: Duration = Duration::from_secs(30);
@@ -144,6 +144,79 @@ fn emulator_replies_to_cursor_position_queries() {
         r#"stty raw -echo; printf '\033[6n'; r=$(dd bs=1 count=6 2>/dev/null); stty sane; printf '\nREPLY:%s\n' "$r" | tr '\033' E; read z"#,
     );
     wait_for(&term, &wake, T, |g| has_text(g, "REPLY:E[1;1R"));
+}
+
+/// Takes what the program copied, waiting until there is something.
+fn wait_copies(term: &Terminal) -> Copies {
+    let deadline = Instant::now() + T;
+    loop {
+        let copies = term.take_copies();
+        if copies != Copies::default() {
+            return copies;
+        }
+        assert!(Instant::now() < deadline, "nothing copied");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_program_copies_with_osc_52_and_each_text_is_taken_once() {
+    let (term, wake) = spawn(
+        r"printf '\033]52;c;b2xk\007\033]52;c;aGVsbG8=\007\033]52;p;d29ybGQ=\033\\'; echo done; sleep 20",
+    );
+    wait_for(&term, &wake, T, |g| has_text(g, "done"));
+    let copies = term.take_copies();
+    assert_eq!(copies.clipboard.as_deref(), Some("hello"), "the newest");
+    assert_eq!(copies.primary.as_deref(), Some("world"));
+    assert!(!copies.too_long);
+    assert_eq!(term.take_copies(), Copies::default());
+}
+
+#[test]
+fn an_osc_52_read_is_never_answered() {
+    // The first bytes that come back answer the cursor query sent after both reads.
+    let (term, wake) = spawn(
+        r#"stty raw -echo; printf '\033]52;c;?\007\033]52;p;?\033\\\033[6n'; r=$(dd bs=1 count=6 2>/dev/null); stty sane; printf '\nREPLY:%s\n' "$r" | tr '\033' E; read z"#,
+    );
+    wait_for(&term, &wake, T, |g| has_text(g, "REPLY:E[1;1R"));
+    assert_eq!(term.take_copies(), Copies::default());
+}
+
+#[test]
+fn osc_52_takes_no_text_over_the_limit_and_no_empty_or_broken_one() {
+    // The base64 of the limit less one byte, then of two bytes over it.
+    let (term, wake) = spawn(
+        r"w() { printf '\033]52;c;'; head -c $1 /dev/zero | tr '\0' A; printf '\007'; }
+          stty -echo; w 1398100; read x; w 1398104; read x
+          printf '\033]52;c;\007\033]52;c;%%%%\007\033]52;c;/w==\007\033]52;x;aGVsbG8=\007'; echo done; sleep 20",
+    );
+    let copies = wait_copies(&term);
+    assert_eq!(copies.clipboard.map(|t| t.len()), Some(MAX_COPY - 1));
+    assert!(!copies.too_long);
+    term.write(b"\n").unwrap();
+    let copies = wait_copies(&term);
+    assert_eq!(copies.clipboard, None);
+    assert!(copies.too_long);
+    term.write(b"\n").unwrap();
+    wait_for(&term, &wake, T, |g| has_text(g, "done"));
+    assert_eq!(term.take_copies(), Copies::default());
+}
+
+/// Nothing takes snapshots of a hidden terminal; its copies must still arrive at once.
+#[test]
+fn a_copy_notifies_without_a_snapshot_and_a_flood_of_copies_only_once() {
+    let (term, wake) = spawn(
+        r"stty -echo; copies() { for i in $(seq $1); do printf '\033]52;c;aGVsbG8=\007'; done; }
+          copies 1; read x; echo plain; copies 5000",
+    );
+    wake.wait(0, T);
+    wait_copies(&term);
+    let seen = wake.count();
+    term.write(b"\n").unwrap();
+    wake.wait(seen, T);
+    assert_eq!(term.wait_exit(T), TermStatus::Exited(0));
+    assert_eq!(wake.count(), seen + 1, "one call until the copy is taken");
+    wait_copies(&term);
 }
 
 #[test]

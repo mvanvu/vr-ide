@@ -159,6 +159,35 @@ pub fn system() -> Box<dyn Clipboard> {
     Box::new(Osc52Clipboard::new(std::io::stdout()))
 }
 
+/// Runs `set` on the connection in `inner`; without one, or when it fails, once more on the one
+/// `connect` puts there: a connection whose X server ended never works again.
+fn set_or_reconnect<C>(
+    inner: &mut Option<C>,
+    connect: impl Fn(&mut Option<C>),
+    set: impl Fn(&mut C) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(c) = inner
+        && set(c).is_ok()
+    {
+        return Ok(());
+    }
+    connect(inner);
+    match inner {
+        Some(c) => set(c),
+        None => Err(UNAVAILABLE.into()),
+    }
+}
+
+/// Replaces the connection in `inner` by a new one (`None` when the system has no clipboard).
+fn reconnect(inner: &mut Option<arboard::Clipboard>) {
+    // On X11 arboard shares one connection and lets go of it only when a drop counts three
+    // owners. The worker thread of a dead one is gone, so a second handle counts in its place.
+    let second = inner.as_ref().and_then(|_| arboard::Clipboard::new().ok());
+    *inner = None;
+    drop(second);
+    *inner = arboard::Clipboard::new().ok();
+}
+
 /// The system clipboard in the native window: no OSC 52 fallback (there is no terminal to
 /// read it). When the system clipboard cannot be reached, copies stay inside vr-ide.
 pub struct WindowClipboard {
@@ -196,10 +225,9 @@ pub fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
 impl Clipboard for WindowClipboard {
     fn set(&mut self, text: &str) -> Result<(), String> {
         self.last = Some(text.to_owned());
-        match &mut self.inner {
-            Some(c) => c.set_text(text.to_owned()).map_err(|e| e.to_string()),
-            None => Err(UNAVAILABLE.into()),
-        }
+        set_or_reconnect(&mut self.inner, reconnect, |c| {
+            c.set_text(text.to_owned()).map_err(|e| e.to_string())
+        })
     }
 
     fn get(&mut self) -> Option<String> {
@@ -276,6 +304,39 @@ mod tests {
         assert_eq!(
             out,
             format!("\x1b]52;c;{}\x07", base64("Xin chào".as_bytes()))
+        );
+    }
+
+    /// A connection that is `true` while it works.
+    fn alive(c: &mut bool) -> Result<(), String> {
+        c.then_some(()).ok_or_else(|| "dead".to_string())
+    }
+
+    #[test]
+    fn a_copy_connects_again_when_the_connection_died_or_was_never_there() {
+        for start in [Some(false), None] {
+            let mut inner = start;
+            assert_eq!(
+                set_or_reconnect(&mut inner, |i| *i = Some(true), alive),
+                Ok(())
+            );
+            assert_eq!(inner, Some(true), "the new connection is kept");
+        }
+        let mut inner = Some(true);
+        let same = |_: &mut Option<bool>| panic!("a working connection is kept");
+        assert_eq!(set_or_reconnect(&mut inner, same, alive), Ok(()));
+    }
+
+    #[test]
+    fn a_copy_that_fails_on_a_new_connection_too_is_an_error() {
+        let mut inner = Some(false);
+        assert_eq!(
+            set_or_reconnect(&mut inner, |i| *i = None, alive),
+            Err(UNAVAILABLE.to_string())
+        );
+        assert_eq!(
+            set_or_reconnect(&mut inner, |i| *i = Some(false), alive),
+            Err("dead".to_string())
         );
     }
 }

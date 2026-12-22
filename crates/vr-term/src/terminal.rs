@@ -27,7 +27,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -39,7 +39,8 @@ use crate::link::{AttachOptions, PtyControl, PtyLink, PtySignal};
 use crate::marks::{self, Mark};
 use crate::snapshot;
 use crate::types::{
-    CommandMark, Grid, Notify, SelectionKind, SpawnExtras, SpawnOptions, TermError, TermStatus,
+    CommandMark, Copies, Grid, MAX_COPY, Notify, SelectionKind, SpawnExtras, SpawnOptions,
+    TermError, TermStatus,
 };
 
 /// How long a child gets to exit after SIGHUP before the group gets SIGKILL, and again after it.
@@ -164,6 +165,9 @@ pub(crate) struct Listener {
     title: Arc<Mutex<Option<String>>>,
     input: Sender<Input>,
     pending: Arc<AtomicUsize>,
+    copies: Arc<Mutex<Copies>>,
+    /// A copy came while none waited in `copies`: `Notify` is due even without a snapshot.
+    copied: Arc<AtomicBool>,
 }
 
 impl EventListener for Listener {
@@ -178,9 +182,28 @@ impl EventListener for Listener {
             Event::PtyWrite(text) if reserve(&self.pending, text.len()).is_ok() => {
                 let _ = self.input.send(Input::Bytes(text.into_bytes()));
             }
-            // Clipboard (OSC 52 is disabled), colour and pixel-size queries are not answered;
+            // An empty text would only clear what the user copied.
+            Event::ClipboardStore(target, text) if !text.is_empty() => self.copy(target, text),
+            // Clipboard, colour and pixel-size queries are not answered;
             // programs time out on them, as they do in terminals that lack them.
             _ => {}
+        }
+    }
+}
+
+impl Listener {
+    fn copy(&self, target: ClipboardType, text: String) {
+        let mut copies = lock(&self.copies);
+        if *copies == Copies::default() {
+            self.copied.store(true, Ordering::SeqCst);
+        }
+        if text.len() > MAX_COPY {
+            copies.too_long = true;
+            return;
+        }
+        match target {
+            ClipboardType::Clipboard => copies.clipboard = Some(text),
+            ClipboardType::Selection => copies.primary = Some(text),
         }
     }
 }
@@ -192,8 +215,8 @@ struct Shared {
     title: Arc<Mutex<Option<String>>>,
     status: Mutex<TermStatus>,
     status_changed: Condvar,
-    /// Output (or an exit) arrived since the last snapshot; `Notify` fires only on the
-    /// false → true edge.
+    /// Output (or an exit) arrived since the last snapshot; `Notify` fires on the
+    /// false → true edge, and for a copy (see [`Listener::copied`]).
     dirty: AtomicBool,
     /// Set by `Drop`: no more `Notify` calls for a terminal the UI already let go.
     closed: AtomicBool,
@@ -218,7 +241,9 @@ struct Shared {
 
 impl Shared {
     fn mark_dirty(&self) {
-        if !self.dirty.swap(true, Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) {
+        let first = !self.dirty.swap(true, Ordering::SeqCst);
+        let copied = self.listener.copied.swap(false, Ordering::SeqCst);
+        if (first || copied) && !self.closed.load(Ordering::SeqCst) {
             (self.notify)();
         }
     }
@@ -232,7 +257,7 @@ impl Shared {
 fn term_config(scrollback: usize) -> Config {
     Config {
         scrolling_history: scrollback,
-        osc52: Osc52::Disabled,
+        osc52: Osc52::OnlyCopy,
         ..Config::default()
     }
 }
@@ -259,6 +284,45 @@ fn change_term<R>(shared: &Shared, f: impl FnOnce(&mut Term<Listener>) -> R) -> 
     }
 }
 
+/// Where the last selection started, to start it again when the emulator dropped it.
+#[derive(Clone, Copy)]
+struct Anchor {
+    ty: SelectionType,
+    /// Counted from the top of the history, so it stays on its text while output scrolls. Once
+    /// the history is full it stays on its screen row instead.
+    line: i64,
+    col: Column,
+    cols: usize,
+    alt: bool,
+}
+
+impl Anchor {
+    fn new(term: &Term<Listener>, ty: SelectionType, point: Point) -> Anchor {
+        let g = term.grid();
+        Anchor {
+            ty,
+            line: i64::from(point.line.0) + g.history_size() as i64,
+            col: point.column,
+            cols: g.columns(),
+            alt: term.mode().contains(TermMode::ALT_SCREEN),
+        }
+    }
+
+    /// A new selection at the same place; `None` when the line is gone or the lines were
+    /// wrapped again or swapped for another screen.
+    fn selection(&self, term: &Term<Listener>) -> Option<Selection> {
+        let g = term.grid();
+        let line = self.line - g.history_size() as i64;
+        let same =
+            self.cols == g.columns() && self.alt == term.mode().contains(TermMode::ALT_SCREEN);
+        if !same || line >= g.screen_lines() as i64 {
+            return None;
+        }
+        let point = Point::new(Line(line as i32), self.col);
+        Some(Selection::new(self.ty, point, Side::Left))
+    }
+}
+
 /// The parts of a terminal every backend builds the same way.
 struct Parts {
     shared: Arc<Shared>,
@@ -276,6 +340,8 @@ impl Parts {
             title: title.clone(),
             input: input_tx.clone(),
             pending: pending.clone(),
+            copies: Arc::default(),
+            copied: Arc::default(),
         };
         let size = Size {
             cols: usize::from(cols),
@@ -346,6 +412,8 @@ pub struct Terminal {
     wake: Arc<OwnedFd>,
     /// The shell started through vr-ide's shell integration scripts.
     integrated: bool,
+    /// The start of the current selection; locked after the emulator, never before.
+    anchor: Mutex<Option<Anchor>>,
 }
 
 impl std::fmt::Debug for Terminal {
@@ -474,6 +542,7 @@ impl Terminal {
             alive,
             wake,
             integrated: injection.is_some(),
+            anchor: Mutex::default(),
         };
         // A host (ssh) is never the program that left: what its group shows is the remote side.
         let root = match pid {
@@ -532,6 +601,7 @@ impl Terminal {
             alive,
             wake,
             integrated: false,
+            anchor: Mutex::default(),
         };
         let root = if extras.hosts_programs {
             Root::None
@@ -939,6 +1009,7 @@ impl Terminal {
         let mut term = self.term();
         if self.shared.composed.load(Ordering::SeqCst) {
             term.selection = None;
+            *lock(&self.anchor) = None;
             return;
         }
         let point = view_point(&term, row, col);
@@ -948,22 +1019,41 @@ impl Terminal {
             SelectionKind::Line => SelectionType::Lines,
         };
         term.selection = Some(Selection::new(ty, point, Side::Left));
+        *lock(&self.anchor) = Some(Anchor::new(&term, ty, point));
         self.shared.mark_dirty();
     }
 
     /// Moves the selection's end to cell (`row`, `col`) of the view (clamped to it): the cells
     /// from its start to there are selected, both ends included, whichever way it goes. A
-    /// simple selection back on its first cell selects nothing again. No-op without one.
+    /// simple selection back on its first cell selects nothing again. The emulator drops a
+    /// selection whose lines the program erases; it starts again where it started, at the same
+    /// width and on the same screen. No-op without one.
     pub fn select_to(&self, row: usize, col: usize) {
+        self.move_end(&mut self.term(), row, col);
+    }
+
+    /// [`Terminal::select_to`] and the selected text ([`Terminal::selection_text`]) in one step,
+    /// so a program that draws its lines again has no time to drop the selection in between.
+    pub fn select_end(&self, row: usize, col: usize) -> Option<String> {
         let mut term = self.term();
-        let point = view_point(&term, row, col);
-        let Some(mut sel) = term.selection.take() else {
+        self.move_end(&mut term, row, col);
+        selected_text(&term)
+    }
+
+    fn move_end(&self, term: &mut Term<Listener>, row: usize, col: usize) {
+        let point = view_point(term, row, col);
+        let anchor = || {
+            let composed = self.shared.composed.load(Ordering::SeqCst);
+            let anchor = (*lock(&self.anchor)).filter(|_| !composed)?;
+            anchor.selection(term)
+        };
+        let Some(mut sel) = term.selection.clone().or_else(anchor) else {
             return;
         };
         sel.update(point, Side::Right);
         sel.include_all();
-        let one_cell = sel.ty == SelectionType::Simple
-            && sel.to_range(&term).is_some_and(|r| r.start == r.end);
+        let one_cell =
+            sel.ty == SelectionType::Simple && sel.to_range(term).is_some_and(|r| r.start == r.end);
         if one_cell {
             sel = Selection::new(SelectionType::Simple, point, Side::Left);
         }
@@ -971,9 +1061,16 @@ impl Terminal {
         self.shared.mark_dirty();
     }
 
+    /// What the program copied with OSC 52 since the last call, each text at most [`MAX_COPY`]
+    /// bytes. A query for the clipboard is never answered.
+    pub fn take_copies(&self) -> Copies {
+        std::mem::take(&mut *lock(&self.shared.listener.copies))
+    }
+
     /// Drops the selection.
     pub fn clear_selection(&self) {
         let mut term = self.term();
+        *lock(&self.anchor) = None;
         if term.selection.take().is_some() {
             self.shared.mark_dirty();
         }
@@ -984,17 +1081,21 @@ impl Terminal {
     /// left out. A line selection comes without its final newline, so pasting it never runs it.
     /// `None` when nothing is selected.
     pub fn selection_text(&self) -> Option<String> {
-        let term = self.term();
-        let mut text = term.selection_to_string()?;
-        let is_line = term
-            .selection
-            .as_ref()
-            .is_some_and(|sel| sel.ty == SelectionType::Lines);
-        if is_line && text.ends_with('\n') {
-            text.pop();
-        }
-        Some(text).filter(|text| !text.is_empty())
+        selected_text(&self.term())
     }
+}
+
+/// See [`Terminal::selection_text`].
+fn selected_text(term: &Term<Listener>) -> Option<String> {
+    let mut text = term.selection_to_string()?;
+    let is_line = term
+        .selection
+        .as_ref()
+        .is_some_and(|sel| sel.ty == SelectionType::Lines);
+    if is_line && text.ends_with('\n') {
+        text.pop();
+    }
+    Some(text).filter(|text| !text.is_empty())
 }
 
 /// Signals the child's process group (`pid`, or through `control` when attached) while the child

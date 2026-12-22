@@ -122,3 +122,71 @@ fn selection_follows_its_text_when_output_scrolls() {
     );
     assert_eq!(term.selection_text().as_deref(), Some("keep me"));
 }
+
+/// Draws two lines, then draws them again on the same rows for each word it reads, erasing
+/// them first, as a spinner does.
+const REDRAWS: &str = r"printf 'zero two\r\nanswer\r\n'; stty -echo
+    while read w; do printf '\033[H\033[2K%s two\r\n\033[2Kanswer\r\n' $w; done";
+
+#[test]
+fn a_drag_goes_on_after_the_program_redrew_the_selected_lines() {
+    let (term, wake) = spawn(REDRAWS);
+    wait_for(&term, &wake, T, |g| has_text(g, "answer"));
+    term.select_start(SelectionKind::Simple, 0, 5);
+    term.select_to(1, 1);
+    term.write(b"one\n").unwrap();
+    wait_for(&term, &wake, T, |g| has_text(g, "one two"));
+    assert_eq!(term.selection_text(), None, "the redraw drops it");
+
+    assert_eq!(term.select_end(1, 5).as_deref(), Some("wo\nanswer"));
+    assert_eq!(
+        term.snapshot().selection,
+        Some(SelectionSpan {
+            start: (0, 5),
+            end: (1, 5)
+        })
+    );
+
+    // A selection by words comes back by words.
+    term.select_start(SelectionKind::Word, 0, 5);
+    term.write(b"six\n").unwrap();
+    wait_for(&term, &wake, T, |g| has_text(g, "six two"));
+    assert_eq!(term.select_end(0, 5).as_deref(), Some("two"));
+}
+
+#[test]
+fn a_lost_selection_starts_again_on_its_line_after_output_scrolled() {
+    let script = "printf 'a\\nb\\nkeep me\\n'; read x; printf 'c\\nd\\ne\\n'; \
+                  printf '\\033[1;1H\\033[2Kkept it\\033[5;1Hready'; sleep 20";
+    let (term, wake) = spawn_opts(opts(script, 40, 5));
+    wait_for(&term, &wake, T, |g| g.row_text(2) == "keep me");
+    term.select_start(SelectionKind::Simple, 2, 0);
+    term.select_to(3, 3);
+    term.write(b"\n").unwrap();
+    let g = wait_for(&term, &wake, T, |g| has_text(g, "ready"));
+    assert_eq!(g.row_text(0), "kept it", "{}", screen(&g));
+    assert_eq!(term.selection_text(), None);
+    // The press was on the line just above the view now.
+    assert_eq!(term.select_end(0, 3).as_deref(), Some("keep me\nkept"));
+}
+
+#[test]
+fn a_lost_selection_stays_lost_after_a_clear_a_new_width_or_another_screen() {
+    let (term, wake) = spawn(REDRAWS);
+    wait_for(&term, &wake, T, |g| has_text(g, "answer"));
+    term.select_start(SelectionKind::Simple, 0, 0);
+    term.clear_selection();
+    assert_eq!(term.select_end(1, 5), None, "cleared");
+
+    term.select_start(SelectionKind::Simple, 0, 0);
+    term.select_to(1, 1);
+    term.resize(60, 24).unwrap();
+    assert_eq!(term.select_end(1, 5), None, "another width");
+
+    let (term, wake) = spawn("printf 'main'; read x; printf '\\033[?1049h\\033[Hother'; sleep 20");
+    wait_for(&term, &wake, T, |g| has_text(g, "main"));
+    term.select_start(SelectionKind::Simple, 0, 0);
+    term.write(b"\n").unwrap();
+    wait_for(&term, &wake, T, |g| has_text(g, "other"));
+    assert_eq!(term.select_end(0, 3), None, "another screen");
+}
