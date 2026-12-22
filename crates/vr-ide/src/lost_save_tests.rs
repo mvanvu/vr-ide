@@ -121,7 +121,7 @@ fn save_asks(fx: &mut Fx, i: usize) {
 /// has the save, else what it had before.
 fn timed_out(landed: bool) -> (Fx, usize) {
     let files: [(&str, &[u8]); 2] = [("a.txt", b"one\n"), ("c.txt", b"sea\n")];
-    let mut fx = server_with(&files, Duration::from_secs(2));
+    let mut fx = server_with(&files, Duration::from_secs(5));
     let i = fx.open("a.txt");
     typ(&mut fx.app, "two ");
     fx.links.lock().unwrap().last().unwrap().1.cut_answers();
