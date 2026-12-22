@@ -56,11 +56,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: close_cmd,
     },
     CommandSpec {
-        name: "terminal.agent",
-        title: "Agent: Open Agent Terminal",
-        run: agent_cmd,
-    },
-    CommandSpec {
         name: "terminal.next",
         title: "Terminal: Focus Next Terminal",
         run: next,
@@ -157,8 +152,6 @@ pub struct TermTab {
     custom: Option<String>,
     /// The name of the shell's working folder at the last snapshot (D-UI3-6).
     folder: Option<String>,
-    /// Set on an agent tab (`terminal.agent`): the first word of the command, the tab's title.
-    agent: Option<String>,
     /// The shell started through the shell integration scripts: its commands are marked in a
     /// one-column gutter left of the grid.
     marks: bool,
@@ -198,7 +191,6 @@ impl TermTab {
             seen_output: true,
             custom: None,
             folder: None,
-            agent: None,
             marks: false,
             commands: Vec::new(),
             mark_hover: None,
@@ -238,7 +230,6 @@ impl TermTab {
             seen_output: false,
             custom: None,
             folder: None,
-            agent: None,
             marks,
             commands: Vec::new(),
             mark_hover: None,
@@ -544,9 +535,6 @@ impl TermTab {
         // program (SEC-S2-24).
         if let Placement::Editor(_) = self.placement {
             return sanitize(&self.name);
-        }
-        if let Some(label) = &self.agent {
-            return sanitize(label);
         }
         let folder = self
             .folder
@@ -1260,54 +1248,6 @@ fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
         }
     }
     Ok(())
-}
-
-/// `terminal.agent`: opens the configured agent command in its own tab in the active workspace
-/// folder; the same folder's running agent tab is focused instead of a second one.
-fn agent_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
-    open_agent(app);
-    Ok(())
-}
-
-/// The first word of an agent command: the tab's title.
-pub(crate) fn agent_label(command: &str) -> String {
-    command
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// Opens (or focuses) the agent tab of the active place's workspace folder. The folder is the
-/// active root (the home folder when no local folder is open); on an SSH place the shell is
-/// the server's, in that place's root. The command is typed into the shell, so the shell
-/// resolves it and shows its own error when it is not found.
-pub(crate) fn open_agent(app: &mut App) {
-    let command = app.settings.agent.command.trim().to_string();
-    let place = new_tab_place(app);
-    let dir: Option<PathBuf> = if place.is_local() {
-        Some(local_tab_dir(app).as_path().to_path_buf())
-    } else {
-        // place: own-place (compared with the same place's own tabs only)
-        server_tab_dir(app, place).and_then(|d| d.on(place).map(Path::to_path_buf))
-    };
-    let same = |t: &TermTab| t.agent.is_some() && t.running() && t.place == place && t.cwd == dir;
-    if let Some(i) = app.terminal.tabs.iter().position(same) {
-        app.terminal.active = i;
-        app.terminal.end_drag();
-        reveal(app);
-        return;
-    }
-    if !add_placed_tab(app) {
-        return;
-    }
-    reveal(app);
-    if let Some(t) = app.terminal.tabs.last_mut() {
-        t.agent = Some(agent_label(&command));
-    }
-    let mut bytes = command.into_bytes();
-    bytes.push(b'\r');
-    send(app, &bytes);
 }
 
 /// Where a local shell starts: only a folder of this machine (SEC-S6): the active file's root,

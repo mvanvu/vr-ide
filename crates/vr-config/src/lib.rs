@@ -23,8 +23,8 @@ pub use recent::{
 };
 pub use recent_files::{RECENT_FILES_FILE, RECENT_FILES_MAX, RecentFiles};
 pub use settings::{
-    AgentSettings, DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, ExplorerIcons, INSTALL_DIR_RULE,
-    RemoteSettings, SaveError, Settings, TerminalPosition, UiLanguage, valid_install_dir,
+    DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, ExplorerIcons, INSTALL_DIR_RULE, RemoteSettings,
+    SaveError, Settings, TerminalPosition, UiLanguage, valid_install_dir,
 };
 pub use workspace_file::{
     MAX_WORKSPACE_FILE, WORKSPACE_EXT, format_workspace, is_workspace_file, parse_workspace,
