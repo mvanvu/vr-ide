@@ -52,6 +52,18 @@ Not run, for all six tests of fs.rs:
 
 No mutation was ever made in the project's fs.rs, so there is nothing to undo.
 
+## Red proofs, run on a copy of 9e5cc130
+All six green without a change; each FAILED with its guard off (logs and mutation diffs in qa-artifacts/FIX-ssh/redproof-logs/). The copy is deleted. This replaces "Not run" above.
+
+| Test (fs_...) | Guard switched off | Result without it |
+|---|---|---|
+| viewed_versions_are_capped | cap in `use_viewed` | red, fs.rs:1746, 4097 != 4096 |
+| a_picture_read_that_ends_after_the_file_became_text | `use_viewed` moved after the read | red, fs.rs:1958, [] != [a.svg] |
+| a_picture_that_was_text | `retain` in `changed_docs` | red, fs.rs:1927, a.svg asked for |
+| a_change_while_the_link_was_lost | `before` cleared at a same-link read | red, fs.rs:1902, read.png not told |
+| an_answer_of_an_older_link | `g > generation` arm | red, fs.rs:1944 |
+| a_picture_below_a_folder_found_gone | `in_gone_root` check in `read_media` | red, fs.rs:1976, PermissionDenied != NotFound |
+
 ## New states (round 1)
 - `gone_roots`: a folder leaves it when it opens again; an open folder always wins (`in_gone_root` asks `root_of` first). One entry per folder that failed to open.
 - `Viewed.before`: replaced at the first answer of each newer link; moves with a rename; dropped when the file becomes text.

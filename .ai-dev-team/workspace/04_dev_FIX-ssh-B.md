@@ -106,4 +106,10 @@ Guards switched off one at a time in a copy of the tree (qa-artifacts/FIX-ssh/ro
 | USER-21 | pass | only bob@devbox, a.png and the like |
 | USER-28 | not verified | fmt run after the last edit; clippy: batch gate run by the leader |
 
+## Gate
+- Red in the combined gate on 9e5cc130: remote_file_tests::remote_file_deleted_pictures_are_named_by_the_one_notice_of_a_reconnect, a.png `InSync` instead of `DeletedOnDisk`.
+- Cause: the test, not the product, and not a missing wait. It called `files_changed` alone, which since this part starts no job for a media tab. In the product supervisor.rs sends `Reconnected` unconditionally right after `FilesChanged` (lines 627-630), lifecycle.rs then calls `recheck_media_tabs`, and that look sets the marks.
+- Change: the test also calls `recheck_media_tabs` after the list, as the reconnect does. Both asserts are unchanged; place_jobs.rs is unchanged.
+- `cargo test -p vr-ide --lib --locked -- remote_file_tests media_reconnect_tests remote_lifecycle_tests`: 99 passed, 0 failed (round1/B-gate.log). `rustfmt --check` clean. Clippy not run after this edit.
+
 DONE FIX-ssh-B

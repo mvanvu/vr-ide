@@ -1841,6 +1841,8 @@ fn remote_file_deleted_pictures_are_named_by_the_one_notice_of_a_reconnect() {
     app.notices.clear();
     let paths = names.map(|n| two.local.join(n)).to_vec();
     crate::place_jobs::files_changed(app, two.ssh, paths);
+    // The supervisor sends `Reconnected` right after each list; its look sets the marks.
+    crate::place_jobs::recheck_media_tabs(app, two.ssh);
     assert!(settle(app, 5, |a| crate::place_jobs::pending(a) == 0));
     for (doc, name) in app.docs.iter().zip(names) {
         assert_eq!(doc.disk_state, DiskState::DeletedOnDisk, "{name}");
