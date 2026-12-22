@@ -54,7 +54,8 @@ pub enum CopyError {
 pub struct Store {
     bases: Vec<PathBuf>,
     max: u64,
-    exit_wait: Duration,
+    /// [`EXIT_WAIT`], unless a test sets another.
+    pub(crate) exit_wait: Duration,
     /// Not under the lock below: a worker can hold that one for as long as the disk hangs.
     closed: AtomicBool,
     folder: Arc<Mutex<Option<Folder>>>,

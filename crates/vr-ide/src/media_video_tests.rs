@@ -1,12 +1,14 @@
 //! Video tabs: the cover, the link to the desktop's player and the copies of server videos. No
 //! test starts ffmpeg or a player: both are replaced through `media::testing`.
 
+use std::cell::Cell;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,9 +26,11 @@ use vr_remote::testkit::{self, ServerHandle};
 use crate::app::{App, ENTER_REPEAT_GAP, Focus};
 use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
+use crate::commands::palette::{self, PaletteItem};
 use crate::media;
 use crate::media::testing::{
-    cover_with, has_picture, kept_tabs, opening, play_with, settle, started, working,
+    cover_with, decode_with, has_picture, image, kept_tabs, opening, play_with, set_end_wait,
+    settle, started, working,
 };
 use crate::media_copy::Store;
 use crate::media_player::{self, LaunchError};
@@ -66,7 +70,12 @@ fn local(name: &str, body: &[u8]) -> Fx {
     let mut app = test_app(&dir).0;
     app.explorer.visible = false;
     app.focus = Focus::Editor;
-    media::start_with(&mut app, Store::at(vec![copies.clone()]));
+    // A busy machine must not end the waits of the exit early.
+    let mut store = Store::at(vec![copies.clone()]);
+    store.exit_wait = PATIENCE;
+    media::start_with(&mut app, store);
+    let real = set_end_wait(&mut app, PATIENCE);
+    assert_eq!(real, Duration::from_millis(500));
     cover_with(&mut app, |_, _| Err(MediaError::ToolMissing("ffmpeg")));
     Fx {
         app,
@@ -110,6 +119,34 @@ impl Fx {
     fn open(&mut self, name: &str) {
         let r = place_jobs::open_at(&mut self.app, self.place, self.dir.join(name), false);
         assert_eq!(r, Some(Ok(())), "{name}");
+    }
+
+    /// Opens `name` with a press on its row in the file palette at `at`.
+    fn press_in_palette(&mut self, name: &str, at: Instant) {
+        let app = &mut self.app;
+        palette::open(app);
+        app.index_place = self.place;
+        app.palette.as_mut().unwrap().items = vec![PaletteItem {
+            name: "",
+            title: name.into(),
+            path: Some(self.dir.join(name)),
+            detail: String::new(),
+            keys: String::new(),
+            hits: Vec::new(),
+        }];
+        draw(app);
+        let list = app.palette.as_ref().unwrap().list_area;
+        mouse_at(app, PRESS, (list.x + 1, list.y), at);
+        assert!(app.palette.is_none());
+        let path = app.docs[app.active].path.as_deref();
+        assert_eq!(path, Some(self.dir.join(name).as_path()));
+    }
+
+    /// Opens a text file of this machine in a new, active tab.
+    fn open_note(&mut self) {
+        let note = self.dir.join("n.txt");
+        fs::write(&note, "n").unwrap();
+        self.app.open_path(&note).unwrap();
     }
 
     /// The copies there are, as paths.
@@ -258,11 +295,11 @@ fn a_cover_is_drawn_with_the_link_and_what_is_known_of_the_video() {
     assert!(screen.contains(LINK), "{screen}");
     assert!(screen.contains("40 × 20 · 1:23 · 16 B"), "{screen}");
     assert!(screen.contains('▀'), "{screen}");
-    // The cover takes 40 x 10 cells above the row of the link.
+    // 20 half blocks centred in 50 start in the middle of a row: they touch 11 rows, not 10.
     let [cover, link] = fx.app.media.play_at[..] else {
         panic!("{:?}", fx.app.media.play_at);
     };
-    assert_eq!((cover.width, cover.height), (40, 10));
+    assert_eq!((cover.width, cover.height), (40, 11));
     assert!(cover.bottom() < link.y, "{cover:?} {link:?}");
 }
 
@@ -389,6 +426,50 @@ fn enter_and_a_press_on_the_link_or_the_cover_open_the_player_once_per_pause() {
     assert_eq!(notices(app), "");
 }
 
+/// The first press took a row of the palette, the second lands on what the new tab shows there.
+#[test]
+fn the_second_press_of_a_double_click_that_opened_the_tab_starts_no_player() {
+    for make in [local, server] {
+        let mut fx = make("a.mp4", MP4);
+        cover_with(&mut fx.app, |_, _| Ok(cover((40, 20), None)));
+        let played = note_plays(&mut fx.app);
+        let mut now = Instant::now();
+        // Opened, then opened again while its tab is a hidden one.
+        for round in 1..=2 {
+            fx.press_in_palette("a.mp4", now);
+            show(&mut fx.app);
+            let app = &mut fx.app;
+            let [cover, link] = app.media.play_at[..] else {
+                panic!("no cover and link");
+            };
+            for part in [cover, link] {
+                mouse_at(app, PRESS, middle(part), now + Duration::from_millis(200));
+                assert!(!opening(app, app.active), "{round}: {part:?}");
+            }
+            mouse_at(app, PRESS, middle(link), now + Duration::from_secs(1));
+            landed(app);
+            assert_eq!(plays(&played), round);
+            fx.open_note();
+            now += Duration::from_secs(10);
+        }
+    }
+}
+
+#[test]
+fn the_second_press_of_a_double_click_that_opened_an_svg_keeps_the_picture() {
+    let mut fx = local("a.svg", b"<svg/>");
+    decode_with(&mut fx.app, |_| Ok(image((10, 10), (10, 10), 1)));
+    let now = Instant::now();
+    fx.press_in_palette("a.svg", now);
+    show(&mut fx.app);
+    let app = &mut fx.app;
+    let label = middle(app.media.text_at);
+    mouse_at(app, PRESS, label, now + Duration::from_millis(200));
+    assert!(media::svg_picture(app, 0));
+    mouse_at(app, PRESS, label, now + Duration::from_secs(1));
+    assert!(media::svg_text(app, 0));
+}
+
 #[test]
 fn nothing_but_a_press_starts_the_player() {
     let mut fx = local("a.mp4", MP4);
@@ -397,9 +478,7 @@ fn nothing_but_a_press_starts_the_player() {
     // The gap the real program has; the test app has none.
     fx.app.enter_repeat_gap = ENTER_REPEAT_GAP;
     // An Enter typed just before the tab came up is still held.
-    let note = fx.dir.join("n.txt");
-    fs::write(&note, "n").unwrap();
-    fx.app.open_path(&note).unwrap();
+    fx.open_note();
     enter_at(&mut fx.app, now);
     fx.open("a.mp4");
     show(&mut fx.app);
@@ -448,6 +527,11 @@ fn a_file_that_is_no_video_is_not_handed_on() {
     }
 }
 
+thread_local! {
+    /// Dropped when the thread that set it ends.
+    static ALIVE: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+}
+
 #[test]
 fn a_missing_player_is_told_and_one_that_ran_is_not() {
     let status = |code: i32| ExitStatus::from_raw(code << 8);
@@ -460,21 +544,23 @@ fn a_missing_player_is_told_and_one_that_ran_is_not() {
         (Some(status(0)), ""),
     ] {
         let mut fx = local("a.mp4", MP4);
+        let (alive, over) = mpsc::channel::<()>();
+        let alive = Mutex::new(Some(alive));
         play_with(&mut fx.app, move |_| {
+            ALIVE.set(alive.lock().unwrap().take());
             let status = exit.ok_or(LaunchError::NoOpener)?;
             Ok(std::thread::spawn(move || Some(status)))
         });
         fx.open("a.mp4");
         show(&mut fx.app);
         enter_at(&mut fx.app, Instant::now());
-        landed(&mut fx.app);
-        if want.is_empty() {
-            // The exit status is known at once: time for a wrong message to arrive.
-            std::thread::sleep(Duration::from_millis(100));
-            fx.app.tick(Instant::now());
-        } else {
-            wait(&mut fx.app, "no message", |app| !app.notices.is_empty());
-        }
+        // The launch's thread is gone, so it said all it ever will.
+        assert_eq!(
+            over.recv_timeout(PATIENCE),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        fx.app.tick(Instant::now());
+        assert!(!opening(&fx.app, 0));
         assert_eq!(notices(&fx.app), want, "{exit:?}");
     }
 }
@@ -577,6 +663,28 @@ fn a_deleted_video_keeps_its_cover_and_says_so_on_a_press() {
     enter_at(&mut fx.app, Instant::now());
     landed(&mut fx.app);
     assert_eq!(notices(&fx.app), "a.mp4: This file no longer exists");
+    assert_eq!(plays(&played), 0);
+}
+
+#[test]
+fn a_video_that_lost_its_permission_says_so_in_the_language_of_the_interface() {
+    let mut fx = local("a.mp4", MP4);
+    let played = note_plays(&mut fx.app);
+    fx.app.settings.language = crate::i18n::Lang::Vi;
+    fx.open("a.mp4");
+    show(&mut fx.app);
+    let path = fx.dir.join("a.mp4");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_ok() {
+        return; // root reads it all the same
+    }
+    enter_at(&mut fx.app, Instant::now());
+    landed(&mut fx.app);
+    let app = &fx.app;
+    let error = app.tf("doc.permission_denied", &[("path", &path.display())]);
+    assert!(!error.contains("permission denied"), "{error}");
+    let want = app.tf("media.failed", &[("error", &error)]);
+    assert_eq!(notices(app), format!("a.mp4: {want}"));
     assert_eq!(plays(&played), 0);
 }
 
@@ -699,9 +807,15 @@ fn the_exit_ends_the_cover_and_deletes_the_copies_whatever_ended_the_loop() {
         draw(&mut fx.app);
         began.recv_timeout(PATIENCE).unwrap();
         assert_eq!(fx.copied().len(), 1);
-        // A quit that is still a question keeps the copies.
+        // A quit that is still a question keeps the copies and the cover's worker.
+        fx.open_note();
+        fx.app
+            .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(fx.app.docs[1].is_modified());
         fx.app.run_command("app.quit", CmdArgs::None);
+        assert!(fx.app.dialog.is_some() && !fx.app.quit);
         assert_eq!(fx.copied().len(), 1);
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
         let result = if failed {
             Err(anyhow::anyhow!("the terminal went away"))
         } else {
@@ -723,19 +837,21 @@ fn the_exit_does_not_wait_for_a_worker_that_hangs() {
     let (tell, began) = mpsc::channel();
     let (go, held) = mpsc::channel::<()>();
     let (tell, held) = (Mutex::new(tell), Mutex::new(held));
+    let ended = Arc::new(AtomicBool::new(false));
+    let end = ended.clone();
     cover_with(&mut fx.app, move |_, _| {
         let _ = tell.lock().unwrap().send(());
         let _ = held.lock().unwrap().recv_timeout(PATIENCE);
+        end.store(true, Ordering::SeqCst);
         Err(MediaError::Cancelled)
     });
+    set_end_wait(&mut fx.app, Duration::from_millis(1));
     fx.open("a.mp4");
     draw(&mut fx.app);
     began.recv_timeout(PATIENCE).unwrap();
-    let t0 = Instant::now();
     media::shutdown(&mut fx.app);
-    let took = t0.elapsed();
-    assert!(took < PATIENCE / 2, "{took:?}");
-    go.send(()).unwrap();
+    assert!(!ended.load(Ordering::SeqCst), "waited for the worker");
+    let _ = go.send(());
 }
 
 #[test]
@@ -749,7 +865,6 @@ fn the_start_deletes_what_a_killed_run_left_and_nothing_else() {
         fs::write(dir.join("video-1.mp4"), MP4).unwrap();
         fs::write(dir.join("lock"), "").unwrap();
     }
-    use std::os::unix::fs::PermissionsExt;
     let private = fs::Permissions::from_mode(0o700);
     fs::set_permissions(base.join("vr-ide"), private.clone()).unwrap();
     fs::set_permissions(&old, private).unwrap();

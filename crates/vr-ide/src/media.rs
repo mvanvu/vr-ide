@@ -32,6 +32,7 @@ use vr_remote::fs::{FsFailure, doc_failure};
 use crate::app::{App, Focus};
 use crate::commands::CmdArgs;
 use crate::commands::file::OPEN_AS_TEXT;
+use crate::folder_picker::DOUBLE_CLICK;
 use crate::links::Opener;
 use crate::media_copy::{CopyError, Store};
 use crate::media_player::{self, LaunchError, Limiter};
@@ -104,6 +105,8 @@ pub struct Media {
     videos: Videos,
     /// Its strong count is one more than the workers that may have a program running.
     children: Arc<()>,
+    /// [`END_WAIT`], unless a test sets another.
+    end_wait: Duration,
     player: Arc<StartPlayer>,
     limiter: Limiter,
     launched: (Sender<Launched>, Receiver<Launched>),
@@ -137,6 +140,7 @@ impl Default for Media {
                 children: Arc::downgrade(&children),
             },
             children,
+            end_wait: END_WAIT,
             player: Arc::new(media_player::launch),
             limiter: Limiter::default(),
             launched: mpsc::channel(),
@@ -334,10 +338,12 @@ pub(crate) struct Tab {
     next_frame: Option<Instant>,
     shown_at: u64,
     allow_outside: bool,
+    /// When the file was last opened, also while this tab already had it.
+    opened: Instant,
 }
 
 impl Tab {
-    fn new(kind: Kind, size: Option<u64>, allow_outside: bool) -> Tab {
+    fn new(kind: Kind, size: Option<u64>, allow_outside: bool, opened: Instant) -> Tab {
         Tab {
             kind,
             load: true,
@@ -357,7 +363,14 @@ impl Tab {
             next_frame: None,
             shown_at: 0,
             allow_outside,
+            opened,
         }
+    }
+
+    /// Whether a press at `now` can be the second one of the double click that opened the file:
+    /// it was meant for the list or the link that was there before.
+    fn just_opened(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.opened) <= DOUBLE_CLICK
     }
 
     fn picture(&self) -> Option<&Shown> {
@@ -571,7 +584,7 @@ pub(crate) fn shutdown(app: &mut App) {
         }
     }
     // A reload in a terminal keeps this process: a program not reaped now would stay in it.
-    let end = Instant::now() + END_WAIT;
+    let end = Instant::now() + app.media.end_wait;
     while Arc::strong_count(&app.media.children) > 1 && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -595,11 +608,10 @@ pub(crate) fn open(
             Err(e) => return Some(Err(DocError::Io(e))),
         }
     }
+    let tab = Tab::new(kind, size, allow_outside, app.now());
     let doc = Document::from_bytes(path, Vec::new(), 0).map(|mut doc| {
         doc.read_only = true;
-        app.media
-            .tabs
-            .insert(doc.id(), Tab::new(kind, size, allow_outside));
+        app.media.tabs.insert(doc.id(), tab);
         doc
     });
     Some(doc)
@@ -617,8 +629,10 @@ pub(crate) fn closed(app: &mut App, id: u64) {
 
 /// The yes to the question about a link out of a server's folders.
 pub(crate) fn allow_outside(app: &mut App, i: usize) {
+    let now = app.now();
     if let Some(tab) = tab_mut(app, i) {
         tab.allow_outside = true;
+        tab.opened = now;
         reload(app, i);
     }
 }
@@ -626,7 +640,12 @@ pub(crate) fn allow_outside(app: &mut App, i: usize) {
 /// The open file of tab `i` was opened again: a tab that shows why there is no picture tries
 /// again (and asks again about a link that leads outside).
 pub(crate) fn opened_again(app: &mut App, i: usize) {
-    if tab(app, i).is_some_and(|t| t.job.is_none() && matches!(t.body, Body::Failed(_))) {
+    let now = app.now();
+    let Some(tab) = tab_mut(app, i) else {
+        return;
+    };
+    tab.opened = now;
+    if tab.job.is_none() && matches!(tab.body, Body::Failed(_)) {
         reload(app, i);
     }
 }
@@ -648,7 +667,7 @@ pub(crate) fn renamed(app: &mut App) {
         if let (Some(kind), Some(tab)) = (kind, tab_mut(app, i))
             && tab.kind != kind
         {
-            *tab = Tab::new(kind, tab.size, tab.allow_outside);
+            *tab = Tab::new(kind, tab.size, tab.allow_outside, tab.opened);
         }
     }
 }
@@ -1354,7 +1373,12 @@ fn start_player(
         if cancel.load(Ordering::SeqCst) {
             return Err(Trouble::Cancelled);
         }
-        player(file).map_err(Trouble::from)
+        player(file).map_err(|e| match e {
+            LaunchError::Failed(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Trouble::Failed(Failure::Denied(file.as_path().to_path_buf()))
+            }
+            e => Trouble::from(e),
+        })
     };
     let (fs, at, allow_outside, known) = match from {
         Source::Local(file) => return start(&file),
@@ -1557,8 +1581,8 @@ pub(crate) fn handle_key(app: &mut App, key: &KeyEvent, held: bool) -> bool {
 }
 
 /// The wheel zooms, a drag pans, a press on a video's cover or link plays it and one on an SVG's
-/// label opens its text; true when the event was the tab's, so nothing reaches the empty document
-/// under it.
+/// label opens its text, but not the second press of a double click that opened the tab; true when
+/// the event was the tab's, so nothing reaches the empty document under it.
 pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     // A release that ends no pan ends a text selection begun before this tab came up.
     if ev.kind == MouseEventKind::Up(MouseButton::Left) && app.media.drag.take().is_none() {
@@ -1569,19 +1593,18 @@ pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     };
     let at = (ev.column, ev.row).into();
     let inside = app.layout.editor.contains(at);
+    let press = inside && ev.kind == MouseEventKind::Down(MouseButton::Left);
+    let meant = tab(app, i).is_some_and(|t| !t.just_opened(app.now()));
     if tab(app, i).is_some_and(|t| t.kind == Kind::Video) {
-        let hit = inside && app.media.play_at.iter().any(|r| r.contains(at));
-        if hit && ev.kind == MouseEventKind::Down(MouseButton::Left) {
+        if press && meant && app.media.play_at.iter().any(|r| r.contains(at)) {
             play(app, i);
         }
         return inside;
     }
-    if ev.kind == MouseEventKind::Down(MouseButton::Left)
-        && inside
-        && svg_picture(app, i)
-        && app.media.text_at.contains(at)
-    {
-        app.run_command(OPEN_AS_TEXT.name, CmdArgs::None);
+    if press && svg_picture(app, i) && app.media.text_at.contains(at) {
+        if meant {
+            app.run_command(OPEN_AS_TEXT.name, CmdArgs::None);
+        }
         return true;
     }
     let (w, h) = cell_px(app);
@@ -1640,6 +1663,11 @@ pub(crate) mod testing {
 
     pub(crate) fn opening(app: &App, i: usize) -> bool {
         tab(app, i).is_some_and(Tab::opening)
+    }
+
+    /// Sets how long [`shutdown`] waits for programs, and gives the limit there was.
+    pub(crate) fn set_end_wait(app: &mut App, wait: Duration) -> Duration {
+        std::mem::replace(&mut app.media.end_wait, wait)
     }
 
     pub(crate) fn set_budget(app: &mut App, bytes: usize) {
