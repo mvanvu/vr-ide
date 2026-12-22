@@ -149,8 +149,8 @@ pub fn right_fits(width: u16) -> bool {
     width >= TERMINAL_RIGHT_MIN_COLUMNS
 }
 
-/// Takes the terminal panel and its separator from the right of the editor, the editor's full
-/// height: `percent` of the editor column's width, at least [`TERMINAL_MIN_COLS`], leaving the
+/// Takes the terminal panel and its separator from the right of the editor, from the tab
+/// bar's row (its own tab bar lines up with the editor tabs) to the editor's last row: `percent` of the editor column's width, at least [`TERMINAL_MIN_COLS`], leaving the
 /// editor at least [`EDITOR_MIN_COLS`]. `exact` (a drag) replaces the percent with a column
 /// count. Call it only when [`right_fits`] the editor width.
 pub fn place_terminal_right(layout: &mut AppLayout, percent: u16, exact: Option<u16>) {
@@ -161,8 +161,15 @@ pub fn place_terminal_right(layout: &mut AppLayout, percent: u16, exact: Option<
             .min(ed.width.saturating_sub(EDITOR_MIN_COLS + 1)),
         None => right_cols(ed.width, percent),
     };
-    layout.terminal = Rect::new(ed.x + ed.width - cols, ed.y, cols, ed.height);
-    layout.terminal_sep = Rect::new(layout.terminal.x - 1, ed.y, 1, ed.height);
+    // A screen too short for a tab bar has no row above the editor to take.
+    let top = if layout.tabs.height > 0 {
+        layout.tabs.y
+    } else {
+        ed.y
+    };
+    let height = ed.y + ed.height - top;
+    layout.terminal = Rect::new(ed.x + ed.width - cols, top, cols, height);
+    layout.terminal_sep = Rect::new(layout.terminal.x - 1, top, 1, height);
     layout.editor.width -= cols + 1;
 }
 

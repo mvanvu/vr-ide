@@ -771,6 +771,15 @@ impl TerminalPanel {
         self.selecting = false;
     }
 
+    /// The hovered command mark of every terminal.
+    pub(crate) fn mark_hovers(&self) -> Vec<Option<usize>> {
+        self.tabs
+            .iter()
+            .chain(&self.editor)
+            .map(|t| t.mark_hover)
+            .collect()
+    }
+
     /// Hides every command-mark hover; the mouse event being routed shows it again while the
     /// pointer stays on a mark.
     pub fn clear_mark_hover(&mut self) {
@@ -3166,6 +3175,25 @@ pub fn rename_paste(app: &mut App, text: &str) -> bool {
 pub fn rename_press(app: &mut App, ev: &MouseEvent) {
     if matches!(ev.kind, MK::Down(_)) && app.terminal.renaming.is_some() {
         finish_rename(app, true);
+    }
+}
+
+/// A left click at the cell would act on a tab, its 'x' or the '+' of the terminal tab bar.
+/// The tab being renamed is a text field.
+pub(crate) fn bar_click_target(app: &App, column: u16, row: u16) -> bool {
+    let area = app.layout.terminal;
+    if !(app.terminal.visible || full_screen(app))
+        || row != area.y
+        || !area.contains((column, row).into())
+    {
+        return false;
+    }
+    match bar_hit(app, column - area.x) {
+        Some(BarHit::Tab(slot)) => {
+            let id = app.terminal.tab(slot).map(TermTab::id);
+            app.terminal.renaming.as_ref().map(|r| r.0) != id
+        }
+        hit => hit.is_some(),
     }
 }
 

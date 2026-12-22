@@ -331,6 +331,16 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     true
 }
 
+/// The item of the drawn list under the cell.
+pub(crate) fn row_at(app: &App, column: u16, row: u16) -> Option<usize> {
+    let p = app.palette.as_ref()?;
+    if !p.list_area.contains((column, row).into()) {
+        return None;
+    }
+    let i = p.top + usize::from(row - p.list_area.y);
+    (i < p.items.len()).then_some(i)
+}
+
 /// Click on a row runs it, the wheel moves the selection, a click outside closes.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
     let Some(p) = &app.palette else {
@@ -339,12 +349,11 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
     let inside = |r: Rect| {
         ev.column >= r.x && ev.column < r.x + r.width && ev.row >= r.y && ev.row < r.y + r.height
     };
-    let (list, area, top) = (p.list_area, p.area, p.top);
+    let (list, area) = (p.list_area, p.area);
     match ev.kind {
         MouseEventKind::Down(MouseButton::Left) if inside(list) => {
-            let i = top + usize::from(ev.row - list.y);
-            if let Some(p) = &mut app.palette
-                && i < p.items.len()
+            if let Some(i) = row_at(app, ev.column, ev.row)
+                && let Some(p) = &mut app.palette
             {
                 p.selected = i;
                 accept(app);

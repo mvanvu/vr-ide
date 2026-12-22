@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{MouseEvent, MouseEventKind as MK};
+use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind as MK};
 use ratatui::layout::Rect;
 
 use crate::app::App;
@@ -49,6 +49,26 @@ pub enum Limit {
     AtStart,
     /// It cannot move toward the end (right, down): only left or up.
     AtEnd,
+}
+
+/// The mouse pointer as the last event left it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PointerAt {
+    column: u16,
+    row: u16,
+    mods: KeyModifiers,
+    dragging: bool,
+}
+
+impl From<&MouseEvent> for PointerAt {
+    fn from(ev: &MouseEvent) -> Self {
+        Self {
+            column: ev.column,
+            row: ev.row,
+            mods: ev.modifiers,
+            dragging: matches!(ev.kind, MK::Drag(_)),
+        }
+    }
 }
 
 impl Divider {
@@ -176,19 +196,26 @@ impl App {
         }
     }
 
-    /// The mouse pointer's shape for the divider in use or under the pointer.
+    /// The mouse pointer's shape, from the last frame, so it follows a redraw under a still
+    /// pointer: a divider's resize shape, else the hand over a click target, else the I-beam.
     pub fn pointer(&self) -> Pointer {
-        if self.pointer_is_modal() {
-            return Pointer::Text;
+        let shape = |d: Divider| d.pointer(self.divider_limit(d), cfg!(target_os = "macos"));
+        let modal = self.pointer_is_modal();
+        if self.terminal.resizing && !modal {
+            return shape(self.panel_divider());
         }
-        let which = if self.terminal.resizing {
-            Some(self.panel_divider())
-        } else {
-            self.divider_hover
+        // A drag selects or moves something: it stays what it started as.
+        let Some(at) = self.pointer_at.filter(|at| !at.dragging) else {
+            return Pointer::Text;
         };
-        which.map_or(Pointer::Text, |d| {
-            d.pointer(self.divider_limit(d), cfg!(target_os = "macos"))
-        })
+        if !modal && let Some(d) = self.divider_at(at.column, at.row) {
+            return shape(d);
+        }
+        if self.click_target(at.column, at.row, at.mods) {
+            Pointer::Hand
+        } else {
+            Pointer::Text
+        }
     }
 
     /// The window shows pixels (a cell has a size in pixels), so a divider is drawn as a line of

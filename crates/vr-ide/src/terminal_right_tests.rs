@@ -57,11 +57,11 @@ fn place_terminal_right_splits_the_editor_column() {
         l
     };
     let l = split(120, 40, 40);
-    assert_eq!(l.terminal, Rect::new(72, 1, 48, 38));
-    assert_eq!(l.terminal_sep, Rect::new(71, 1, 1, 38));
+    assert_eq!(l.terminal, Rect::new(72, 0, 48, 39));
+    assert_eq!(l.terminal_sep, Rect::new(71, 0, 1, 39));
     assert_eq!(l.editor, Rect::new(0, 1, 71, 38));
     let l = split(80, 24, 40);
-    assert_eq!(l.terminal, Rect::new(48, 1, 32, 22));
+    assert_eq!(l.terminal, Rect::new(48, 0, 32, 23));
     assert_eq!(l.editor.width, 47);
     // Smallest share: still 20 columns.
     assert_eq!(split(120, 40, 10).terminal.width, TERMINAL_MIN_COLS);
@@ -73,18 +73,24 @@ fn place_terminal_right_splits_the_editor_column() {
     assert!(!layout::right_fits(59));
 }
 
-/// 120x40 and 80x24: the panel is right of the editor, from under the tab bar to above the
-/// status bar; the tab bar keeps the whole editor column.
+/// 120x40 and 80x24: the panel is right of the editor, its tab bar on the editor tabs' row,
+/// down to above the status bar; the tab bar rectangle keeps the whole editor column.
 #[test]
 fn right_panel_takes_the_full_editor_height() {
     for (w, h, cols) in [(120u16, 40u16, 48u16), (80, 24, 32)] {
         let (_d, mut app) = right_app();
         let t = draw(&mut app, w, h);
         let l = app.layout;
-        assert_eq!(l.terminal, Rect::new(w - cols, 1, cols, h - 2), "{w}x{h}");
+        assert_eq!(l.terminal, Rect::new(w - cols, 0, cols, h - 1), "{w}x{h}");
+        assert_eq!(l.terminal.y, l.tabs.y, "{w}x{h}");
+        assert_eq!(
+            l.terminal.bottom(),
+            l.editor.bottom(),
+            "{w}x{h}: same bottom row"
+        );
         assert_eq!(
             l.terminal_sep,
-            Rect::new(w - cols - 1, 1, 1, h - 2),
+            Rect::new(w - cols - 1, 0, 1, h - 1),
             "{w}x{h}"
         );
         assert_eq!(l.editor, Rect::new(0, 1, w - cols - 1, h - 2), "{w}x{h}");
@@ -110,7 +116,7 @@ fn a_narrow_editor_column_falls_back_to_the_bottom() {
     draw(&mut app, 60, 20);
     assert_eq!(app.layout.terminal.width, 24);
     assert_eq!(app.layout.terminal_sep.x, 35);
-    assert_eq!(app.layout.terminal.y, 1);
+    assert_eq!(app.layout.terminal.y, 0);
     draw(&mut app, 40, 12);
     assert_eq!(app.layout.terminal_sep, Rect::default());
     assert_eq!(app.layout.terminal.width, 40);
@@ -118,7 +124,7 @@ fn a_narrow_editor_column_falls_back_to_the_bottom() {
     // Explorer shown: 80 columns leave a 60-column editor column, 78 leave 59.
     app.explorer.visible = true;
     draw(&mut app, 80, 24);
-    assert_eq!(app.layout.terminal.y, 1, "{:?}", app.layout);
+    assert_eq!(app.layout.terminal.y, 0, "{:?}", app.layout);
     assert_eq!(
         app.layout.terminal.x + app.layout.terminal.width,
         80,
@@ -147,8 +153,9 @@ fn the_find_box_sits_over_the_editor_beside_the_panel() {
     assert_eq!(l.find_bar.x, 0);
     assert_eq!(l.find_bar.x + l.find_bar.width, l.terminal_sep.x, "{l:?}");
     assert_eq!(l.editor.y, l.find_bar.y + l.find_bar.height);
-    assert_eq!(l.terminal.y, 1);
-    assert_eq!(l.terminal.height, 22);
+    assert_eq!(l.terminal.y, 0);
+    assert_eq!(l.terminal.bottom(), l.editor.bottom());
+    assert_eq!(l.terminal.height, 23);
     assert!(row_text(&t, 1).starts_with(" File "), "{}", row_text(&t, 1));
     // A short window: the fields still get their rows.
     let t = draw(&mut app, 80, 9);
@@ -203,7 +210,7 @@ fn ctrl_f7_toggles_the_position() {
         app.handle_key(ev.unwrap());
         assert_eq!(app.terminal.position, TerminalPosition::Right, "{enhanced}");
         draw(&mut app, 120, 40);
-        assert_eq!(app.layout.terminal.y, 1);
+        assert_eq!(app.layout.terminal.y, 0);
         assert_eq!(
             app.display_key("terminal.toggle_position").as_deref(),
             Some("ctrl+f7")
@@ -471,7 +478,7 @@ fn the_pty_follows_every_layout_change() {
         wait_text(app, &format!("{} {}", a.height - 1, a.width));
     };
     check(&mut app, "right");
-    assert_eq!(tab(&app).size(), (48, 37));
+    assert_eq!(tab(&app).size(), (48, 38));
     let sep = app.layout.terminal_sep;
     mouse(
         &mut app,
@@ -483,7 +490,7 @@ fn the_pty_follows_every_layout_change() {
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 59, sep.y);
     app.focus = Focus::Terminal;
     check(&mut app, "dragged");
-    assert_eq!(tab(&app).size(), (60, 37));
+    assert_eq!(tab(&app).size(), (60, 38));
     app.run_command("terminal.toggle_position", CmdArgs::None);
     app.focus = Focus::Terminal;
     check(&mut app, "bottom");
@@ -497,7 +504,7 @@ fn a_new_terminal_starts_at_the_right_panel_size() {
     right(&mut app);
     draw(&mut app, 120, 40);
     crate::commands::terminal::new_terminal(&mut app);
-    assert_eq!(tab(&app).size(), (48, 37));
+    assert_eq!(tab(&app).size(), (48, 38));
 }
 
 #[test]

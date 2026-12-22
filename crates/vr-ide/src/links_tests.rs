@@ -30,7 +30,7 @@ const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
 const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
 
 /// `lines` written from the top-left of a `cols` x `rows` grid.
-fn grid(cols: usize, rows: usize, lines: &[&str]) -> Grid {
+pub(crate) fn grid(cols: usize, rows: usize, lines: &[&str]) -> Grid {
     let mut cells = vec![
         Cell {
             ch: " ".into(),
@@ -59,7 +59,7 @@ fn draw(app: &mut App, w: u16, h: u16) -> Terminal<TestBackend> {
 
 /// The screen cell where `needle` starts on the frame, searched from the bottom up (the
 /// terminal views sit below and right of the editor).
-fn find(t: &Terminal<TestBackend>, needle: &str) -> (u16, u16) {
+pub(crate) fn find(t: &Terminal<TestBackend>, needle: &str) -> (u16, u16) {
     let buf = t.backend().buffer();
     for y in (0..buf.area.height).rev() {
         let cells: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
@@ -93,7 +93,7 @@ fn click(app: &mut App, at: (u16, u16), modifiers: KeyModifiers) {
 }
 
 /// One fake terminal tab showing `g` in a project at `root`, the panel shown and focused.
-fn term_fake_app(root: &Path, g: Grid) -> App {
+pub(crate) fn term_fake_app(root: &Path, g: Grid) -> App {
     let (mut app, _) = test_app(root);
     let mut t = TermTab::fake(g, "sh", TermStatus::Running);
     t.cwd = Some(root.to_path_buf());

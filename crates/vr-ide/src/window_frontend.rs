@@ -71,6 +71,7 @@ impl Frontend for WindowFrontend<'_> {
     fn set_pointer(&mut self, pointer: Pointer) -> std::io::Result<()> {
         self.ops.set_pointer(match pointer {
             Pointer::Text => Shape::Text,
+            Pointer::Hand => Shape::Hand,
             Pointer::EwResize => Shape::EwResize,
             Pointer::NsResize => Shape::NsResize,
             Pointer::EResize => Shape::EResize,

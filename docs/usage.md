@@ -17,15 +17,16 @@ The **project root** is the folder the explorer shows. Search and Go to File wor
 
 ### Welcome screen
 
-With no file open you see your project, the keys to start with, your recent workspaces, recent files and a resource monitor. A terminal in the bottom panel does not hide it.
+With no file open and the Explorer and Changes hidden, a welcome screen shows your project, the keys to start with, your recent workspaces and files and a resource monitor.
+It stays with the terminal panel, but hides when the find box is open next to it.
 
 ## Starting without a folder
 
 `vr-ide --session` with no saved session starts with no folder.
 
-- Click `+ Add workspace` (welcome screen or explorer) to pick a folder.
+- Click `+ Add workspace` (Explorer or welcome screen) to pick a folder.
 - Terminals start in your home folder.
-- Search, replace, New File and New Folder ask you to add a folder first (`+ Add workspace` on the welcome screen).
+- Search, replace, New File and New Folder ask you to add a folder first (`+ Add workspace` in the Explorer).
 
 ### Folder picker
 
@@ -62,7 +63,7 @@ The welcome screen lists your saved SSH hosts under the recent workspaces, one p
 
 ### Moving with the keyboard
 
-With no file open, `up` and `down` move through the workspace and host lines and `enter` opens the selected one. A list longer than the screen scrolls as you move.
+On the welcome screen, `up` and `down` move through the workspace and host lines and `enter` opens the selected one. A list longer than the screen scrolls as you move.
 
 ### Recent workspaces
 

@@ -2179,6 +2179,13 @@ fn ssh_click(app: &mut App, row: &Row, kind: &SshRowKind, column: u16) {
     }
 }
 
+/// A left click at the screen row would select an Explorer row, whatever else it does.
+pub(crate) fn click_target(app: &App, row: u16) -> bool {
+    app.explorer
+        .row_at(row)
+        .is_some_and(|i| i < app.explorer.rows.len())
+}
+
 /// An action on the window's own folders only (Remove Folder from Workspace) on a row
 /// of another place's section: refused with one notice naming that place, before anything is
 /// read or written.

@@ -2473,15 +2473,13 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
             app.focus = Focus::Search;
             if inside(list) {
                 app.search.field = Field::Results;
-                let i = usize::from(ev.row - list.y);
+                let hit = row_at(app, ev.column, ev.row);
                 if let Some(p) = &mut app.search.preview {
-                    let row = p.top + i;
-                    if row < p.rows().len() {
+                    if let Some(row) = hit {
                         p.selected = row;
                     }
                 } else {
-                    let row = app.search.top + i;
-                    if row < app.search.rows().len() {
+                    if let Some(row) = hit {
                         app.search.selected = row;
                         open_selected(app);
                         // The panel keeps the keys only while it is shown (a narrow screen hides it).
@@ -2503,6 +2501,19 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
         _ => {}
     }
     app.dirty = true;
+}
+
+/// The row of the drawn result (or replace preview) list under the cell.
+pub(crate) fn row_at(app: &App, column: u16, row: u16) -> Option<usize> {
+    let list = app.search.list_area;
+    if !list.contains((column, row).into()) {
+        return None;
+    }
+    let i = usize::from(row - list.y);
+    match &app.search.preview {
+        Some(p) => Some(p.top + i).filter(|&r| r < p.rows().len()),
+        None => Some(app.search.top + i).filter(|&r| r < app.search.rows().len()),
+    }
 }
 
 /// Bracketed paste into the focused field.

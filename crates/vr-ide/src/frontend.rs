@@ -57,13 +57,14 @@ impl CursorShape {
     }
 }
 
-/// The mouse pointer: the text I-beam it rests on, or over a divider the cursor VS Code's sash
-/// uses (`sash.css`): `ew-resize` / `ns-resize` (`col-resize` / `row-resize` on macOS) and, at a
-/// limit of the divider's travel, the arrow of the one way it can still move.
+/// The mouse pointer: the text I-beam it rests on, the hand over what a click acts on, or over a
+/// divider the cursor VS Code's sash uses (`sash.css`): `ew-resize` / `ns-resize` (`col-resize` /
+/// `row-resize` on macOS) and, at a limit of its travel, the arrow of the way it can still move.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pointer {
     #[default]
     Text,
+    Hand,
     EwResize,
     NsResize,
     EResize,
@@ -79,6 +80,7 @@ impl Pointer {
     pub fn osc_name(self) -> &'static str {
         match self {
             Self::Text => "",
+            Self::Hand => "pointer",
             Self::EwResize => "ew-resize",
             Self::NsResize => "ns-resize",
             Self::EResize => "e-resize",

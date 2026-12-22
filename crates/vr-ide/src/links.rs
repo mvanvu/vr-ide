@@ -131,8 +131,13 @@ impl Hover {
             .all(|(s, text)| span_text(grid, s) == *text)
     }
 
+    /// What [`Hover::same`] compares, as a value to keep.
+    pub(crate) fn key(&self) -> String {
+        format!("{:?}{:?}{:?}", self.pane, self.cells, self.target)
+    }
+
     /// The same link: the same pane, cells, text and target.
-    fn same(&self, other: &Hover) -> bool {
+    pub(crate) fn same(&self, other: &Hover) -> bool {
         self.pane == other.pane && self.cells == other.cells && self.target == other.target
     }
 }
@@ -319,6 +324,24 @@ pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
             return;
         }
     }
+}
+
+/// With ctrl held, a left click at the cell of a drawn terminal grid would open a link.
+pub(crate) fn click_target(app: &App, column: u16, row: u16, mods: KeyModifiers) -> bool {
+    if !mods.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+    let ev = MouseEvent {
+        kind: MK::Down(MB::Left),
+        column,
+        row,
+        modifiers: mods,
+    };
+    [Pane::Terminal, Pane::Ssh].into_iter().any(|pane| {
+        app.links
+            .grid_rect(pane)
+            .is_some_and(|r| r.contains((column, row).into()) && hit(app, pane, &ev, r).is_some())
+    })
 }
 
 /// `target` cut to what fits a row of `width` cells beside the " → " marker: the scheme and host

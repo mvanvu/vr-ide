@@ -126,6 +126,13 @@ impl Menu {
         inside.then(|| usize::from(row - a.y - 1))
     }
 
+    /// An enabled item is under the cell.
+    pub(crate) fn click_target(&self, column: u16, row: u16) -> bool {
+        self.item_at(column, row)
+            .and_then(|i| self.items.get(i))
+            .is_some_and(|i| i.enabled)
+    }
+
     /// A terminal tab's menu: it belongs to the tab bars, not to the explorer, so it stays
     /// open whatever has the focus and whether the explorer is shown.
     pub fn is_terminal(&self) -> bool {

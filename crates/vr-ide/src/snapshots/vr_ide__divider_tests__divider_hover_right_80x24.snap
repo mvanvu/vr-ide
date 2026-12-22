@@ -1,14 +1,14 @@
 ---
 source: crates/vr-ide/src/divider_tests.rs
-expression: t.backend()
+expression: text
 ---
-" /tmp/.tmpXXXXXX                                                                "
-"                                               ┃ >_ sh x  +         ctrl+` hide "
-" vr-ide v0.0.0-test                            ┃$ ls --color                    "
-" /tmp/.tmpXXXXXX                               ┃docs  src  README.md  run.sh    "
-"                                               ┃$ echo 'xin chào 世界'          " Hidden by multi-width symbols: [(66, " "), (68, " ")]
-" START                                         ┃xin chào 世界                   " Hidden by multi-width symbols: [(58, " "), (60, " ")]
-" ctrl+p  Go to file                            ┃$                               "
+" /tmp/.tmpXXXXXX                               ┃ >_ sh x  +         ctrl+` hide "
+"                                               ┃$ ls --color                    "
+" vr-ide v0.0.0-test                            ┃docs  src  README.md  run.sh    "
+" /tmp/.tmpXXXXXX                               ┃$ echo 'xin chào 世界'          " Hidden by multi-width symbols: [(66, " "), (68, " ")]
+"                                               ┃xin chào 世界                   " Hidden by multi-width symbols: [(58, " "), (60, " ")]
+" START                                         ┃$                               "
+" ctrl+p  Go to file                            ┃                                "
 " f1      Command palette                       ┃                                "
 " ctrl+e  Explorer                              ┃                                "
 " ctrl+o  Open file                             ┃                                "

@@ -1679,6 +1679,19 @@ pub(crate) fn handle_key(app: &mut App, key: &KeyEvent, held: bool) -> bool {
     true
 }
 
+/// A left click at the cell would start the video or open the SVG picture as text.
+pub(crate) fn click_target(app: &App, column: u16, row: u16) -> bool {
+    let at = (column, row).into();
+    let Some(i) = active(app) else {
+        return false;
+    };
+    if tab(app, i).is_some_and(|t| t.kind == Kind::Video) {
+        app.layout.editor.contains(at) && app.media.play_at.iter().any(|r| r.contains(at))
+    } else {
+        svg_picture(app, i) && app.media.text_at.contains(at)
+    }
+}
+
 /// The wheel zooms, a drag pans, a press on a video's cover or link plays it and one on an SVG's
 /// label opens its text, but not the second press of a double click that opened or uncovered the
 /// tab; true when the event was the tab's, so nothing reaches the empty document under it.

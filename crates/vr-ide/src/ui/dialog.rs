@@ -596,17 +596,17 @@ impl ConfirmDialog {
         if ev.kind != MouseEventKind::Down(MouseButton::Left) {
             return Outcome::Pending;
         }
-        match self
-            .button_areas
-            .iter()
-            .position(|r| contains(*r, ev.column, ev.row))
-        {
+        match self.button_at(ev.column, ev.row) {
             Some(i) => {
                 self.selected = i;
                 Outcome::Chosen(i)
             }
             None => Outcome::Pending,
         }
+    }
+
+    fn button_at(&self, x: u16, y: u16) -> Option<usize> {
+        self.button_areas.iter().position(|r| contains(*r, x, y))
     }
 }
 
@@ -808,6 +808,14 @@ impl DialogWidget {
         match self {
             DialogWidget::Confirm(d) => d.handle_mouse_at(ev, now),
             DialogWidget::Prompt(_) => Outcome::Pending,
+        }
+    }
+
+    /// A left click at the cell at `now` would choose a button.
+    pub(crate) fn click_target(&self, x: u16, y: u16, now: Instant) -> bool {
+        match self {
+            DialogWidget::Confirm(d) => !d.guard_running(now) && d.button_at(x, y).is_some(),
+            DialogWidget::Prompt(_) => false,
         }
     }
 
@@ -1471,10 +1479,7 @@ impl FormDialog {
         if ev.kind != MouseEventKind::Down(MouseButton::Left) {
             return FormEvent::None;
         }
-        let Some(hit) = (self.hits.iter())
-            .find(|(r, _)| contains(*r, ev.column, ev.row))
-            .map(|(_, h)| *h)
-        else {
+        let Some(hit) = self.hit_at(ev.column, ev.row) else {
             return FormEvent::None;
         };
         match hit {
@@ -1497,6 +1502,21 @@ impl FormDialog {
                     _ => FormEvent::None,
                 }
             }
+        }
+    }
+
+    fn hit_at(&self, x: u16, y: u16) -> Option<FormHit> {
+        (self.hits.iter())
+            .find(|(r, _)| contains(*r, x, y))
+            .map(|(_, h)| *h)
+    }
+
+    /// A button that runs or a radio option is at the cell; a field takes text.
+    pub(crate) fn click_target(&self, x: u16, y: u16) -> bool {
+        match self.hit_at(x, y) {
+            Some(FormHit::Button(b)) => !self.disabled.contains(&b),
+            Some(FormHit::Option(..)) => true,
+            Some(FormHit::Field(_)) | None => false,
         }
     }
 
