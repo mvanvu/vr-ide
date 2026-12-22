@@ -91,6 +91,36 @@ The explorer marks each file with a small coloured icon by type. The selected ro
 
 Closing a tab with unsaved changes asks Save, Discard or Cancel. Discard keeps a copy in the [recovery folder](troubleshooting.md#recovery). Explorer copy, move and rename never overwrite. A right click in the explorer opens a menu; folders also have **Search in Folder** and **Replace in Folder**.
 
+## Pictures and video
+
+Open an image from the explorer to see it in a tab: png, jpg, jpeg, gif (animated), webp, bmp, ico and svg.
+
+- The window shows real pixels. `--tui` shows coarse colour blocks.
+- With the picture focused: `+` / `-` zoom, `0` fits, `1` is 100 %, arrows move.
+- The wheel zooms and a drag moves. Zoom goes from 10 % to 1600 %. Fit never enlarges a small picture.
+- A picture tab never changes its file.
+- Go to Line does not work over a picture.
+
+A video (mp4, m4v, mov, webm, mkv, avi) shows its first frame, length and size.
+
+- Press `enter`, or click the cover or the link, to open it in your computer's own player.
+- vr-ide does not play video itself.
+- The cover needs `ffmpeg`. It is optional and not part of the package.
+- Without it, the tab shows the name, the size and the link.
+
+An SVG opens as a picture.
+
+- **Open as Text** shows its text: right-click it in the explorer, use the palette, or click the label on the info line.
+- **Open as Picture** in the palette goes back. Save your changes first.
+- A search result, or a terminal link with a line number, opens the text at that line.
+- A new `.svg` file opens as text.
+- At the next start, a local file comes back the way you left it.
+
+Over SSH:
+
+- Images and videos up to 16 MiB open from the server. An SVG picture can be up to 8 MiB.
+- A server video is copied to a private file on this computer. It is removed when vr-ide ends.
+
 ## Find and replace
 
 `ctrl+f` opens the find box. Scope is **File** (default) or **Project**; press `ctrl+f` again to switch. `f4` / `shift+f4` jump between matches. More keys: [keymap.md](keymap.md#the-find-box).

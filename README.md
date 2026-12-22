@@ -9,6 +9,7 @@ It opens its own window, or runs in the terminal over SSH.
 - **Editor:** tabs, fuzzy Go to File, undo/redo, and find and replace for a file or the project.
 - **Syntax highlighting:** 19 languages built in.
 - **Explorer:** create, rename, copy, move, and delete to the trash; compact folders, indent guides, follows the active file, Collapse All (`ctrl+left`).
+- **Pictures and video:** images open in a tab; a video shows its first frame and opens in your own player.
 - **Workspaces:** several folders in one window, with session restore.
 - **Terminal panel:** several tabs, with clickable links (``ctrl+` ``).
 - **Terminal commands:** a mark per command shows success or failure; `ctrl+up` / `ctrl+down` jump between them.
@@ -22,6 +23,7 @@ It opens its own window, or runs in the terminal over SSH.
 
 - Linux, with X11 or Wayland for the window (any terminal for `--tui`).
 - To build from source: Rust and git.
+- Optional: `ffmpeg`, for video cover pictures.
 
 ## Install
 

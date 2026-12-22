@@ -133,6 +133,8 @@ treats NUL as ``ctrl+` ``. Set `terminal_pass_nul = true` to send it to the prog
 | `explorer.toggle` | Explorer: Toggle |
 | `explorer.move` | Explorer: Move |
 | `edit.indent` | Indent (`tab`) |
+| `file.open_as_text` | Open as Text (an SVG shown as a picture) |
+| `file.open_as_picture` | Open as Picture (an SVG open as text) |
 | `focus.cycle` | Focus Next Part |
 
 A new terminal has no palette entry: use the panel's `+`, or `ctrl+n` in a focused terminal.
@@ -166,6 +168,8 @@ A one-line selection becomes the query when the box opens.
 | Tab bar | Click switches tab. Double click also reveals the file in the explorer. |
 | Explorer | `up` / `down`, `pageup` / `pagedown`, `home` / `end` move (`shift` extends the selection). `right` expands, `left` collapses. `enter` opens or toggles. `tab` focuses the next part. `esc` returns to the editor. |
 | Explorer menu | Right click a row to open it. `up` / `down` move, `enter` runs, `esc` closes. |
+| Picture tab | `+` / `-` zoom, `0` fit, `1` 100 %, arrows move. The wheel zooms, a drag moves. |
+| Video tab | `enter`, or a click on the cover or link, opens the computer's player. |
 | Palette | `up` / `down`, `pageup` / `pagedown` move. `enter` runs. `esc` closes. |
 | Dialogs | `left` / `right` / `tab` / `shift+tab` choose a button. `enter` confirms. `esc` cancels. A held `enter` never confirms. The Unknown Host Key dialog starts on Cancel; move to Accept, then `enter`. |
 | Find box, File scope | `up` / `down` move in the list. `enter` goes to the match. `shift+enter` selects the previous match. `tab` switches field. `esc` closes the box. |
