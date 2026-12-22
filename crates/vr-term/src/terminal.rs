@@ -241,9 +241,21 @@ struct Shared {
     /// The listener every emulator of this terminal gets (see [`Shared::empty_term`]).
     listener: Listener,
     notify: Notify,
+    /// The selection being dragged; locked after the emulator, never before.
+    held: Mutex<Option<Held>>,
 }
 
 impl Shared {
+    /// Reads the held highlight off the emulator. Call under its lock before anything changes
+    /// its cells: a release copies what was shown, not what is there by then.
+    fn keep_shown(&self, term: &Term<Listener>) {
+        if let Some(held) = lock(&self.held).as_mut()
+            && matches!(held.shown, Shown::Live)
+        {
+            held.shown = Shown::Kept(selected_text(term));
+        }
+    }
+
     fn mark_dirty(&self) {
         let first = !self.dirty.swap(true, Ordering::SeqCst);
         let copied = self.listener.copied.swap(false, Ordering::SeqCst);
@@ -272,6 +284,7 @@ fn term_config(scrollback: usize) -> Config {
 /// panic goes on to the reader's own handler (see [`end_after_panic`]).
 fn change_term<R>(shared: &Shared, f: impl FnOnce(&mut Term<Listener>) -> R) -> R {
     let mut term = lock(&shared.term);
+    shared.keep_shown(&term);
     match panic::catch_unwind(AssertUnwindSafe(|| f(&mut term))) {
         Ok(out) => out,
         Err(payload) => {
@@ -344,9 +357,17 @@ struct Held {
     alt: bool,
     /// The program erased its lines, so the emulator cannot tell where it belongs.
     dropped: bool,
-    /// The text under the highlight in the last snapshot; `None`: none was taken since the
-    /// pointer moved.
-    shown: Option<Option<String>>,
+    shown: Shown,
+}
+
+/// The text under the highlight in the last snapshot. Building it takes tens of milliseconds
+/// for a long selection, so it is built only when the emulator is about to change.
+enum Shown {
+    /// No snapshot was taken since the pointer moved.
+    Not,
+    /// The emulator has not changed since: its selection is what was shown.
+    Live,
+    Kept(Option<String>),
 }
 
 /// What a held selection must not lose: the grid's size and which screen shows.
@@ -411,6 +432,7 @@ impl Parts {
             scrollback,
             listener,
             notify,
+            held: Mutex::default(),
         });
         Parts {
             shared,
@@ -460,8 +482,6 @@ pub struct Terminal {
     wake: Arc<OwnedFd>,
     /// The shell started through vr-ide's shell integration scripts.
     integrated: bool,
-    /// The selection being dragged; locked after the emulator, never before.
-    held: Mutex<Option<Held>>,
 }
 
 impl std::fmt::Debug for Terminal {
@@ -590,7 +610,6 @@ impl Terminal {
             alive,
             wake,
             integrated: injection.is_some(),
-            held: Mutex::default(),
         };
         // A host (ssh) is never the program that left: what its group shows is the remote side.
         let root = match pid {
@@ -649,7 +668,6 @@ impl Terminal {
             alive,
             wake,
             integrated: false,
-            held: Mutex::default(),
         };
         let root = if extras.hosts_programs {
             Root::None
@@ -786,6 +804,7 @@ impl Terminal {
         let exited = self.status() != TermStatus::Running;
         // Emulator first, so what the program redraws after SIGWINCH lands on the new grid.
         let mut term = self.term();
+        self.shared.keep_shown(&term);
         if term.columns() != usize::from(cols) {
             self.keep_left_across_width(&term, exited);
         }
@@ -927,8 +946,8 @@ impl Terminal {
         let exited = self.status() != TermStatus::Running;
         let mut term = self.term();
         self.keep_held(&mut term, true);
-        if let Some(held) = lock(&self.held).as_mut() {
-            held.shown = Some(selected_text(&term));
+        if let Some(held) = lock(&self.shared.held).as_mut() {
+            held.shown = Shown::Live;
         }
         self.shared.dirty.store(false, Ordering::SeqCst);
         let captured = snapshot::capture(&term);
@@ -1062,7 +1081,7 @@ impl Terminal {
         let mut term = self.term();
         if self.shared.composed.load(Ordering::SeqCst) {
             term.selection = None;
-            *lock(&self.held) = None;
+            *lock(&self.shared.held) = None;
             return;
         }
         let point = view_point(&term, row, col);
@@ -1073,7 +1092,7 @@ impl Terminal {
         };
         term.selection = Some(Selection::new(ty, point, Side::Left));
         let (size, alt) = screen_of(&term);
-        *lock(&self.held) = Some(Held {
+        *lock(&self.shared.held) = Some(Held {
             ty,
             start: Place::new(&term, point),
             end: None,
@@ -1081,7 +1100,7 @@ impl Terminal {
             size,
             alt,
             dropped: false,
-            shown: None,
+            shown: Shown::Not,
         });
         self.shared.mark_dirty();
     }
@@ -1102,7 +1121,8 @@ impl Terminal {
         let mut term = self.term();
         self.move_end(&mut term, row, col);
         let now = selected_text(&term);
-        let Some(shown) = lock(&self.held).take().and_then(|h| h.shown) else {
+        let held = lock(&self.shared.held).take();
+        let Some(Shown::Kept(shown)) = held.map(|h| h.shown) else {
             return now;
         };
         if shown != now {
@@ -1114,13 +1134,13 @@ impl Terminal {
 
     /// The button is up: the selection stays, but a program that draws its lines again drops it.
     pub fn select_release(&self) {
-        *lock(&self.held) = None;
+        *lock(&self.shared.held) = None;
     }
 
     /// Selects the held selection again when the program dropped it by drawing its lines again.
     /// `anew`: also when it was put back before. The screen may have been half drawn then.
     fn keep_held(&self, term: &mut Term<Listener>, anew: bool) {
-        let mut held = lock(&self.held);
+        let mut held = lock(&self.shared.held);
         let Some(held) = held.as_mut() else { return };
         let lost = term.selection.is_none() || (anew && held.dropped);
         if !lost || self.shared.composed.load(Ordering::SeqCst) {
@@ -1132,7 +1152,7 @@ impl Terminal {
 
     fn move_end(&self, term: &mut Term<Listener>, row: usize, col: usize) {
         self.keep_held(term, false);
-        let mut held = lock(&self.held);
+        let mut held = lock(&self.shared.held);
         if held.as_ref().is_some_and(|h| h.pointer == (row, col)) {
             return;
         }
@@ -1150,7 +1170,7 @@ impl Terminal {
         if let Some(held) = held.as_mut() {
             held.end = (!one_cell).then(|| Place::new(term, point));
             held.pointer = (row, col);
-            held.shown = None;
+            held.shown = Shown::Not;
         }
         term.selection = Some(sel);
         self.shared.mark_dirty();
@@ -1165,7 +1185,7 @@ impl Terminal {
     /// Drops the selection.
     pub fn clear_selection(&self) {
         let mut term = self.term();
-        *lock(&self.held) = None;
+        *lock(&self.shared.held) = None;
         if term.selection.take().is_some() {
             self.shared.mark_dirty();
         }
