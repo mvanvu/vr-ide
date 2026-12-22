@@ -320,12 +320,12 @@ pub fn read_media_refuses_what_is_not_a_file(fx: &Fixture) {
         mknodat(CWD, c.disk(name), kind, Mode::from_raw_mode(0o600), 0).unwrap();
     }
     symlink("pipe.png", c.disk("to-pipe.png")).unwrap();
-    let started = Instant::now();
+    let pipe = c.disk("pipe.png");
+    let refusal = |name: &str| or_release(&pipe, || media_refusal(&c, name, 1 << 20));
     for name in ["pipe.png", "sock.png", "to-pipe.png"] {
-        let kind = media_refusal(&c, name, 1 << 20);
-        assert_eq!(kind, io::ErrorKind::InvalidInput, "{name}");
+        assert_eq!(refusal(name), io::ErrorKind::InvalidInput, "{name}");
     }
-    let kind = media_refusal(&c, "folder.png", 1 << 20);
+    let kind = refusal("folder.png");
     assert!(
         matches!(
             kind,
@@ -333,9 +333,27 @@ pub fn read_media_refuses_what_is_not_a_file(fx: &Fixture) {
         ),
         "{kind:?}"
     );
-    let kind = media_refusal(&c, "gone.png", 1 << 20);
-    assert_eq!(kind, io::ErrorKind::NotFound);
-    assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
+    assert_eq!(refusal("gone.png"), io::ErrorKind::NotFound);
+}
+
+/// What `call` returns. A call that waits for a writer of the FIFO `pipe` fails the case
+/// after [`PATIENCE`] instead of hanging it.
+fn or_release<T: Send>(pipe: &Path, call: impl FnOnce() -> T + Send) -> T {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let _ = tx.send(call());
+        });
+        rx.recv_timeout(PATIENCE).unwrap_or_else(|e| {
+            // The scope joins the thread before the panic leaves it, so the wait must end first.
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+                .open(pipe);
+            panic!("the call gave no answer: {e}");
+        })
+    })
 }
 
 pub fn save_checked_writes_the_new_bytes(fx: &Fixture) {

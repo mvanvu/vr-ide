@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use crate::place::LocalPath;
+use crate::regular::{open_regular, open_regular_no_follow};
 use crate::safe_replace;
 use crate::text::Buffer;
 use crate::transaction::{Change, Transaction};
@@ -918,24 +919,9 @@ fn content_hash(bytes: &[u8]) -> u64 {
 }
 
 /// Hashes a regular file. Anything else is refused before it is read: `/dev/zero` never ends,
-/// and opening a FIFO waits for a writer. The open does not block (O_NONBLOCK) and the opened
-/// file is checked again, so a FIFO put at the path after the stat is refused too.
+/// and opening a FIFO waits for a writer.
 fn hash_file(path: &Path) -> io::Result<u64> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(not_regular());
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(not_regular());
-    }
-    hash_reader(&file)
-}
-
-fn not_regular() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+    hash_reader(&open_regular(path)?)
 }
 
 fn hash_reader(mut file: &File) -> io::Result<u64> {
@@ -1072,9 +1058,7 @@ impl DiskVersion {
                 Err(e) => return Err(io_error(e, path)),
             }
         }
-        Err(DocError::Io(io::Error::other(
-            "the file keeps changing on disk; try again",
-        )))
+        Err(DocError::Io(keeps_changing()))
     }
 
     /// The version of whatever is at `path` now (links followed); an absent file is a version
@@ -1084,6 +1068,65 @@ impl DiskVersion {
     pub fn of_local(path: &LocalPath) -> Result<DiskVersion, DocError> {
         Self::of_path(path.as_path())
     }
+
+    /// The bytes of the regular file at `path` (links followed) and the version made of exactly
+    /// those bytes. A file over `max` bytes is `FileTooLarge`.
+    pub fn read_local(path: &LocalPath, max: u64) -> Result<(Vec<u8>, DiskVersion), DocError> {
+        Self::read_opened(path, max, open_regular)
+    }
+
+    /// [`read_local`](Self::read_local), but a link at `path` itself is `InvalidInput`.
+    pub fn read_local_no_follow(
+        path: &LocalPath,
+        max: u64,
+    ) -> Result<(Vec<u8>, DiskVersion), DocError> {
+        Self::read_opened(path, max, open_regular_no_follow)
+    }
+
+    fn read_opened(
+        path: &LocalPath,
+        max: u64,
+        open: fn(&Path) -> io::Result<File>,
+    ) -> Result<(Vec<u8>, DiskVersion), DocError> {
+        let path = path.as_path();
+        open(path)
+            .and_then(|file| read_version(&file, max))
+            .map_err(|e| io_error(e, path))
+    }
+}
+
+fn keeps_changing() -> io::Error {
+    io::Error::other("the file keeps changing on disk; try again")
+}
+
+/// Reads at most `max + 1` bytes per try, whatever size the file claims: a file of `/proc` says
+/// 0 and may hold gigabytes, and another file may grow meanwhile.
+fn read_version(mut file: &File, max: u64) -> io::Result<(Vec<u8>, DiskVersion)> {
+    let too_large = || io::Error::new(io::ErrorKind::FileTooLarge, "file too large");
+    for _ in 0..DISK_VERSION_TRIES {
+        let stamp = DiskStamp::from_meta(&file.metadata()?);
+        let racy = is_racy(&stamp);
+        if stamp.len > max {
+            return Err(too_large());
+        }
+        hook::fire(hook::Stage::ReadingDiskVersion);
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(stamp.len).unwrap_or(0));
+        file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(too_large());
+        }
+        hook::fire(hook::Stage::DiskVersionRead);
+        if DiskStamp::from_meta(&file.metadata()?) == stamp {
+            let version = DiskVersion(Expected {
+                stamp: Some(stamp),
+                hash: Some(content_hash(&bytes)),
+                racy,
+            });
+            return Ok((bytes, version));
+        }
+    }
+    Err(keeps_changing())
 }
 
 /// Writes exactly `bytes` to `p` (links followed) only while it still is the version `seen`
@@ -2187,6 +2230,83 @@ mod tests {
         let r = doc.disk_version();
         assert!(matches!(r, Err(DocError::Io(_))), "{r:?}");
         doc.disk_version().unwrap();
+    }
+
+    #[test]
+    fn read_version_stops_at_the_limit_of_a_file_that_was_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        fs::write(&p, "").unwrap();
+        let mut file = File::open(&p).unwrap();
+        let at = p.clone();
+        hook::set(hook::Stage::ReadingDiskVersion, move || {
+            fs::write(&at, vec![7u8; 100_000]).unwrap()
+        });
+        let r = read_version(&file, 1000);
+        assert!(
+            matches!(&r, Err(e) if e.kind() == io::ErrorKind::FileTooLarge),
+            "{r:?}"
+        );
+        assert_eq!(file.stream_position().unwrap(), 1001, "bytes read");
+        // Exactly the limit is not over it.
+        fs::write(&p, [7u8; 1000]).unwrap();
+        assert_eq!(read_version(&file, 1000).unwrap().0, [7u8; 1000]);
+    }
+
+    #[test]
+    fn read_local_gives_the_version_of_the_bytes_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        let local = crate::At::new(crate::PlaceId::LOCAL, &p).local().unwrap();
+        for stage in [
+            hook::Stage::ReadingDiskVersion,
+            hook::Stage::DiskVersionRead,
+        ] {
+            fs::write(&p, "v1").unwrap();
+            let at = p.clone();
+            hook::set(stage, move || fs::write(&at, "v2, longer").unwrap());
+            let (bytes, version) = DiskVersion::read_local(&local, 1000).unwrap();
+            assert_eq!(bytes, b"v2, longer", "{stage:?}");
+            assert!(version.holds(&bytes), "{stage:?}");
+            assert_eq!(version, DiskVersion::of_path(&p).unwrap(), "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn read_local_gives_up_on_a_file_that_keeps_changing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        fs::write(&p, "").unwrap();
+        let local = crate::At::new(crate::PlaceId::LOCAL, &p).local().unwrap();
+        for i in 0..DISK_VERSION_TRIES {
+            let at = p.clone();
+            hook::set(hook::Stage::DiskVersionRead, move || {
+                fs::write(&at, "+".repeat(i + 1)).unwrap()
+            });
+        }
+        let r = DiskVersion::read_local(&local, 1000);
+        assert!(
+            matches!(&r, Err(DocError::Io(e)) if e.to_string().contains("keeps changing")),
+            "{r:?}"
+        );
+        assert_eq!(DiskVersion::read_local(&local, 1000).unwrap().0, b"+++++");
+    }
+
+    #[test]
+    fn read_local_names_the_file_it_may_not_read() {
+        if running_as_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        fs::write(&p, "x").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+        let local = crate::At::new(crate::PlaceId::LOCAL, &p).local().unwrap();
+        let r = DiskVersion::read_local(&local, 1000);
+        assert!(
+            matches!(&r, Err(DocError::PermissionDenied(named)) if *named == p),
+            "{r:?}"
+        );
     }
 
     /// Freezes the tick 500 ms before the end of its racy window, so a read can outlast it.

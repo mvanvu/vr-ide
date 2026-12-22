@@ -690,6 +690,39 @@ mod place_fs {
     }
 
     #[test]
+    fn local_reads_stop_at_the_limit_of_a_file_that_hides_its_size() {
+        use std::io::Read;
+        const MAX: u64 = 1 << 20;
+        // A regular file that says it is empty and holds gigabytes.
+        let endless = Path::new("/proc/self/pagemap");
+        let mut start = Vec::new();
+        let read = fs::File::open(endless).and_then(|f| f.take(MAX + 1).read_to_end(&mut start));
+        if !matches!(read, Ok(n) if n as u64 > MAX) {
+            eprintln!("skipped: {} gives {read:?} here", endless.display());
+            return;
+        }
+        let (_d, root) = local_tree();
+        let link = root.join("p.png");
+        std::os::unix::fs::symlink(endless, &link).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let local = LocalFs::new();
+            let _ = tx.send(("read_media", local.read_media(&link, MAX, false)));
+            let _ = tx.send(("read_bytes", local.read_bytes(endless, MAX)));
+        });
+        for _ in 0..2 {
+            let (call, r) = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("read past the limit");
+            assert!(
+                matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::FileTooLarge),
+                "{call}: {:?}",
+                r.map(|(bytes, _)| bytes.len())
+            );
+        }
+    }
+
+    #[test]
     fn placefs_remote_refuses_the_local_id_and_a_local_file_system() {
         let spy: Arc<dyn WorkspaceFs> = Arc::new(Spy::default());
         assert!(PlaceFs::remote(PlaceId::LOCAL, spy.clone()).is_none());

@@ -223,21 +223,6 @@ fn here(p: &Path) -> Result<LocalPath, DocError> {
     At::new(PlaceId::LOCAL, p).local().ok_or(DocError::NotLocal)
 }
 
-fn too_large() -> io::Error {
-    io::Error::new(io::ErrorKind::FileTooLarge, "file too large")
-}
-
-/// All of `from`, at most `max` bytes: one byte more is `FileTooLarge`, however much follows.
-fn read_capped(from: impl io::Read, max: u64) -> io::Result<Vec<u8>> {
-    use io::Read;
-    let mut bytes = Vec::new();
-    from.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(too_large());
-    }
-    Ok(bytes)
-}
-
 impl WorkspaceFs for LocalFs {
     fn kind(&self) -> PlaceKind {
         PlaceKind::Local
@@ -266,22 +251,8 @@ impl WorkspaceFs for LocalFs {
     }
 
     fn read_bytes(&self, path: &Path, max: u64) -> Result<(Vec<u8>, Seen), DocError> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let p = here(path)?;
-        // The version first: bytes written after it make a later check against it fail.
-        let seen = DiskVersion::of_local(&p)?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(p.as_path())
-            .map_err(|e| {
-                if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-                    io::Error::new(io::ErrorKind::InvalidInput, "a link is not followed")
-                } else {
-                    e
-                }
-            })?;
-        Ok((read_capped(file, max)?, Seen::local(seen)))
+        let (bytes, version) = DiskVersion::read_local_no_follow(&here(path)?, max)?;
+        Ok((bytes, Seen::local(version)))
     }
 
     fn read_media(
@@ -290,21 +261,8 @@ impl WorkspaceFs for LocalFs {
         max: u64,
         _allow_outside: bool,
     ) -> Result<(Vec<u8>, Seen), DocError> {
-        use std::os::fd::AsRawFd;
-        let p = here(path)?;
-        let denied = |e: io::Error| match e.kind() {
-            io::ErrorKind::PermissionDenied => DocError::PermissionDenied(path.to_path_buf()),
-            _ => DocError::Io(e),
-        };
-        let file = vr_core::open_regular(p.as_path()).map_err(denied)?;
-        if file.metadata()?.len() > max {
-            return Err(too_large().into());
-        }
-        // The version of the opened file: `path` may name another, larger one by now. Taken
-        // before the bytes, so a write in between makes a later check against it fail.
-        let opened = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        let seen = DiskVersion::of_local(&here(&opened)?)?;
-        Ok((read_capped(file, max)?, Seen::local(seen)))
+        let (bytes, version) = DiskVersion::read_local(&here(path)?, max)?;
+        Ok((bytes, Seen::local(version)))
     }
 
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
@@ -778,18 +736,6 @@ mod tests {
         assert_eq!(remote.as_local(), None);
         assert_eq!(format!("{remote:?}"), "Seen::Remote(10 bytes)");
         assert_ne!(local, remote);
-    }
-
-    #[test]
-    fn read_capped_stops_an_endless_reader() {
-        // A file that grows faster than it is read never ends either.
-        let e = read_capped(io::repeat(7), 1000).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
-        assert_eq!(
-            read_capped([7u8; 1000].as_slice(), 1000).unwrap().len(),
-            1000
-        );
-        assert_eq!(read_capped(io::empty(), 0).unwrap(), b"");
     }
 
     #[test]
