@@ -53,3 +53,7 @@
 - 13:53 MP-4C: BASE-47 fail — the switch looks for later jobs under the new path only, after a rename. Fixed in round: 3 (done)
 - 13:54 MP-4T: BASE-16 fail (minor) — test helpers of media_tests.rs written again. Fixed in round: POLISH-tests (done)
 - 15:16 FIX-ssh: COST-31 fail (own report) — failure cases written into the notes after the tests. Accepted, no rework
+| FIX-sec | SEC-MP-3 | reviewer | 1 |
+| FIX-sec | BASE-9 | reviewer | 1 |
+| FIX-sec | AC-8 | reviewer | 1 |
+| FIX-ssh | AC-11 | reviewer | 1 |
