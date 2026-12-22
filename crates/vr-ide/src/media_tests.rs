@@ -32,6 +32,7 @@ use crate::commands::CmdArgs;
 use crate::commands::dialog::{DialogAction, DocRef};
 use crate::commands::explorer;
 use crate::commands::file::{self, SaveOutcome};
+use crate::commands::{find, search};
 use crate::media;
 use crate::media::testing::{
     decode_with, frame, has_picture, image, kept_tabs, settle, started, working,
@@ -360,6 +361,20 @@ fn save_as_widget(app: &App) -> DialogWidget {
     DialogWidget::Prompt(PromptDialog::new("t", "l", &app.active_name()))
 }
 
+/// Fields of the find box a replace in this file could work with.
+fn fill_find(app: &mut App) {
+    app.find.input.set("svg");
+    app.find.replace.set("thread");
+}
+
+/// Runs a "replace this match", which has to stop because a picture holds no text.
+fn replace_no_match(app: &mut App, replace: fn(&mut App)) {
+    fill_find(app);
+    replace(app);
+    let said = notices(app);
+    assert!(said.contains(app.t("find.no_file")), "{said}");
+}
+
 type Op = (&'static str, bool, fn(&mut App));
 
 /// Everything that saves or edits; the flag: the user is told why it does nothing.
@@ -421,7 +436,29 @@ const OPS: &[Op] = &[
     ("Delete", false, |a| key(a, KeyCode::Delete)),
     ("Tab", false, |a| key(a, KeyCode::Tab)),
     ("pasted text", false, |a| a.handle_paste("pasted\ntext")),
-    ("paste", false, |a| run(a, "edit.paste")),
+    ("paste", true, |a| {
+        a.clipboard.set("copied\ntext").unwrap();
+        run(a, "edit.paste");
+    }),
+    ("replace in the file", false, |a| {
+        fill_find(a);
+        run(a, "find.replace_open");
+        assert!(a.find.project(), "a replace box for the picture");
+    }),
+    ("replace one", false, |a| {
+        replace_no_match(a, |a| run(a, "find.replace_one"))
+    }),
+    ("replace all", true, |a| {
+        fill_find(a);
+        run(a, "find.replace_all");
+    }),
+    ("a late Replace One answer", false, |a| {
+        replace_no_match(a, |a| find::answer_replace(a, Some(0)))
+    }),
+    ("a late Replace All answer", true, |a| {
+        fill_find(a);
+        find::answer_replace(a, Some(1));
+    }),
     ("cut", false, |a| run(a, "edit.cut")),
     ("undo", false, |a| run(a, "edit.undo")),
     ("redo", false, |a| run(a, "edit.redo")),
@@ -466,6 +503,7 @@ fn no_save_and_no_edit_reaches_the_file_of_a_media_tab() {
                     fx.untouched(&before, &what);
                     assert!(!says || refused(&fx.app), "{what}: {}", notices(&fx.app));
                     crate::commands::palette::close(&mut fx.app);
+                    find::close_box(&mut fx.app);
                     fx.app.focus = Focus::Editor;
                 }
                 show(&mut fx.app);
@@ -539,6 +577,47 @@ fn replace_in_the_project_skips_an_svg_shown_as_a_picture() {
     let svg_path = fx.disk.join("a.svg");
     assert_eq!(snap(&fx.disk)[&svg_path], before[&svg_path]);
     assert!(!fx.app.docs[0].is_modified() && fx.app.docs[0].read_only);
+}
+
+/// The window's own folder holds the same files with the same match, so a replace planned on
+/// either disk would show.
+#[test]
+fn replace_in_the_project_changes_nothing_behind_a_servers_picture() {
+    let files: [(&str, &[u8]); 2] = [
+        ("a.svg", b"<svg><title>needle</title></svg>\n"),
+        ("b.txt", b"needle\n"),
+    ];
+    let mut fx = server(&files);
+    write_all(&fx.dir, &files);
+    log_decodes(&mut fx.app);
+    fx.open("a.svg");
+    show(&mut fx.app);
+    let before = fx.disks();
+    run(&mut fx.app, "search.replace_project");
+    assert!(!fx.app.search.replace_mode, "the replace row opened");
+
+    run(&mut fx.app, "search.project");
+    typ(&mut fx.app, "needle");
+    key(&mut fx.app, KeyCode::Enter);
+    crate::search_tests::wait_search(&mut fx.app);
+    let picture = fx.dir.join("a.svg");
+    let found = &fx.app.search.groups;
+    assert!(
+        (found.iter()).any(|g| g.place == fx.place && g.path == picture),
+        "{}",
+        notices(&fx.app)
+    );
+    fx.app.notices.clear();
+    fx.app.search.replace_mode = true;
+    fx.app.search.field = search::Field::Replace;
+    typ(&mut fx.app, "thread");
+    key(&mut fx.app, KeyCode::Enter);
+    assert!(fx.app.search.preview.is_none(), "a plan for server files");
+    let why = fx
+        .app
+        .tf("search.replace_local_only", &[("target", &"bob@devbox")]);
+    assert!(notices(&fx.app).contains(&why), "{}", notices(&fx.app));
+    fx.untouched(&before, "a replace over SSH");
 }
 
 /// The picture is away while it is opened, so no tab comes of it, and back before the held
@@ -699,15 +778,39 @@ fn a_file_renamed_while_it_loads_is_read_under_its_new_name() {
 
 // ---- ways to open one (AC-1) -------------------------------------------------------------------
 
+/// The explorer row of `name` in the fixture's place, once its folder is listed. A server's late
+/// listing is announced to a watch only, so the folder is asked again after the watch is there.
+fn listed_row(fx: &mut Fx, name: &str) -> usize {
+    let path = fx.dir.join(name);
+    fx.app.ensure_place_watches();
+    fx.app.explorer.reload_all();
+    let end = Instant::now() + PATIENCE;
+    loop {
+        let row = (fx.app.explorer.rows.iter())
+            .position(|r| r.place == fx.place && !r.header && r.path == path);
+        if let Some(i) = row {
+            return i;
+        }
+        assert!(Instant::now() < end, "{name} was never listed");
+        std::thread::sleep(Duration::from_millis(1));
+        fx.app.drain_fs_events();
+    }
+}
+
+/// What the tab bar shows, without the explorer beside it.
+fn tab_bar(app: &App, buf: &Buffer) -> String {
+    let t = app.layout.tabs_strip();
+    (t.left()..t.right())
+        .map(|x| buf[(x, t.y)].symbol())
+        .collect()
+}
+
 #[test]
 fn enter_on_an_explorer_row_opens_the_picture_of_its_place() {
     for mut fx in both(&[("photo.png", b"the right bytes")]) {
         log_decodes(&mut fx.app);
-        let path = fx.dir.join("photo.png");
         fx.app.explorer.visible = true;
-        fx.app.explorer.cursor = (fx.app.explorer.rows.iter())
-            .position(|r| r.place == fx.place && !r.header && r.path == path)
-            .expect("the picture's row");
+        fx.app.explorer.cursor = listed_row(&mut fx, "photo.png");
         fx.app.focus = Focus::Explorer;
         key(&mut fx.app, KeyCode::Enter);
         quiet(&mut fx.app);
@@ -715,7 +818,8 @@ fn enter_on_an_explorer_row_opens_the_picture_of_its_place() {
         assert_eq!(fx.app.views[0].place, fx.place);
         let buf = show(&mut fx.app);
         assert!(media::info(&fx.app, 0).starts_with(&made_from(b"the right bytes")));
-        assert!(screen(&buf).contains("photo.png"), "{}", screen(&buf));
+        let tabs = tab_bar(&fx.app, &buf);
+        assert!(tabs.contains(" photo.png "), "{}: {tabs}", fx.at());
     }
 }
 
@@ -1614,7 +1718,9 @@ fn control_and_direction_characters_of_a_name_never_reach_the_screen() {
     for mut fx in both(&[(NASTY, b"one")]) {
         log_decodes(&mut fx.app);
         fx.open(NASTY);
-        assert!(safe_screen(&mut fx, "open").contains(".png"));
+        // A frame drops what it cannot draw: only the visible form proves the cleaning.
+        let shown = safe_screen(&mut fx, "open");
+        assert!(shown.contains("a^[[2J<U+202E>b^G.png"), "{shown}");
         press(&mut fx.app, "ctrl+s");
         assert!(refused(&fx.app));
         safe_screen(&mut fx, "refused save");
@@ -1633,7 +1739,14 @@ fn a_link_targets_control_characters_never_reach_the_question() {
     symlink(Path::new("..").join(target), fx.disk.join("k.png")).unwrap();
     fx.open("k.png");
     show(&mut fx.app);
-    assert!(fx.app.dialog.is_some());
+    let asked = fx.app.dialog.as_ref().map(|d| &d.widget);
+    let Some(DialogWidget::Confirm(asked)) = asked else {
+        panic!("no question: {}", media::message(&fx.app, 0));
+    };
+    // The frame drops what it cannot draw, so the text given to it is what tells.
+    let text = &asked.message;
+    assert!(text.contains("o^[[2J<U+202E>ut.png"), "{text:?}");
+    assert!(!unsafe_text(text), "{text:?}");
     safe_screen(&mut fx, "the question");
 }
 
