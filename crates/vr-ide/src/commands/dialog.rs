@@ -142,6 +142,8 @@ pub enum DialogAction {
     /// The reconnect of SSH place `.0` reached another server or folder (AC-R18): Disconnect
     /// (that place) / Keep open, Keep open first.
     RemoteNotSame(crate::places::PlaceId),
+    /// The connection of SSH place `.0` dropped: Reconnect / Not now, Not now first, input guard.
+    Reconnect(crate::places::PlaceId),
     /// A saved SSH connection's dialog (S4, S5, S7, S8, S9): every answer, Esc and Cancel
     /// included, goes to [`super::ssh_dialogs::answer`].
     Ssh(super::ssh_dialogs::SshAsk),
@@ -241,6 +243,9 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::RemoteNotSame(place), Outcome::Chosen(0)) => {
             crate::remote::lifecycle::close_place_after_not_same(app, place)
+        }
+        (DialogAction::Reconnect(place), Outcome::Chosen(0)) => {
+            crate::remote::lifecycle::answer_reconnect(app, place)
         }
         _ => {}
     }

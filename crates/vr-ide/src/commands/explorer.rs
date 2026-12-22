@@ -1455,11 +1455,11 @@ pub fn sync_places(app: &mut App) {
         .iter()
         .filter(|s| s.id() != primary)
         .map(|s| {
-            // A link whose reconnects gave up (or was closed) shows its section disconnected;
-            // Enter on the header retries it.
+            // A link that is not up shows its section disconnected; Enter on the header
+            // retries it.
             let up = s
                 .live()
-                .filter(|l| !crate::remote::lifecycle::link_given_up(&l.remote.state()));
+                .filter(|l| crate::remote::lifecycle::link_up(&l.remote.state()));
             (s, up)
         })
         .map(|(s, up)| PlaceView {

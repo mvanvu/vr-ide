@@ -228,7 +228,7 @@ pub enum Busy {
         percent: u8,
     },
     StartingHelper,
-    /// Automatic reconnect, try `n` of 3.
+    /// A reconnect after a drop, once the user agreed: try `n` of 3.
     Reconnecting {
         n: u8,
     },

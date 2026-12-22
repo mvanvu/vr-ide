@@ -56,7 +56,8 @@ If the key of a known server **changed**, vr-ide refuses. **Details** shows an
 A problem shows as a line under the row, such as `password rejected · Edit · Retry` or
 `offline · Retry`. Click the line to run its main action. **Details** shows the full text.
 
-- A dropped connection retries 3 times, then shows `offline · Retry`.
+- A dropped connection asks once: **Reconnect** or **Not now**. Reconnect tries 3 times. Not now
+  keeps your tabs and unsaved text; the row shows `offline · Retry`. Click **Retry** to reconnect.
 - Open tabs show a lost banner. Press `enter` in a tab to restart its shell.
 - Prompts vr-ide cannot answer (one-time codes, jump-host passwords) are refused. Use a key or
   agent for the jump host.

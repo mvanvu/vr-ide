@@ -1733,6 +1733,40 @@ fn a_retry_after_a_login_stop_with_an_edited_host_connects_there_in_one_place() 
     crate::remote::wait_closed(&mut w.app);
 }
 
+/// An Edit of the host made while a dropped connection waits for the user counts for its Retry.
+#[test]
+fn a_retry_after_a_drop_with_an_edited_host_connects_there() {
+    let mut w = World::one(AuthKind::Password);
+    w.up(A);
+    for h in w.rig.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the drop", |w| {
+        matches!(
+            w.state(A),
+            Some(ConnState::Failed {
+                fail: Fail::Offline,
+                ..
+            })
+        )
+    });
+    let mut moved = entry_of(7, AuthKind::Password);
+    moved.host = "moved.example".into();
+    w.app.ssh.registry.set_entries(vec![moved]);
+    w.rig.new_helper();
+    registry::retry(&mut w.app, A);
+    w.until("connected", |w| {
+        matches!(w.state(A), Some(ConnState::Connected { .. }))
+    });
+    let Some(ConnState::Connected { place }) = w.state(A) else {
+        unreachable!()
+    };
+    let target = w.app.places.ssh(place).unwrap().target.clone();
+    assert!(target.contains("moved.example"), "{target}");
+    disconnect(&mut w.app, A);
+    crate::remote::wait_closed(&mut w.app);
+}
+
 /// A reconnect connector whose every launch ends with the error `err` makes.
 struct LaunchFails(fn() -> ConnectError);
 

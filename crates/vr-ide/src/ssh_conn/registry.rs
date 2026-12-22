@@ -1344,8 +1344,8 @@ fn start_queued(app: &mut App) {
     }
 }
 
-/// Connects again after a failure. A connection whose reconnects gave up keeps its place: after
-/// a passing failure its supervisor runs one more cycle; after a stop that needs the user (a
+/// Connects again after a drop or a failure. The connection keeps its place: after a drop or a
+/// passing failure its supervisor runs one more cycle; after a stop that needs the user (a
 /// login, a host key, the keyring), an end its reconnects cannot get past (the server's helper
 /// version or protocol), or an Edit of its target or sign-in since it was made, its link ends,
 /// the place stays with its documents, and a new connect started by the user with the saved
@@ -1368,6 +1368,7 @@ pub fn retry(app: &mut App, id: ConnId) {
                     FailReason::Login(_) | FailReason::Version { .. } | FailReason::Protocol(_)
                 )
         }
+        Some(LinkState::Stalled) => edited,
         _ => false,
     };
     if !rebuild {

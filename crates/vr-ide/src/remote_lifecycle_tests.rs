@@ -14,10 +14,10 @@ use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use vr_core::motion;
 use vr_remote::error::ConnectError;
@@ -39,7 +39,7 @@ use crate::remote::connect::Link;
 use crate::remote::lifecycle::{self, Leave, Tone};
 use crate::remote_connect_tests::{World, connect_to, run_until, world};
 use crate::slash_tests::key;
-use crate::ui::dialog::{DialogWidget, Outcome};
+use crate::ui::dialog::{ConfirmDialog, DialogWidget, Outcome};
 
 const TARGET: &str = "bob@h";
 /// What the test helper says its host is: never shown (SEC-R21).
@@ -1364,4 +1364,251 @@ fn retry_on_a_closed_link_starts_nothing() {
         vec![PathBuf::from("/home/bob/proj")],
         "the place keeps its folder"
     );
+}
+
+// ---- the question after a drop (AC-5) ---------------------------------------------------------
+
+/// Its launches fail with an error worth retrying; every use is counted.
+struct Counted(Arc<AtomicUsize>);
+
+impl Connector for Counted {
+    fn master_alive(&mut self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    fn launch(&mut self, _: bool, _: &Stop) -> Attempt {
+        Attempt {
+            result: Err(ConnectError::HashMismatch),
+            installed: false,
+        }
+    }
+}
+
+/// Gives place `id` a supervisor whose tries are counted by the answer.
+fn count_tries(app: &mut App, id: PlaceId) -> Arc<AtomicUsize> {
+    let SshState::Live(live) = &mut app.places.ssh_mut(id).expect("the place").state else {
+        panic!("a live place");
+    };
+    let tries = Arc::new(AtomicUsize::new(0));
+    let fs = RemoteFs::new(live.remote.clone());
+    let sup = Supervisor::start(fs, Box::new(Counted(tries.clone())), Box::new(NoWait));
+    live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+    tries
+}
+
+/// The place the open question offers to reconnect.
+fn asked(app: &App) -> Option<PlaceId> {
+    match app.dialog.as_ref().map(|d| &d.action) {
+        Some(DialogAction::Reconnect(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Window passes long enough for a wrong reconnect or a second question to show.
+fn passes(app: &mut App) {
+    for _ in 0..30 {
+        app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One place whose link just dropped, its question open, and the count of its tries.
+fn dropped_and_asked() -> (TiedApp, Fixture, Arc<AtomicUsize>) {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    let tries = count_tries(&mut app, fx.place);
+    fx.handle.kill();
+    settle(&mut app, "the question", |a| asked(a) == Some(fx.place));
+    (app, fx, tries)
+}
+
+#[test]
+fn a_drop_shows_as_disconnected_and_esc_starts_nothing() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    let (_, message, buttons, selected) = confirm(&app);
+    assert!(message.contains(TARGET), "{message}");
+    assert_eq!(buttons, ["Reconnect", "Not now"]);
+    assert_eq!(selected, 1);
+    let lost = app.tf("rlife.lost", &[("target", &TARGET)]);
+    assert!(notices(&app).contains(&lost), "{}", notices(&app));
+    assert!(!app.explorer.section(fx.place).unwrap().live);
+    let seg = lifecycle::segment_for(&app, TARGET, &LinkState::Stalled);
+    assert_eq!(seg.tiers[0], format!("SSH: {TARGET} — disconnected"));
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    app.handle_key_at(esc, Instant::now() + Duration::from_secs(1));
+    passes(&mut app);
+    assert!(app.dialog.is_none());
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+    assert_eq!(link_state(&app, fx.place), Some(LinkState::Stalled));
+
+    // Retry on its header needs no second question, also after the tries ran out.
+    lifecycle::retry_place(&mut app, fx.place);
+    settle(&mut app, "the give-up", |a| {
+        assert_eq!(asked(a), None);
+        link_state(a, fx.place) == Some(LinkState::Failed(FailReason::GaveUp))
+    });
+    passes(&mut app);
+    assert!(app.dialog.is_none());
+    assert_eq!(tries.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_link_that_dropped_before_the_window_listened_is_asked_about() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    fx.handle.kill();
+    wait_until("the drop", || {
+        link_state(&app, fx.place) == Some(LinkState::Stalled)
+    });
+    let tries = count_tries(&mut app, fx.place);
+    settle(&mut app, "the question", |a| asked(a) == Some(fx.place));
+    let lost = app.tf("rlife.lost", &[("target", &TARGET)]);
+    assert!(notices(&app).contains(&lost), "{}", notices(&app));
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn two_dropped_places_are_asked_about_one_after_the_other() {
+    let mut w = Tied(world(true));
+    let a = connect_place(&mut w, "bob@h");
+    let b = connect_place(&mut w, "alice@h");
+    let of_a = count_tries(&mut w.app, a);
+    let of_b = count_tries(&mut w.app, b);
+    for h in w.fake.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    run_until(&mut w.app, "both drops and a question", |app| {
+        [a, b].map(|p| link_state(app, p)) == [Some(LinkState::Stalled), Some(LinkState::Stalled)]
+            && asked(app).is_some()
+    });
+    let first = asked(&w.app).unwrap();
+    let (other, of_first, of_other) = if first == a {
+        (b, of_a, of_b)
+    } else {
+        (a, of_b, of_a)
+    };
+    answer(&mut w.app, 0);
+    run_until(&mut w.app, "the question of the other place", |app| {
+        link_state(app, first) == Some(LinkState::Failed(FailReason::GaveUp))
+            && asked(app) == Some(other)
+    });
+    assert_eq!(of_first.load(Ordering::SeqCst), 3);
+    answer(&mut w.app, 1);
+    passes(&mut w.app);
+    assert!(w.app.dialog.is_none());
+    assert_eq!(
+        of_other.load(Ordering::SeqCst),
+        0,
+        "only the place agreed to"
+    );
+    assert_eq!(link_state(&w.app, other), Some(LinkState::Stalled));
+}
+
+#[test]
+fn the_question_waits_for_an_open_dialog_and_palette() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    count_tries(&mut app, fx.place);
+    app.run_command("nav.goto_line", CmdArgs::None);
+    key(&mut app, KeyCode::Char('7'));
+    let prompt = format!("{:?}", app.dialog.as_ref().expect("the prompt").widget);
+    fx.handle.kill();
+    settle(&mut app, "the drop", |a| {
+        !a.explorer.section(fx.place).unwrap().live
+    });
+    app.tick(Instant::now() + Duration::from_secs(5));
+    let now = format!("{:?}", app.dialog.as_ref().expect("the prompt").widget);
+    assert_eq!(now, prompt, "the prompt and its text stay");
+    app.dialog = None;
+    crate::commands::palette::open(&mut app);
+    app.tick(Instant::now() + Duration::from_secs(10));
+    assert!(app.dialog.is_none(), "not over the palette");
+    crate::commands::palette::close(&mut app);
+    settle(&mut app, "the question", |a| asked(a) == Some(fx.place));
+}
+
+/// Keys typed for the text when the link drops never answer: the question waits for a pause, and
+/// its guard ignores what still comes.
+#[test]
+fn keys_typed_for_the_text_never_answer_the_question() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    let tries = count_tries(&mut app, fx.place);
+    fx.handle.kill();
+    wait_until("the drop", || {
+        link_state(&app, fx.place) == Some(LinkState::Stalled)
+    });
+    let t0 = Instant::now();
+    let after = |ms| t0 + Duration::from_millis(ms);
+    let press = |app: &mut App, code, at| {
+        app.handle_key_at(KeyEvent::new(code, KeyModifiers::NONE), at);
+    };
+    press(&mut app, KeyCode::Char('x'), t0);
+    crate::remote::tick(&mut app, t0);
+    press(&mut app, KeyCode::Char('y'), after(900));
+    crate::remote::tick(&mut app, after(900));
+    crate::remote::tick(&mut app, after(1800));
+    assert!(app.dialog.is_none(), "the user is still typing");
+    assert!(crate::remote::busy(&app), "the loop looks again soon");
+    crate::remote::tick(&mut app, after(1900));
+    assert_eq!(asked(&app), Some(fx.place));
+    // The guard runs from the moment the question opened, at t0 or later.
+    for code in [
+        KeyCode::Char('z'),
+        KeyCode::Enter,
+        KeyCode::Left,
+        KeyCode::Enter,
+    ] {
+        press(&mut app, code, after(100));
+    }
+    assert_eq!(asked(&app), Some(fx.place), "nothing was answered");
+    assert_eq!(confirm(&app).3, 1);
+    // Past the guard Enter takes the default: Not now.
+    press(
+        &mut app,
+        KeyCode::Enter,
+        Instant::now() + Duration::from_secs(2),
+    );
+    assert!(app.dialog.is_none());
+    passes(&mut app);
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_question_goes_away_with_its_place_and_with_the_window() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    crate::window_frontend::request_quit(&mut app);
+    assert_eq!(asked(&app), None);
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+
+    let (mut app, fx2, tries2) = dropped_and_asked();
+    lifecycle::disconnect_place(&mut app, fx2.place);
+    assert!(app.dialog.is_none());
+
+    // An answer that comes after its place went away, or after its link ended, starts nothing.
+    lifecycle::answer_reconnect(&mut app, fx2.place);
+    let (mut app, fx3, tries3) = dropped_and_asked();
+    remote_of(&app, fx3.place).shutdown(true);
+    answer(&mut app, 0);
+    passes(&mut app);
+    assert!(app.dialog.is_none());
+    for t in [tries, tries2, tries3] {
+        assert_eq!(t.load(Ordering::SeqCst), 0);
+    }
+    drop(fx);
+}
+
+#[test]
+fn a_question_that_another_dialog_replaced_is_asked_again() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    let other = ConfirmDialog::new("t", "m", &["OK"]);
+    app.open_dialog(DialogWidget::Confirm(other), DialogAction::QuitTerminals);
+    assert_eq!(asked(&app), None);
+    app.dialog = None;
+    settle(&mut app, "the question again", |a| {
+        asked(a) == Some(fx.place)
+    });
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
 }

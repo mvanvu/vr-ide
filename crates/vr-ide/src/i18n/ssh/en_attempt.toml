@@ -1,6 +1,6 @@
 [ssh_attempt]
 restart = "vr-ide was updated or replaced while it runs: restart vr-ide, then connect again"
-no_known_hosts = "your ssh config keeps no host keys (UserKnownHostsFile /dev/null), so every connect asks about the host key; automatic reconnect is off for this connection"
+no_known_hosts = "your ssh config keeps no host keys (UserKnownHostsFile /dev/null), so every connect asks about the host key; a reconnect after a drop cannot ask it and stops"
 askpass_failed = "vr-ide could not open its sign-in channel for ssh in its control folder"
 exe_not_file = "vr-ide cannot let ssh ask through itself: {path} is not a regular file"
 exe_not_folder = "vr-ide cannot let ssh ask through itself: {path} is not a folder"

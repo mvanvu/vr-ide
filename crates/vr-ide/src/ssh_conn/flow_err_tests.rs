@@ -1348,6 +1348,93 @@ fn a_drop_shows_reconnecting_1_2_3_then_offline_and_retry_comes_back() {
     w.wait_screen("B-16");
 }
 
+/// The place the open question offers to reconnect.
+fn asks_reconnect(app: &App) -> Option<PlaceId> {
+    match app.dialog.as_ref().map(|d| &d.action) {
+        Some(DialogAction::Reconnect(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+/// AC-5: a drop starts nothing and asks once, naming the saved connection. Not now keeps the
+/// document, its unsaved text and the save whose answer was lost, and the row stays offline with
+/// Retry; Retry reconnects with no second question and lands that save. The next drop asks again.
+#[test]
+fn a_drop_asks_once_and_not_now_leaves_everything_for_retry() {
+    let mut w = World::new();
+    let place = w.connect();
+    w.gate_reconnects(place);
+    let file = w.folder.join("a.txt");
+    crate::place_jobs::open_at(&mut w.app, place, file.clone(), false);
+    w.until("the server file", |w| !w.app.docs.is_empty());
+    w.app.docs[0].buffer.insert_text("held ");
+    let fs = w.rig.fs.lock().unwrap()[0].clone();
+    w.rig.helpers.lock().unwrap()[0].1.cut();
+    let saving = crate::commands::file::save_doc(&mut w.app, 0);
+    assert_eq!(saving, crate::commands::file::SaveOutcome::Pending);
+    // The save's bytes go out before the link ends; its answer never comes.
+    std::thread::sleep(Duration::from_millis(100));
+    w.app.docs[0].buffer.insert_text("unsaved ");
+    w.drop_link();
+    w.until("the question", |w| asks_reconnect(&w.app) == Some(place));
+    w.until("the lost save", |_| fs.lost_saves() == 1);
+    let (title, message, buttons, selected) = w.confirm();
+    assert_eq!(title, "Connection Lost");
+    assert!(message.contains("web-prod"), "{message}");
+    assert_eq!(
+        (buttons, selected),
+        (vec!["Reconnect".into(), "Not now".into()], 1)
+    );
+
+    w.choose(1);
+    w.passes(50);
+    assert!(w.app.dialog.is_none(), "asked once");
+    assert_eq!(
+        w.rig.launches.load(Ordering::SeqCst),
+        0,
+        "nothing was launched"
+    );
+    assert_eq!(crate::place_jobs::pending(&w.app), 0);
+    assert_eq!(
+        w.rig.restarts.load(Ordering::SeqCst),
+        0,
+        "no ssh was started"
+    );
+    assert_eq!(w.fail(), Some(Fail::Offline));
+    let line = w.status_line();
+    assert!(line.contains("offline") && line.contains("Retry"), "{line}");
+    assert_eq!(w.plan().first, SshAction::Retry);
+    assert_eq!(fs.lost_saves(), 1);
+    assert!(w.app.docs[0].is_modified());
+    let text = w.app.docs[0].buffer.text().to_string();
+    assert!(
+        text.contains("held ") && text.contains("unsaved "),
+        "{text}"
+    );
+
+    w.rig.launch_ok.store(true, Ordering::SeqCst);
+    w.rig.permit();
+    w.menu(SshAction::Retry);
+    w.until("connected again", |w| {
+        assert_eq!(asks_reconnect(&w.app), None, "Retry is the consent");
+        w.place() == Some(place) && std::fs::read_to_string(&file).unwrap() == "held a\n"
+    });
+    assert_eq!(w.app.docs[0].buffer.text().to_string(), text);
+
+    // The next drop asks again; Reconnect runs the cycle.
+    w.rig.permit();
+    for (_, h) in w.rig.relaunched.lock().unwrap().iter() {
+        h.kill();
+    }
+    w.until("the second question", |w| {
+        asks_reconnect(&w.app) == Some(place)
+    });
+    assert_eq!(w.rig.launches.load(Ordering::SeqCst), 1);
+    w.choose(0);
+    w.until("connected again", |w| w.place() == Some(place));
+    assert_eq!(w.rig.launches.load(Ordering::SeqCst), 2);
+}
+
 // ---- F16 Refusals ----
 
 /// F16 / SEC-S2-13: ssh older than 8.4: no master runs, the row shows `ssh older than 8.4 ·
