@@ -12,6 +12,7 @@
 | ROW | A dropped SSH place leaves its root folder as a row of its own (D-FIX5-5, found by QC on a run) | fe | INT part 1 | vr-ide/src/commands/explorer.rs, explorer_ssh.rs (comment), explorer tests | BASE, COST | sonnet/medium (one module) | done | 0 | 1 |
 | INT | Apply the three patches on the main tree, snapshots once, one build + test gate | fe | CP, SC, UI, SAVE, FLAKE, HOST, KEY, ROW | snapshots, i18n | COST | sonnet | done | 0 | 0 |
 | QC | Walk AC-1..AC-8 on the gate binary | — | INT | — | — | sonnet | done | 0 | 0 |
+| CI1 | CI red on a951943f: two real-sshd tests still expect the ssh-keygen -R command with a custom known_hosts file (D-FIX5-15); CI stops at the first red binary | be | KEY | crates/vr-ide/tests/ssh_e2e.rs, .github/workflows/test.yml, a docker test runner in qa-artifacts/FIX5-ci1 | BASE, COST | sonnet/medium (tests and one CI flag) | done | 0 | 1 |
 
 ## Notes
 - 23:34 phase0: paths ✓ · profile ✓ · playwright n-a (TUI) · env-drift n-a · upstream ✓ 0/0, CI green · guard coverage: remote_guard is in ci (tests) and the Guard map ✓ · commit identity ✓ mvanvu · build mode ✓ batch · plugin ✓ 1.0.101 · caps dev 4, ver 5 (8 threads, 11 GB available)
@@ -137,3 +138,19 @@
 - 04:06 QC walk on e14b85d0: QC_PASS, 0 defects; gate 30 sends it back for D-FIX5-3 headers and the failed-copy notice (listed, not driven). Not tested on a run, by tests only: 'connection edited · Connect' and the missing-secret text (need a keyring), IPv6 and HostKeyAlias commands, a real sshd (CI)
 - 04:10 QC_PASS, 0 defects, the two open flows driven (Changes headers, failed-copy notice). Left to tests and CI, named in the report: "connection edited · Connect" and the missing-secret text (keyring), IPv6 and HostKeyAlias key commands, a real sshd. All rows done.
 - 04:10 master ff to team/fix5-int 5aedb836, team files committed, push (D-FIX5-2), then CI
+- 04:11 pushed master edc4a0e0..a951943f (27 commits); CI started
+- resume: (04:11, context hand-off, leader ~305k, no agent runs; replaces every older resume note) presence: away stays, ask nothing. Every row is done; the tree holds only this board edit, uncommitted.
+  (1) Wait for the CI run of a951943f on master (about 17 min; gh run list --branch master --limit 1, then gh run watch <id> --exit-status in the background). Red: read the log, fix at the root (USER-24, USER-27), rerun ci (tests) under a CI-like env before the next push. CI is the first run of the 8 sshd and 11 bash tests on this code, and closes BASE-42 of SAVE.
+  (2) Green: remove the worktrees .worktrees/fix5-ag, -cp, -int, -save, -sc, -ui and the branches team/fix5-* (git worktree remove; git branch -d; all merged), rule-checks.sh end-clean /home/rainy/DEV/vr-ide --fix. A refused removal is named in the report, not retried another way.
+  (3) Commit this board file by name and push it. No install into ~/.cargo/bin (D-FIX5-2).
+  (4) Report in Vietnamese, opens with 🏁, "Decided while you were away" first: D-FIX5-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17 as confirm-on-return (14 withdrawn). Then what was built (AC-1 to AC-8, the answer to AC-8: one connection per saved connection, closing a tab ends its shell), numbers (4086 passed, 19 env-red here; QC 0 defects), known limits (discarded tab's lost save is still sent; text tabs not compared after a whole new connection; F2, F3), not tested on a run ("connection edited · Connect", missing-secret text, IPv6 and HostKeyAlias key commands), rules failed twice (BASE-32: SC, SAVE), leftover *.copy files, real total time (23:34 start) against the first ETA ~01:00, cost (COST-40). Held question: which program was on screen if copying from an idle shell still fails.
+- eta: ~04:35
+- 04:11 phase0 (resumed after the context hand-off): upstream ✓ 0/0 · plugin ✓ checked · stack n-a (TUI) · disk 56G · CI run 51170850005 of a951943f in progress, watched in the background; no agent runs
+- 04:28 CI run 51170850005 red: lint ✓, remote-guard ✓, tests ✗ = ssh_e2e 13 passed, 2 failed (ssh_e2e.rs:1798 and :2067, empty hint). Cause: the test sshd uses UserKnownHostsFile, where D-FIX5-15 shows no command. cargo stopped there, so the binaries after ssh_e2e (the 11 bash tests too) have not run on this code yet.
+- 04:28 spawn CI1 (sonnet/medium), worktree fix5-int on a951943f; it runs the 19 env-red tests in a container with sshd before the push (USER-24). dev 1/3, ver 0/4, disk 56G
+- eta: ~05:20 (was ~04:35): CI is red, one fix round and one more CI run
+- 04:55 DONE gate CI1: ✓ (sonnet ~144k; the product is right, two stale assertions; red as in CI, then 56 binaries 1254/0 in a container with sshd, ssh_e2e 16/16 five times, fmt and clippy green) → committed c5bc62e5 on team/fix5-int → qc Verify (sonnet/medium, single verifier). dev 0/3, ver 1/4
+- 04:59 verdict gate CI1: ✓ QC_PASS (2/2 read, 1 minor) → QP 1/2, same developer: a stray VR_E2E_OWN_HOME would let the test overwrite the real known_hosts. Its process misses (scratchpad files, removed) go to the ledger. dev 1/3, ver 0/4
+- 05:02 DONE gate CI1 QP1: ✓ (sentinel overwritten by the old code, untouched by the new one; ssh_e2e 16/16, clippy and fmt green) → committed 477e749e → re-check on the diff by its qc
+- 05:02 verdict gate CI1 QP1: ✓ QC_PASS (1/1 read, 0 findings) → done; master ff to 477e749e, team files committed, push (D-FIX5-2), CI again
+- eta: ~05:35
