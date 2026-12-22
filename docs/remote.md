@@ -59,7 +59,8 @@ A problem shows as a line under the row, such as `password rejected · Edit · R
 - A dropped connection asks once: **Reconnect** or **Not now**. Reconnect tries 3 times. Not now
   keeps your tabs and unsaved text; the row shows `offline · Retry`. Click **Retry** to reconnect.
   If you edited the connection meanwhile, Reconnect still goes to the old server. **Retry** uses
-  the edit.
+  the edit. If the old server can no longer be signed in to, Reconnect stops and the row shows
+  `connection edited · Connect`: **Connect** uses the edit.
 - Open tabs show a lost banner. Press `enter` in a tab to restart its shell.
 - Prompts vr-ide cannot answer (one-time codes, jump-host passwords) are refused. Use a key or
   agent for the jump host.

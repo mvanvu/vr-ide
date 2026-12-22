@@ -1373,6 +1373,12 @@ fn asks_reconnect(app: &App) -> Option<PlaceId> {
 }
 
 impl World {
+    /// The place is up again and its reconnect ended: the notice comes after the lost saves were
+    /// sent again, while the link and `lost_saves` already look right before that.
+    fn reconnected(&self, place: PlaceId) -> bool {
+        self.place() == Some(place) && self.notices().iter().any(|n| n.contains("reconnected to"))
+    }
+
     /// Opens `a.txt` of the place and saves it with `held ` in front while the server's answers
     /// are held: all of it went out, its answer never comes, and the file holds the old text.
     /// Then `unsaved ` is typed.
@@ -1447,8 +1453,9 @@ fn a_drop_asks_once_and_not_now_leaves_everything_for_retry() {
     w.menu(SshAction::Retry);
     w.until("connected again", |w| {
         assert_eq!(asks_reconnect(&w.app), None, "Retry is the consent");
-        w.place() == Some(place) && fs.lost_saves() == 0
+        w.reconnected(place)
     });
+    assert_eq!(fs.lost_saves(), 0);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "held a\n");
     assert_eq!(w.app.docs[0].buffer.text().to_string(), text);
     crate::commands::file::save_doc(&mut w.app, 0);
@@ -1502,8 +1509,9 @@ fn reconnect_on_an_edited_connection_goes_back_to_the_server_that_dropped() {
         w.choose(0);
         w.until("connected again", |w| {
             assert_eq!(w.app.docs.len(), 1, "{change}: the tab stays");
-            w.place() == Some(place) && fs.lost_saves() == 0
+            w.reconnected(place)
         });
+        assert_eq!(fs.lost_saves(), 0);
         assert_eq!(w.app.places.ssh(place).unwrap().target, target, "{change}");
         assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{change}");
         assert_eq!(w.rig.restarts.load(Ordering::SeqCst), 1, "{change}");
@@ -1511,6 +1519,99 @@ fn reconnect_on_an_edited_connection_goes_back_to_the_server_that_dropped() {
         assert_eq!(w.app.docs[0].buffer.text().to_string(), text, "{change}");
         assert!(w.app.docs[0].is_modified(), "{change}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "held a\n");
+    }
+}
+
+/// AC-5: a Reconnect that has no secret left because the saved connection was edited says so in
+/// the row and in Details, never that the server asked for a code; its Connect uses the edit.
+/// Without an edit the same stop still names the server's prompt.
+#[test]
+fn a_reconnect_stopped_by_an_edit_says_so_and_offers_connect() {
+    for change in ["host", "sign-in", "none"] {
+        let mut w = World::signing_in(AuthChoice::Password);
+        w.keep_secret(SecretKind::Password, b"old");
+        w.connect_held();
+        w.rig.ask(PromptClass::Password, "connect");
+        w.until("the connect's secret", |w| w.rig.has("secret:connect"));
+        w.rig.hold.store(false, Ordering::SeqCst);
+        w.until("connected", |w| w.place().is_some());
+        w.pass();
+        w.rig.hold.store(true, Ordering::SeqCst);
+        w.drop_link();
+        w.until("the question", |w| asks_reconnect(&w.app).is_some());
+
+        // Another window saves the edit: this one reads it from the store.
+        let (host, auth) = match change {
+            "host" => ("moved.example", AuthChoice::Password),
+            "sign-in" => ("host.example", AuthChoice::Default),
+            _ => ("host.example", AuthChoice::Password),
+        };
+        let draft = Draft {
+            name: "web-prod".into(),
+            host: host.into(),
+            port: "22".into(),
+            user: "user".into(),
+            auth,
+            start_folder: w.folder.to_string_lossy().into_owned(),
+            ..Draft::default()
+        };
+        (Store::new(&w.state))
+            .save(Some(w.id), &draft, Path::new("/home/user"))
+            .unwrap();
+        w.until("the edit", |w| {
+            let e = w.entry();
+            e.host == host && (e.auth == AuthKind::Password) == (auth == AuthChoice::Password)
+        });
+        if change == "host" {
+            w.keep_secret(SecretKind::Password, b"new");
+        } else {
+            w.keyring.delete(&w.id, SecretKind::Password).unwrap();
+        }
+        w.choose(0);
+        w.until("the restart's master registered", |w| {
+            w.rig.attempts.lock().unwrap().len() == 2
+        });
+        w.rig.ask(PromptClass::Password, "auto");
+        w.until("the refusal", |w| w.rig.has("refuse:auto"));
+        w.rig.end_next(Err(MasterExit::AuthFailed));
+        w.until("the stop", |w| w.fail().is_some_and(|f| f != Fail::Offline));
+        let line = w.status_line();
+        w.menu(SshAction::Details);
+        let (_, body, _, _) = w.confirm();
+        if change == "none" {
+            assert!(line.contains("server asked for input"), "{line}");
+            assert!(body.contains("asked for a one-time code"), "{body}");
+            continue;
+        }
+        assert_eq!(line.trim(), "connection editedConnect", "{change}");
+        assert!(body.contains("was edited after it connected"), "{body}");
+        assert!(
+            body.contains("Choose Connect to use the new details"),
+            "{body}"
+        );
+        assert!(!body.contains("moved.example"), "never contacted: {body}");
+        assert!(!body.contains("one-time code"), "{body}");
+        let plan = w.plan();
+        assert_eq!(
+            (plan.click, plan.enter, plan.first, plan.details),
+            (
+                Some(SshAction::Connect),
+                SshAction::Connect,
+                SshAction::Connect,
+                true
+            )
+        );
+        assert_eq!(w.tabs().len(), 1, "{change}: the tab stays");
+        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 1, "{change}");
+
+        w.choose(0);
+        w.rig.hold.store(false, Ordering::SeqCst);
+        w.menu(SshAction::Connect);
+        w.until("connected with the edit", |w| w.place().is_some());
+        assert_eq!(w.rig.plans.load(Ordering::SeqCst), 2, "{change}");
+        let place = w.place().unwrap();
+        let target = &w.app.places.ssh(place).unwrap().target;
+        assert_eq!(target.contains("moved.example"), change == "host");
     }
 }
 

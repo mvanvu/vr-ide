@@ -3928,6 +3928,7 @@ mod ssh_snapshots {
             ),
             ("host_key_check_failed", failed(Fail::HostKeyCheckFailed)),
             ("host_key_dns_mismatch", failed(Fail::HostKeyDnsMismatch)),
+            ("edited", failed(Fail::Edited)),
         ];
         // Four connections per screen keep the 80x24 panel readable.
         for chunk in states.chunks(4) {

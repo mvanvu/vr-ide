@@ -394,7 +394,13 @@ fn follow_links(app: &mut App) {
         ) {
             v.drop_held();
         }
-        let (state, stops) = state_of(&v.entry, place, link);
+        let (mut state, stops) = state_of(&v.entry, place, link);
+        if let ConnState::Failed { fail, .. } = &mut state
+            && *fail == (Fail::NeedsInput { jump: false })
+            && (v.live.as_ref()).is_some_and(|l| !registry::same_link(&l.entry, &v.entry))
+        {
+            *fail = Fail::Edited;
+        }
         if stops {
             v.automation_stopped = true;
         }

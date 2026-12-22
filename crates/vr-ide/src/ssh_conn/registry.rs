@@ -1392,7 +1392,7 @@ pub fn retry(app: &mut App, id: ConnId) {
 }
 
 /// Two entries reach the same server the same way: target (user, host, port) and sign-in.
-fn same_link(a: &SavedConnection, b: &SavedConnection) -> bool {
+pub(super) fn same_link(a: &SavedConnection, b: &SavedConnection) -> bool {
     let target = |e: &SavedConnection| super::store::target(e).map(|t| t.as_str().to_string());
     target(a) == target(b) && a.auth == b.auth
 }

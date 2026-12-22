@@ -763,6 +763,7 @@ fn every_failure_has_a_fixed_text() {
         Fail::SshTooOld { version: None },
         Fail::OtherWindow,
         Fail::NeedsInput { jump: false },
+        Fail::Edited,
         Fail::Unreachable,
         Fail::NoKeyring,
         Fail::ServerNotSupported { detail: None },

@@ -266,6 +266,9 @@ pub enum Fail {
     NeedsInput {
         jump: bool,
     },
+    /// A reconnect has no secret left because the saved entry was edited since the connect; the
+    /// server the edit names was not asked.
+    Edited,
     Unreachable,
     NoKeyring,
     /// `detail`: vr-ide's own text of the error (one sanitized line, at most 512 bytes), the

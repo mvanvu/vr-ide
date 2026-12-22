@@ -518,6 +518,7 @@ fn own_detail(fail: &Fail, details: Option<&str>) -> Option<String> {
         | Fail::InvalidEntry
         | Fail::SshTooOld { .. }
         | Fail::NeedsInput { .. }
+        | Fail::Edited
         | Fail::Unreachable
         | Fail::NoKeyring => None,
     }?;
@@ -638,6 +639,7 @@ fn state_changed(app: &mut App, id: ConnId) {
         | Fail::SshTooOld { .. }
         | Fail::OtherWindow
         | Fail::NeedsInput { .. }
+        | Fail::Edited
         | Fail::Unreachable
         | Fail::NoKeyring
         | Fail::ServerNotSupported { .. }

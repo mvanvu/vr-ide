@@ -594,6 +594,7 @@ pub fn show_details_with(
                     "ssh_conn.input_body",
                     &[("host", &host), ("target", &target(conn))],
                 ),
+                Fail::Edited => app.t("ssh_conn.edited_body").to_string(),
                 Fail::Offline => app.tf("ssh_conn.b_offline", &h),
                 Fail::Unreachable => app.tf("ssh_conn.b_unreachable", &h),
                 Fail::Rejected(Rejected::Password) => app.tf("ssh_conn.b_password", &h),

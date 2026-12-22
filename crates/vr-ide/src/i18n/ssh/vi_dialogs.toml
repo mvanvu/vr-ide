@@ -23,6 +23,7 @@ old_body = "vr-ide cần OpenSSH 8.4 trở lên cho các kết nối đã lưu; 
 old_unknown = "một bản OpenSSH cũ hơn"
 input_body = "{host} hỏi mã dùng một lần hoặc thông tin khác mà vr-ide không trả lời. Hãy đăng nhập một lần từ cửa sổ dòng lệnh (ssh {target}) để xem nó hỏi gì; kết nối đã lưu hỗ trợ đăng nhập bằng mật khẩu, tệp khóa và agent."
 jump_body = "Một máy trung gian đặt trong ~/.ssh/config đã hỏi thông tin (mật khẩu, xác nhận khóa của máy hoặc thông tin khác). vr-ide chỉ trả lời câu hỏi của chính máy chủ đã lưu: hãy đăng nhập một lần từ cửa sổ dòng lệnh để tin khóa của máy trung gian, và dùng khóa hoặc agent cho nó."
+edited_body = "Kết nối đã lưu này đã được sửa sau khi kết nối, và vr-ide không còn đăng nhập được bằng thông tin cũ. Chọn Kết nối để dùng thông tin mới. Nếu máy chủ, người dùng hoặc cổng đã đổi, các thẻ đang mở của máy chủ cũ sẽ đóng và chữ chưa lưu của chúng được giữ trong thư mục khôi phục."
 close = "Đóng"
 locked_notice = "{name}: kho khóa vẫn bị khóa; không đọc hay lưu ở nơi khác. Hãy mở khóa rồi chọn Thử lại"
 mismatch_notice = "{name}: {secret} đã lưu không còn khớp với kết nối này và đã bị xóa; chọn Sửa để nhập lại"
