@@ -4,7 +4,8 @@
 //! `<base>/vr-ide/media-<random>/` holds `lock` and `video-<n>.<ext>`; the base is the runtime
 //! folder, else the cache folder. The folder belongs to one [`Store`], which keeps an exclusive
 //! lock on `lock` for as long as it lives: [`Store::sweep`] of any vr-ide removes the folders
-//! whose lock is free, the leftovers of a killed run.
+//! whose lock is free, the leftovers of a killed run. A folder with anything in it that no store
+//! makes is left as it is.
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsString};
@@ -12,7 +13,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rustix::fs::{AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
@@ -29,6 +33,8 @@ const PREFIX: &str = "media-";
 const LOCK: &str = "lock";
 /// Folder names tried while sweeps of other vr-ide runs take the new folder.
 const TRIES: usize = 16;
+/// How long leaving vr-ide waits for the copies to go. The folder can be on a disk that hangs.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum CopyError {
@@ -48,13 +54,10 @@ pub enum CopyError {
 pub struct Store {
     bases: Vec<PathBuf>,
     max: u64,
-    state: Mutex<State>,
-}
-
-#[derive(Debug, Default)]
-struct State {
-    folder: Option<Folder>,
-    closed: bool,
+    exit_wait: Duration,
+    /// Not under the lock below: a worker can hold that one for as long as the disk hangs.
+    closed: AtomicBool,
+    folder: Arc<Mutex<Option<Folder>>>,
 }
 
 #[derive(Debug)]
@@ -94,53 +97,75 @@ impl Store {
         Store {
             bases,
             max: MAX_TOTAL,
-            state: Mutex::default(),
+            exit_wait: EXIT_WAIT,
+            closed: AtomicBool::new(false),
+            folder: Arc::default(),
         }
     }
 
     /// The copy of `version` of the server file `at`, made from `bytes` unless it is there.
-    /// The least recently asked for copies make room for it; a player that has one open keeps
-    /// reading it.
+    /// The least recently asked for copies make room for it, also when the disk is full; a player
+    /// that has one open keeps reading it.
     pub fn copy(&self, at: &At, version: &Seen, bytes: &[u8]) -> Result<LocalPath, CopyError> {
-        let ext = video_ext(at).ok_or(CopyError::NotVideo)?;
-        if bytes.len() as u64 > self.max {
+        let name = at.file_name().map(Path::new);
+        let ext = name.and_then(video_ext).ok_or(CopyError::NotVideo)?;
+        let len = bytes.len() as u64;
+        if len > self.max {
             return Err(CopyError::TooLarge);
         }
-        let mut state = self.state();
-        if state.closed {
+        let fill = |f: &mut File| f.write_all(bytes);
+        let mut held = lock(&self.folder);
+        if self.closed.load(Ordering::SeqCst) {
             return Err(CopyError::Closed);
         }
-        if let Some(folder) = &mut state.folder {
+        if let Some(folder) = held.as_mut() {
             if let Some(path) = folder.find(at, version) {
                 return Ok(path);
             }
-            match folder.add(at, version, &ext, bytes, self.max) {
+            match folder.add(at, version, &ext, len, self.max, fill) {
                 // A cleaner took the folder itself: a new one is made below.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => state.folder = None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => *held = None,
                 done => return done.map_err(CopyError::Io),
             }
         }
         let folder = Folder::create(&self.bases).map_err(CopyError::Io)?;
-        state
-            .folder
-            .insert(folder)
-            .add(at, version, &ext, bytes, self.max)
+        held.insert(folder)
+            .add(at, version, &ext, len, self.max, fill)
             .map_err(CopyError::Io)
     }
 
     /// The copy of `version` of `at`, `None` once another copy took its room.
     pub fn get(&self, at: &At, version: &Seen) -> Option<LocalPath> {
-        self.state().folder.as_mut()?.find(at, version)
+        lock(&self.folder).as_mut()?.find(at, version)
     }
 
     /// Deletes every copy and the folder, and closes the store, so a late worker leaves nothing
-    /// behind. For every path that ends the process without a drop.
+    /// behind. For every path that ends the process without a drop. Waits a second at most: what
+    /// a hung disk keeps longer is left to the sweep of the next start.
     pub fn remove_all(&self) {
-        let mut state = self.state();
-        state.closed = true;
-        if let Some(f) = state.folder.take() {
-            remove(&f.parent, f.name.as_str(), &f.dir);
+        if let Some(done) = self.start_removal() {
+            let _ = done.recv_timeout(self.exit_wait);
         }
+    }
+
+    /// Closes the store and empties it on a thread, which reports its end. `None` when that was
+    /// asked for before, or when no thread can start.
+    fn start_removal(&self) -> Option<Receiver<()>> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let folder = self.folder.clone();
+        let (tx, done) = channel();
+        std::thread::Builder::new()
+            .name("vr-media-end".into())
+            .spawn(move || {
+                if let Some(f) = lock(&folder).take() {
+                    remove(&f.parent, f.name.as_str(), &f.dir);
+                }
+                let _ = tx.send(());
+            })
+            .ok()?;
+        Some(done)
     }
 
     /// Deletes the leftovers of killed runs in every base. For a worker, once at the start.
@@ -149,17 +174,17 @@ impl Store {
             let Ok(parent) = own_folder(CWD, base.join(APP_DIR)) else {
                 continue;
             };
-            for name in names(&parent) {
-                if name.as_bytes().starts_with(PREFIX.as_bytes()) {
+            for name in names(&parent).unwrap_or_default() {
+                if is_folder_name(&name) {
                     sweep_one(&parent, &name);
                 }
             }
         }
     }
+}
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn lock(folder: &Mutex<Option<Folder>>) -> MutexGuard<'_, Option<Folder>> {
+    folder.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Store {
@@ -234,21 +259,17 @@ impl Folder {
         at: &At,
         version: &Seen,
         ext: &str,
-        bytes: &[u8],
+        len: u64,
         max: u64,
+        fill: impl Fn(&mut File) -> io::Result<()>,
     ) -> io::Result<LocalPath> {
-        let len = bytes.len() as u64;
-        while self.copies.iter().map(|c| c.len).sum::<u64>() + len > max {
-            let Some(oldest) = self.copies.front() else {
-                break;
-            };
-            match rustix::fs::unlinkat(&self.dir, &oldest.name, AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(e) => return Err(e.into()),
+        while self.copies.iter().map(|c| c.len).sum::<u64>() + len > max && self.drop_oldest()? {}
+        let name = loop {
+            match self.write(ext, &fill) {
+                Err(e) if is_full(&e) && self.drop_oldest()? => {}
+                done => break done?,
             }
-            self.copies.pop_front();
-        }
-        let name = self.write(ext, |f| f.write_all(bytes))?;
+        };
         let path = self.path.join(&name);
         self.copies.push_back(Kept {
             at: at.clone(),
@@ -257,6 +278,19 @@ impl Folder {
             len,
         });
         Ok(path)
+    }
+
+    /// Deletes the copy asked for the longest ago; `false` when there is none.
+    fn drop_oldest(&mut self) -> io::Result<bool> {
+        let Some(oldest) = self.copies.front() else {
+            return Ok(false);
+        };
+        match rustix::fs::unlinkat(&self.dir, &oldest.name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.copies.pop_front();
+        Ok(true)
     }
 
     /// A new private file filled by `fill`; its name. Nothing stays when `fill` fails.
@@ -293,10 +327,16 @@ fn bases(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
         .collect()
 }
 
+fn is_full(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// The extension when it is one of the video list, in lower case: the only part of the
 /// server's name that a copy takes over.
-fn video_ext(at: &At) -> Option<String> {
-    let name = Path::new(at.file_name()?);
+fn video_ext(name: &Path) -> Option<String> {
     if vr_media::kind_of(name) != Some(vr_media::Kind::Video) {
         return None;
     }
@@ -343,40 +383,79 @@ fn own_folder(at: impl AsFd, name: impl rustix::path::Arg) -> Result<OwnedFd, Er
     Ok(dir)
 }
 
+/// Whether a store can have given a folder this name.
+fn is_folder_name(name: &CStr) -> bool {
+    let random = name.to_bytes().strip_prefix(PREFIX.as_bytes());
+    random
+        .is_some_and(|r| r.len() == 16 && r.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Whether a store can have given a copy this name.
+fn is_copy_name(name: &CStr) -> bool {
+    let parts = name.to_str().ok().and_then(|n| {
+        let (number, ext) = n.strip_prefix("video-")?.split_once('.')?;
+        Some((number, ext, video_ext(Path::new(n))?))
+    });
+    parts.is_some_and(|(number, ext, video)| {
+        ext == video && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Whether `dir` holds nothing but what a store makes: the empty lock file and copies.
+fn only_ours(dir: &OwnedFd) -> bool {
+    let ours = |name: &CString| {
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+            FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+                && (is_copy_name(name) || (name.as_bytes() == LOCK.as_bytes() && st.st_size == 0))
+        })
+    };
+    names(dir).is_ok_and(|all| all.iter().all(ours))
+}
+
 fn sweep_one(parent: &OwnedFd, name: &CStr) {
     let Ok(dir) = own_folder(parent, name) else {
         return;
     };
-    // CREATE: a run killed right after making its folder leaves no lock file. A run that is
-    // making its folder meanwhile finds this file or its lock taken and uses another name.
-    let flags =
-        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let Ok(lock) = rustix::fs::openat(&dir, LOCK, flags, Mode::RUSR | Mode::WUSR) else {
-        return;
-    };
-    if hold(&lock).is_ok() {
-        remove(parent, name, &dir);
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::openat(&dir, LOCK, flags, Mode::empty()) {
+        Ok(lock) if hold(&lock).is_ok() && only_ours(&dir) => remove(parent, name, &dir),
+        // A run killed right after making its folder leaves it empty, and only an empty one can
+        // go here. A run that is making it meanwhile misses it and uses another name.
+        Err(Errno::NOENT) => {
+            let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
+        }
+        _ => {}
     }
 }
 
-/// Empties `dir` and deletes it from `parent` under `name`. Links in it are deleted, not
-/// followed; a folder in it (never made here) stays and keeps `dir`.
+/// Deletes the copies in `dir`, the lock file and then `dir` itself, `name` in `parent`. Links
+/// are not followed. Anything with another name stays, and `dir` with it.
 fn remove(parent: &OwnedFd, name: impl rustix::path::Arg, dir: &OwnedFd) {
-    for entry in names(dir) {
-        let _ = rustix::fs::unlinkat(dir, &entry, AtFlags::empty());
+    let Ok(entries) = names(dir) else {
+        return;
+    };
+    let mut left = false;
+    for entry in entries.iter().filter(|n| is_copy_name(n)) {
+        left |= rustix::fs::unlinkat(dir, entry, AtFlags::empty()).is_err();
     }
+    // A sweep takes copies only from a folder with a lock file, so that one goes last.
+    if left {
+        return;
+    }
+    let _ = rustix::fs::unlinkat(dir, LOCK, AtFlags::empty());
     let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
 }
 
-fn names(dir: &OwnedFd) -> Vec<CString> {
-    let Ok(entries) = Dir::read_from(dir) else {
-        return Vec::new();
-    };
-    entries
-        .map_while(Result::ok)
-        .map(|e| e.file_name().to_owned())
-        .filter(|n| !matches!(n.as_bytes(), b"." | b".."))
-        .collect()
+/// Everything in `dir`, or an error: never a part of it.
+fn names(dir: &OwnedFd) -> Result<Vec<CString>, Errno> {
+    let mut all = Vec::new();
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            all.push(entry.file_name().to_owned());
+        }
+    }
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -384,6 +463,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Read;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn server(path: &str) -> At {
@@ -394,8 +474,12 @@ mod tests {
         Seen::remote(vec![n])
     }
 
+    /// Waits for its removal however slow the machine is.
     fn store(base: &Path) -> Store {
-        Store::at(vec![base.to_path_buf()])
+        let mut store = Store::at(vec![base.to_path_buf()]);
+        assert_eq!(store.exit_wait, Duration::from_secs(1));
+        store.exit_wait = Duration::MAX;
+        store
     }
 
     /// What is in `<base>/vr-ide`, sorted.
@@ -514,7 +598,41 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::StorageFull))
         });
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::StorageFull);
-        assert_eq!(names(&folder.dir), [c"lock".to_owned()]);
+        assert_eq!(names(&folder.dir).unwrap(), [c"lock".to_owned()]);
+    }
+
+    #[test]
+    fn a_full_disk_costs_the_oldest_copies_before_the_new_one_fails() {
+        for full in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            let base = tempfile::tempdir().unwrap();
+            let mut folder = Folder::create(&[base.path().to_path_buf()]).unwrap();
+            let mut add = |n: u8, room: &dyn Fn() -> bool| {
+                folder.add(&server("/a.mp4"), &v(n), "mp4", 3, 100, |f| {
+                    f.write_all(b"one")?;
+                    if room() { Ok(()) } else { Err(full.into()) }
+                })
+            };
+            let [first, second, third] = [1, 2, 3].map(|n| add(n, &|| true).unwrap());
+            let new = add(4, &|| !second.as_path().exists()).unwrap();
+            assert!(!first.as_path().exists() && !second.as_path().exists());
+            assert!(third.as_path().exists() && new.as_path().exists());
+
+            // Never enough room: the error comes back once no copy is left.
+            assert_eq!(add(5, &|| false).unwrap_err().kind(), full);
+            assert_eq!(names(&folder.dir).unwrap(), [c"lock".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn another_write_error_costs_no_copy() {
+        let base = tempfile::tempdir().unwrap();
+        let mut folder = Folder::create(&[base.path().to_path_buf()]).unwrap();
+        let at = server("/a.mp4");
+        let old = folder.add(&at, &v(1), "mp4", 3, 100, |f| f.write_all(b"one"));
+        let failed = |_: &mut File| Err(io::ErrorKind::PermissionDenied.into());
+        let r = folder.add(&at, &v(2), "mp4", 3, 100, failed);
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(old.unwrap().as_path().exists());
     }
 
     #[test]
@@ -589,8 +707,15 @@ mod tests {
         sweeper.lock().unwrap();
         assert_eq!(hold(&lock), Err(Errno::WOULDBLOCK));
         remove(&parent, "media-a", &dir);
-        drop(sweeper);
+        // A child that another test forks right now shares the open file until its exec, so
+        // closing it alone does not free the lock.
+        sweeper.unlock().unwrap();
         assert_eq!(hold(&lock), Err(Errno::NOENT));
+        assert_eq!(new_file(&dir, LOCK).unwrap_err(), Errno::NOENT);
+
+        fs::create_dir(base.path().join("media-c")).unwrap();
+        let dir = own_folder(&parent, "media-c").unwrap();
+        sweep_one(&parent, c"media-c");
         assert_eq!(new_file(&dir, LOCK).unwrap_err(), Errno::NOENT);
 
         let _held = make(&parent, "media-b").unwrap();
@@ -607,42 +732,133 @@ mod tests {
         let live = other_ide.copy(&server("/a.mp4"), &v(1), b"live").unwrap();
         let app_dir = runtime.join(APP_DIR);
 
-        let crashed = app_dir.join("media-crashed");
+        let crashed = app_dir.join("media-00000000000000c1");
         fs::create_dir(&crashed).unwrap();
         fs::write(crashed.join(LOCK), "").unwrap();
         fs::write(crashed.join("video-1.mp4"), "left").unwrap();
+        fs::write(crashed.join("video-12.webm"), "left").unwrap();
         let mut player = File::open(crashed.join("video-1.mp4")).unwrap();
+        // Killed before the lock file was made, and after the copies were removed.
+        fs::create_dir(app_dir.join("media-00000000000000c2")).unwrap();
+        let emptied = cache.join(APP_DIR).join("media-fedcba9876543210");
+        fs::create_dir_all(&emptied).unwrap();
+        fs::write(emptied.join(LOCK), "").unwrap();
+
         let outside = base.path().join("outside");
         fs::create_dir(&outside).unwrap();
+        fs::write(outside.join(LOCK), "").unwrap();
         fs::write(outside.join("video-1.mp4"), "mine").unwrap();
-        symlink(outside.join("video-1.mp4"), crashed.join("video-2.mp4")).unwrap();
-        fs::create_dir(app_dir.join("media-nolock")).unwrap();
-        fs::create_dir_all(cache.join(APP_DIR).join("media-old")).unwrap();
-
-        symlink(&outside, app_dir.join("media-link")).unwrap();
-        fs::write(app_dir.join("media-file"), "").unwrap();
-        fs::create_dir(app_dir.join("other")).unwrap();
+        let link = app_dir.join("media-00000000000000d1");
+        let file = app_dir.join("media-00000000000000d2");
+        symlink(&outside, &link).unwrap();
+        fs::write(&file, "").unwrap();
 
         Store::at(bases).sweep();
 
-        let mut kept = vec![
-            live.as_path().parent().unwrap().to_path_buf(),
-            app_dir.join("media-file"),
-            app_dir.join("media-link"),
-            app_dir.join("other"),
-        ];
+        let mut kept = vec![live.as_path().parent().unwrap().to_path_buf(), link, file];
         kept.sort();
         assert_eq!(folders(&runtime), kept);
         assert_eq!(folders(&cache), Vec::<PathBuf>::new());
         assert_eq!(fs::read(&live).unwrap(), b"live");
-        assert_eq!(
-            fs::read_to_string(outside.join("video-1.mp4")).unwrap(),
-            "mine"
-        );
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(fs::read(outside.join("video-1.mp4")).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
         let mut read = String::new();
         player.read_to_string(&mut read).unwrap();
         assert_eq!(read, "left");
+    }
+
+    /// The path, change time and content (a link: its target) of everything under `dir`.
+    fn tree(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let content = if meta.is_dir() {
+                all.extend(tree(&path));
+                Vec::new()
+            } else if meta.is_symlink() {
+                fs::read_link(&path).unwrap().into_os_string().into_vec()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            all.push((path, meta.modified().unwrap(), content));
+        }
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_sweep_leaves_a_folder_that_no_store_made_as_it_is() {
+        let base = tempfile::tempdir().unwrap();
+        let app_dir = base.path().join(APP_DIR);
+        // Each entry with its content; `/` at the end: a folder, `@`: a link to the content.
+        let folders: [(&str, &[(&str, &str)]); 18] = [
+            ("media-backup", &[("notes.txt", "mine")]),
+            ("media-backup2", &[(LOCK, ""), ("video-1.mp4", "mine")]),
+            ("media-", &[]),
+            ("media-0123456789abcde", &[]),
+            ("media-0123456789abcdef0", &[]),
+            ("media-0123456789ABCDEF", &[]),
+            ("media-0123456789abcdeg", &[]),
+            ("other", &[(LOCK, "")]),
+            (
+                "media-0123456789abcdef",
+                &[(LOCK, ""), ("video-1.mp4", "a"), ("notes.txt", "mine")],
+            ),
+            ("media-0000000000000001", &[("video-1.mp4", "no lock")]),
+            ("media-0000000000000002", &[(LOCK, "4711\n")]),
+            (
+                "media-0000000000000003",
+                &[(LOCK, ""), ("video-1.mp4/", "")],
+            ),
+            (
+                "media-0000000000000004",
+                &[(LOCK, ""), ("video-1.mp4@", "/etc/hostname")],
+            ),
+            ("media-0000000000000005", &[("lock@", "video-1.mp4")]),
+            ("media-0000000000000006", &[(LOCK, ""), ("video-.mp4", "a")]),
+            (
+                "media-0000000000000007",
+                &[(LOCK, ""), ("video-1x.mp4", "a")],
+            ),
+            (
+                "media-0000000000000008",
+                &[(LOCK, ""), ("video-1.MP4", "a")],
+            ),
+            (
+                "media-0000000000000009",
+                &[(LOCK, ""), ("video-1.part.mp4", "a"), ("video-2.sh", "a")],
+            ),
+        ];
+        for (folder, entries) in folders {
+            let dir = app_dir.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            for (name, content) in entries {
+                if let Some(name) = name.strip_suffix('/') {
+                    fs::create_dir(dir.join(name)).unwrap();
+                } else if let Some(name) = name.strip_suffix('@') {
+                    symlink(content, dir.join(name)).unwrap();
+                } else {
+                    fs::write(dir.join(name), content).unwrap();
+                }
+            }
+        }
+        let before = tree(&app_dir);
+        store(base.path()).sweep();
+        assert_eq!(tree(&app_dir), before);
+    }
+
+    #[test]
+    fn a_foreign_file_in_the_stores_own_folder_stays() {
+        let base = tempfile::tempdir().unwrap();
+        let store = store(base.path());
+        let copy = store.copy(&server("/a.mp4"), &v(1), b"one").unwrap();
+        let folder = copy.as_path().parent().unwrap();
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
+        store.remove_all();
+        let dir = own_folder(CWD, folder).unwrap();
+        assert_eq!(names(&dir).unwrap(), [c"notes.txt".to_owned()]);
+        assert_eq!(fs::read(folder.join("notes.txt")).unwrap(), b"mine");
     }
 
     #[test]
@@ -662,6 +878,43 @@ mod tests {
             store.remove_all();
             assert_eq!(folders(base.path()), Vec::<PathBuf>::new());
         }
+    }
+
+    /// The held lock is a worker whose write never returns: a wait without a limit hangs here.
+    #[test]
+    fn leaving_does_not_wait_for_a_disk_that_hangs() {
+        let base = tempfile::tempdir().unwrap();
+        let mut store = store(base.path());
+        store.exit_wait = Duration::from_millis(1);
+        let copy = store.copy(&server("/a.mp4"), &v(1), b"one").unwrap();
+        let folder = store.folder.clone();
+        let hung = lock(&folder);
+        store.remove_all();
+        assert!(copy.as_path().exists());
+        // The first call had the whole wait: neither a second one nor the drop adds to it.
+        store.exit_wait = Duration::MAX;
+        store.remove_all();
+        drop(store);
+        drop(hung);
+    }
+
+    #[test]
+    fn a_removal_that_had_to_wait_still_takes_a_late_copy() {
+        let base = tempfile::tempdir().unwrap();
+        let store = store(base.path());
+        store.copy(&server("/a.mp4"), &v(1), b"one").unwrap();
+        let mut writing = lock(&store.folder);
+        let done = store.start_removal().unwrap();
+        let folder = writing.as_mut().unwrap();
+        let late = folder.add(&server("/b.mp4"), &v(1), "mp4", 3, 100, |f| {
+            f.write_all(b"two")
+        });
+        assert!(late.unwrap().as_path().exists());
+        drop(writing);
+        done.recv().unwrap();
+        assert_eq!(folders(base.path()), Vec::<PathBuf>::new());
+        let r = store.copy(&server("/a.mp4"), &v(1), b"one");
+        assert!(matches!(r, Err(CopyError::Closed)), "{r:?}");
     }
 
     #[test]

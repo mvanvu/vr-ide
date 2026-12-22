@@ -450,6 +450,19 @@ fn the_opener_runs_apart_from_the_window() {
     );
 }
 
+/// The stack is larger than any address space, so the thread cannot start. The program does not
+/// exist: "not found" would tell that its start was tried first.
+#[test]
+fn no_opener_starts_without_a_thread_to_reap_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("gone");
+    let refused = std::thread::Builder::new().stack_size(1 << 62);
+    let e = links::spawn_opener_on(refused, &gone, OsStr::new("x")).unwrap_err();
+    assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    let e = links::spawn_opener(&gone, OsStr::new("x")).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+}
+
 #[test]
 fn the_opener_is_looked_up_in_absolute_path_folders_only() {
     let dir = tempfile::tempdir().unwrap();

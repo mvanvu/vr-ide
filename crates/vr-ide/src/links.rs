@@ -771,14 +771,25 @@ pub type Opener = std::thread::JoinHandle<Option<std::process::ExitStatus>>;
 /// Starts `program target` ([`opener_command`]) in `/`, with no terminal input or output, in a
 /// process group of its own, and reaps it on a thread of its own so the UI never waits for it.
 pub(crate) fn spawn_opener(program: &Path, target: &OsStr) -> std::io::Result<Opener> {
+    let waiter = std::thread::Builder::new().name("vr-link-open".into());
+    spawn_opener_on(waiter, program, target)
+}
+
+/// The thread starts before the opener: at the thread limit nothing runs and an error comes
+/// back, instead of an opener that nobody reaps.
+pub(crate) fn spawn_opener_on(
+    waiter: std::thread::Builder,
+    program: &Path,
+    target: &OsStr,
+) -> std::io::Result<Opener> {
+    let (tx, rx) = std::sync::mpsc::channel::<std::process::Child>();
+    let waiter = waiter.spawn(move || rx.recv().ok()?.wait().ok())?;
     let mut cmd = opener_command(program, target);
     cmd.current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = cmd.spawn()?;
-    std::thread::Builder::new()
-        .name("vr-link-open".into())
-        .spawn(move || child.wait().ok())
+    let _ = tx.send(cmd.spawn()?);
+    Ok(waiter)
 }
