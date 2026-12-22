@@ -39,9 +39,13 @@ pub(super) fn jpeg_picture(bytes: &[u8]) -> Vec<u8> {
         if byte != 0xff {
             continue;
         }
-        // The decoder accepts both as filling before the marker's own byte.
+        // Zeros may fill the gap as well, but only a last 0xff makes the decoder take what follows
+        // as a marker.
         while matches!(bytes.get(at), Some(0 | 0xff)) {
             at += 1;
+        }
+        if bytes[at - 1] != 0xff {
+            continue;
         }
         let Some((&marker, body)) = bytes.get(at..).and_then(<[u8]>::split_first) else {
             break;
@@ -172,11 +176,18 @@ pub(super) fn check_webp(bytes: &[u8]) -> Result<(), MediaError> {
         let Some(frame) = chunk(bytes, at).filter(|c| c.name == *b"ANMF") else {
             break;
         };
-        // The picture stands after 16 bytes of frame header, or after one chunk of alpha.
+        // The picture stands after 16 bytes of frame header.
         if let Some(first) = chunk(frame.data, 16) {
             first.check()?;
-            if let Some(second) = chunk(frame.data, 16 + first.padded()) {
-                second.check()?;
+            let next = 16 + first.padded();
+            // The chunk after alpha is decoded as lossy whatever its name, but only when its header
+            // lies inside the frame.
+            if first.name == *b"ALPH"
+                && next + 8 <= frame.size
+                && let Some(second) = chunk(frame.data, next)
+            {
+                let name = *b"VP8 ";
+                Chunk { name, ..second }.check()?;
             }
         }
         frame_at = Some(at + 8 + frame.size);

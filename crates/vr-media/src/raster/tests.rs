@@ -176,6 +176,15 @@ fn huge_lossy() -> (&'static [u8; 4], Vec<u8>) {
     (b"VP8 ", data)
 }
 
+/// A lossy picture of 2 x 2 red pixels.
+#[rustfmt::skip]
+const RED_LOSSY: [u8; 48] = [
+    0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00,
+    0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03, 0xb0, 0x00,
+    0xfe, 0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff,
+    0x20, 0x3f, 0xe4, 0x07, 0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
+];
+
 /// A lossless picture of 1 x 1, cut after its size.
 fn small_lossless() -> (&'static [u8; 4], Vec<u8>) {
     (b"VP8L", vec![0x2f, 0, 0, 0, 0, 0])
@@ -341,6 +350,12 @@ fn other_content_is_unsupported() {
 
 #[test]
 fn a_header_that_claims_too_much_is_refused_before_any_large_allocation() {
+    let after_alpha = |name: &'static [u8; 4]| {
+        animated(&[anmf(&[(b"ALPH", vec![0; 3]), (name, huge_lossy().1)])])
+    };
+    // The frame's own size, one less: it now ends before the last byte of the picture's size.
+    let mut short_frame = after_alpha(b"JUNK");
+    short_frame[48] -= 1;
     let cases = [
         ("png side", png_header(32_768, 1, 8)),
         ("png square", png_header(65_535, 65_535, 8)),
@@ -372,10 +387,10 @@ fn a_header_that_claims_too_much_is_refused_before_any_large_allocation() {
             riff(&[vp8x(0, 1, 1), (b"VP8L", vec![0x2f, 0xff, 0xff, 0xff, 0x0f])]),
         ),
         ("webp frame", animated(&[anmf(&[huge_lossy()])])),
-        (
-            "webp frame after alpha",
-            animated(&[anmf(&[(b"ALPH", vec![0; 3]), huge_lossy()])]),
-        ),
+        ("webp frame after alpha", after_alpha(b"VP8 ")),
+        ("webp unknown name after alpha", after_alpha(b"JUNK")),
+        ("webp lossless name after alpha", after_alpha(b"VP8L")),
+        ("webp short frame with alpha", short_frame),
         (
             "webp second frame",
             animated(&[anmf(&[small_lossless()]), anmf(&[huge_lossy()])]),
@@ -534,9 +549,9 @@ fn jpeg_orientation_is_applied() {
         &jpeg[..2],
         &jpeg_segment(0xe1, &xmp),
         &jpeg_segment(0xe2, b"ICC_PROFILE\0\x01\x01"),
-        b"stray",
+        b"stray\xff\0ABC",
         &jpeg_segment(0xe1, &xmp),
-        &[0xff, 0xff],
+        &[0xff, 0, 0xff],
         &exif,
         &jpeg_segment(0xfe, b"a comment"),
         &jpeg[2..],
@@ -587,6 +602,32 @@ fn webp_frames_are_composed() {
         image.frames[1].rgba.to_vec(),
         [RED, RED, BLUE, BLUE].concat()
     );
+}
+
+#[test]
+fn webp_frames_with_alpha_play_until_one_without_a_picture() {
+    let frame = |chunks: &[(&[u8; 4], Vec<u8>)]| {
+        let (name, mut data) = anmf(chunks);
+        // 2 x 2 pixels, each one less.
+        (data[6], data[9]) = (1, 1);
+        (name, data)
+    };
+    let red = frame(&[
+        (b"ALPH", vec![0, 255, 255, 255, 255]),
+        (b"VP8 ", RED_LOSSY.to_vec()),
+    ]);
+    let only_alpha = frame(&[(b"ALPH", vec![0; 8])]);
+    let last = anmf(&[small_lossless()]);
+    for (frames, shown) in [
+        (vec![red.clone(), red.clone()], 2),
+        (vec![red, only_alpha, last], 1),
+    ] {
+        let mut chunks = vec![vp8x(0x12, 2, 2), (b"ANIM", vec![0; 6])];
+        chunks.extend(frames);
+        let image = decode_image(&riff(&chunks)).unwrap();
+        assert_eq!((image.frames.len(), image.truncated), (shown, false));
+        assert!(image.frames.iter().all(|f| close(pixel(f, 1, 1), RED)));
+    }
 }
 
 #[test]
