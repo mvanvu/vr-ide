@@ -347,7 +347,23 @@ struct Window {
 }
 
 impl Window {
+    /// Calls have a deadline short enough for a cut save to time out soon, long enough for a
+    /// loaded machine.
     fn new() -> Window {
+        Window::with_deadline(Duration::from_secs(2))
+    }
+
+    /// A window for [`lose`](Self::lose). A save that is to land gets all the time it needs: the
+    /// kill ends the wait for its answer, not the deadline.
+    fn to_lose(landed: bool) -> Window {
+        if landed {
+            Window::with_deadline(T)
+        } else {
+            Window::new()
+        }
+    }
+
+    fn with_deadline(base: Duration) -> Window {
         let tmp = tempfile::tempdir().unwrap();
         let server = tmp.path().join("server");
         let w = tmp.path().join("w");
@@ -357,8 +373,7 @@ impl Window {
             fs::write(w.join(n), b).unwrap();
         }
         let (remote, handle) = testkit::remote(&server);
-        // Short enough for a cut save to time out soon, long enough for a loaded machine.
-        let place = RemoteFs::with_deadline(remote.clone(), Duration::from_secs(2));
+        let place = RemoteFs::with_deadline(remote.clone(), base);
         let root = place.open_root(&w).unwrap();
         Window {
             tmp,
@@ -530,14 +545,19 @@ impl Window {
     /// Saves `doc` so that its answer is lost with the link, which is gone after. `landed`: the
     /// helper wrote the file before.
     fn lose(&self, doc: &mut Document, landed: bool) {
+        let file = doc.path.clone().unwrap();
+        self.lose_how(doc, &file, SaveHow::Checked, landed);
+    }
+
+    /// [`lose`](Self::lose) of a save written to `file` as `how` says.
+    fn lose_how(&self, doc: &mut Document, file: &Path, how: SaveHow<'_>, landed: bool) {
         if landed {
             let want = doc.buffer.text().to_string();
-            let file = doc.path.clone().unwrap();
             self.handle.cut_answers();
             thread::scope(|s| {
-                let saver = s.spawn(|| self.place.save_doc(doc, SaveHow::Checked));
+                let saver = s.spawn(|| self.place.save_doc(doc, how));
                 let end = Instant::now() + T;
-                while fs::read_to_string(&file).unwrap() != want {
+                while fs::read_to_string(file).unwrap() != want {
                     assert!(Instant::now() < end, "the save did not land in time");
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -547,7 +567,7 @@ impl Window {
             });
         } else {
             self.handle.cut();
-            let r = self.place.save_doc(doc, SaveHow::Checked);
+            let r = self.place.save_doc(doc, how);
             assert!(
                 matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
                 "{r:?}"
@@ -592,6 +612,17 @@ fn told_changed(got: &[RemoteEvent]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The files told to have the user's own lost save, each with the sha256 told.
+fn told_resent(got: &[RemoteEvent]) -> Vec<(PathBuf, [u8; 32])> {
+    got.iter()
+        .filter_map(|e| match e {
+            RemoteEvent::SavesResent(s) => Some(s.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 /// Loses a save of `a.txt` ("one\ntwo\n") in a drop, does `meanwhile` to the server's files,
 /// reconnects, and runs `then` while the look at `b.txt` still holds back the resend. The
 /// events up to the end of the reconnect.
@@ -600,7 +631,7 @@ fn in_the_window(
     meanwhile: impl FnOnce(&Window),
     then: impl FnOnce(&Window, &mut Document),
 ) -> (Window, Vec<RemoteEvent>) {
-    let w = Window::new();
+    let w = Window::to_lose(landed);
     let (events, _log, sup) = w.supervise();
     let mut doc = w.open("a.txt");
     let _b = w.open("b.txt");
@@ -802,7 +833,7 @@ fn reconnect_a_lost_save_never_lands_over_a_newer_one() {
 #[test]
 fn reconnect_a_second_drop_during_the_resend_loses_nothing() {
     for landed in [true, false] {
-        let w = Window::new();
+        let w = Window::to_lose(landed);
         let (events, log, sup) = w.supervise();
         let mut doc = w.open("a.txt");
         type_at_end(&mut doc, "two\n");
@@ -849,6 +880,107 @@ fn reconnect_a_save_during_the_look_at_the_known_files_is_no_foreign_change() {
     assert_eq!(w.text("c.txt"), "sea\nshell\n");
     sup.stop();
 }
+
+#[test]
+fn reconnect_a_lost_save_sent_again_is_told_with_its_text() {
+    for landed in [true, false] {
+        let (w, got) = in_the_window(landed, |_| {}, |_, _| {});
+        let sha256: [u8; 32] = Sha256::digest(b"one\ntwo\n").into();
+        assert_eq!(told_resent(&got), [(w.at("a.txt"), sha256)], "{landed}");
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+    }
+}
+
+/// The text was undone: it is the last saved one, but the server has the lost save's.
+#[test]
+fn reconnect_a_check_of_an_undone_text_before_the_resend_tells_the_landed_save() {
+    let (w, got) = in_the_window(
+        true,
+        |_| {},
+        |w, doc| {
+            doc.buffer.undo();
+            assert!(!doc.is_modified());
+            assert_eq!(w.place.check_doc(doc), DiskState::ChangedOnDisk);
+        },
+    );
+    assert_eq!(told_changed(&got), Vec::<PathBuf>::new());
+    assert_eq!(w.text("a.txt"), "one\ntwo\n");
+}
+
+#[test]
+fn reconnect_opening_the_file_before_the_resend_lets_the_lost_save_finish() {
+    for landed in [true, false] {
+        let (w, got) = in_the_window(
+            landed,
+            |_| {},
+            |w, _| {
+                let mut again = w.open("a.txt");
+                assert_eq!(again.buffer.text().to_string(), "one\ntwo\n", "{landed}");
+                assert_eq!(w.place.lost_saves(), 0);
+                assert_eq!(w.place.check_doc(&mut again), DiskState::InSync);
+                type_at_end(&mut again, "three\n");
+                w.place.save_doc(&mut again, SaveHow::Checked).unwrap();
+            },
+        );
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+        assert_eq!(w.text("a.txt"), "one\ntwo\nthree\n", "landed {landed}");
+    }
+}
+
+/// The user asked for the server's version.
+#[test]
+fn reconnect_a_reload_before_the_resend_drops_the_lost_save() {
+    for (landed, theirs) in [(true, "one\ntwo\n"), (false, "one\n")] {
+        let (w, got) = in_the_window(
+            landed,
+            |_| {},
+            |w, doc| {
+                w.place.reload_doc(doc).unwrap();
+                assert_eq!(doc.buffer.text().to_string(), theirs);
+                assert_eq!(w.place.lost_saves(), 0, "landed {landed}");
+            },
+        );
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+        assert_eq!(told_resent(&got), [], "landed {landed}");
+        assert_eq!(w.text("a.txt"), theirs);
+    }
+}
+
+/// A Save As from `b.txt` onto `a.txt`, which is open too, is lost: to the document of `a.txt`
+/// it is a change like any other, before and after the resend.
+#[test]
+fn reconnect_a_lost_save_as_is_not_the_own_save_of_the_file_it_went_to() {
+    for landed in [true, false] {
+        let w = Window::to_lose(landed);
+        let (events, _log, sup) = w.supervise();
+        let (mut a, mut b) = (w.open("a.txt"), w.open("b.txt"));
+        type_at_end(&mut b, "my\n");
+        let to = w.at("a.txt");
+        let seen = w.place.seen(&to).unwrap();
+        w.lose_how(&mut b, &to, SaveHow::AsSeen(&to, &seen), landed);
+        assert_eq!(w.place.lost_saves(), 1);
+        type_at_end(&mut a, "two\n");
+        let refused = |a: &mut Document| {
+            let r = w.place.save_doc(a, SaveHow::Checked);
+            assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{landed}: {r:?}");
+            assert_eq!(w.text("a.txt"), "bee\nmy\n");
+        };
+        let (hold, _open) = w.hold_supervisor_at("b.txt");
+        agree(&events, &sup);
+        hold.until_held(1);
+        if landed {
+            assert_eq!(w.place.check_doc(&mut a), DiskState::ChangedOnDisk);
+            refused(&mut a);
+        }
+        hold.open();
+        let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+        assert_eq!(told_changed(&got), [to], "landed {landed}");
+        assert_eq!(told_resent(&got), [], "landed {landed}");
+        refused(&mut a);
+        sup.stop();
+    }
+}
+
 #[test]
 fn reconnect_starts_nothing_when_the_window_closes_before_the_answer() {
     let w = Window::new();

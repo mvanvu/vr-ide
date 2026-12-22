@@ -9,7 +9,8 @@
 //!   a fresh 128-bit `save_id`, the size and the sha256 of the bytes (SEC-R14). A save whose
 //!   answer was lost after all bytes were sent is kept and can be re-sent with the same id and
 //!   bytes ([`RemoteFs::resend_lost_saves`], SEC-R15). Until then the file may hold its bytes:
-//!   a later save takes those for the user's own version, not for someone else's change.
+//!   a later save takes those for the user's own version, not for someone else's change. Opening
+//!   the file sends it first; a reload, which the user asked for, drops it.
 //! - `children` answers within [`fs_cache::LIST_WAIT`] or from the last listing, else
 //!   `WouldBlock`, and announces the late answer as a synthetic `FsEvent::Modified(dir)`.
 //!   Which of the first two it was is kept for the calling thread ([`take_listed`]).
@@ -103,6 +104,16 @@ pub fn doc_failure(e: &DocError) -> Option<&FsFailure> {
         DocError::Io(e) => failure(e),
         _ => None,
     }
+}
+
+/// What a lost save that [`RemoteFs::resend_lost_saves`] put on the helper is to the document of
+/// its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resent {
+    /// Its own save, with the sha256 of the bytes: the version its next save expects.
+    Own([u8; 32]),
+    /// The save of another document, or a restored version: a change like any other.
+    Other,
 }
 
 /// What a listing [`RemoteFs`] gave from `children` is: one read for that call, or the last
@@ -335,16 +346,18 @@ struct LostSave {
     bytes: Arc<Vec<u8>>,
     sha256: [u8; 32],
     new_mode: Option<u32>,
-    /// The sha256 of the lost saves this one replaced: any of them may have landed.
+    /// The sha256 of the own saves this own one replaced: any of them may have landed.
     older: Vec<[u8; 32]>,
-    /// The file was read into a document since: its text does not build on these saves.
-    reread: bool,
+    /// Saved to the document's own path. Else (a Save As, a restored version) the document of
+    /// `path` does not have this text: to it, these bytes are a change like any other.
+    own: bool,
 }
 
 impl LostSave {
-    /// `now` has the bytes of a save this one replaced and builds on.
-    fn builds_on(&self, now: &Token) -> bool {
-        !self.reread && self.older.contains(&now.sha256)
+    /// `now` has the bytes of this save or of one it replaced, and the document of the path
+    /// builds on them.
+    fn is_own(&self, now: &Token) -> bool {
+        self.own && (self.sha256 == now.sha256 || self.older.contains(&now.sha256))
     }
 }
 
@@ -517,16 +530,7 @@ impl Shared {
     /// `now`, the version of `p` on the helper, has the bytes of a lost save the document's text
     /// builds on: the user's own, not a foreign change. The caller has the turn of `p`.
     fn is_lost_save(&self, p: &Path, now: &Token) -> bool {
-        self.lost_save(p)
-            .is_some_and(|l| (!l.reread && l.sha256 == now.sha256) || l.builds_on(now))
-    }
-
-    /// The file `p` was read into a document as `token`.
-    fn note_read(&self, p: &Path, token: Token, max_highlight: u64) {
-        for l in lock(&self.lost).iter_mut().filter(|l| l.path == p) {
-            l.reread = true;
-        }
-        self.set_token(p, Some(token), Some(max_highlight));
+        self.lost_save(p).is_some_and(|l| l.is_own(now))
     }
 
     /// After a successful rename or move: the entries of `from` and of every path below it
@@ -902,25 +906,32 @@ impl RemoteFs {
     /// Re-sends and reports every lost save, with its own `save_id` and bytes (SEC-R15). It leaves
     /// the list with its answer; a passing failure ([`is_passing`]) keeps it for the next call. One
     /// that a newer save of its path replaced meanwhile is neither sent nor reported.
-    pub fn resend_lost_saves(&self) -> Vec<(PathBuf, Result<(), DocError>)> {
+    pub fn resend_lost_saves(&self) -> Vec<(PathBuf, Result<Resent, DocError>)> {
         let paths: Vec<PathBuf> = lock(&self.sh.lost).iter().map(|l| l.path.clone()).collect();
         paths
             .into_iter()
             .filter_map(|p| {
                 let _turn = self.sh.turns.take(&p);
                 let l = self.sh.lost_save(&p)?;
-                let r = self.resend(&l);
-                if !matches!(&r, Err(e) if is_passing(e)) {
-                    lock(&self.sh.lost).retain(|k| k.path != p);
-                }
+                let r = match self.resend(&l) {
+                    Err(e) if is_passing(&e) => return Some((p, Err(e))),
+                    Ok(t) if l.own => {
+                        self.sh.set_token(&p, Some(t), None);
+                        Ok(Resent::Own(l.sha256))
+                    }
+                    // The document of the path keeps its version: its next save must ask.
+                    Ok(_) => Ok(Resent::Other),
+                    Err(e) => Err(e),
+                };
+                lock(&self.sh.lost).retain(|k| k.path != p);
                 Some((p, r))
             })
             .collect()
     }
 
     /// Sends `l` again, over the version it expects or an older lost save that landed. The
-    /// caller has the turn of its path.
-    fn resend(&self, l: &LostSave) -> Result<(), DocError> {
+    /// caller has the turn of its path, and takes it from the list once the answer is noted.
+    fn resend(&self, l: &LostSave) -> Result<Token, DocError> {
         let send = |expect| {
             self.send_write(
                 &l.path,
@@ -928,21 +939,19 @@ impl RemoteFs {
                 expect,
                 l.new_mode,
                 Some(l.save_id),
+                l.own,
             )
         };
         let mut r = send(l.expect.clone());
         if matches!(r, Err(WriteFail::Conflict)) && !l.older.is_empty() {
             match self.hash(&l.path) {
-                Ok(Some(now)) if l.builds_on(&now) => r = send(Expect::Token(now)),
+                Ok(Some(now)) if l.is_own(&now) => r = send(Expect::Token(now)),
                 Err(e) if is_passing(&e) => return Err(e),
                 _ => {}
             }
         }
         match r {
-            Ok(t) => {
-                self.sh.set_token(&l.path, Some(t), None);
-                Ok(())
-            }
+            Ok(t) => Ok(t),
             Err(WriteFail::Conflict) => Err(DocError::ChangedOnDisk),
             Err(WriteFail::Other(e)) => Err(e),
         }
@@ -1105,6 +1114,7 @@ impl RemoteFs {
         expect: Expect,
         new_mode: Option<u32>,
         save_id: Option<[u8; 16]>,
+        own: bool,
     ) -> Result<Token, WriteFail> {
         let size = bytes.len() as u64;
         if size > MAX_FILE {
@@ -1141,8 +1151,8 @@ impl RemoteFs {
         self.sh.own.finish(p, stamp);
         match r {
             Ok(t) => {
-                // A lost save of this path is older than the version now on the host.
-                lock(&self.sh.lost).retain(|l| l.path != p);
+                // Another lost save of this path is older than the version now on the host.
+                lock(&self.sh.lost).retain(|l| l.path != p || l.save_id == save_id);
                 Ok(t)
             }
             Err((fail, all_sent)) => {
@@ -1155,11 +1165,10 @@ impl RemoteFs {
                 {
                     // One lost save per path, the newest: it holds every older one's edits.
                     let mut lost = lock(&self.sh.lost);
-                    let (mut older, mut reread) = (Vec::new(), false);
+                    let mut older = Vec::new();
                     if let Some(at) = lost.iter().position(|l| l.path == p) {
                         let l = lost.remove(at);
-                        reread = l.reread && l.save_id == save_id;
-                        if !l.reread {
+                        if own && l.own {
                             older = l.older;
                             older.retain(|o| *o != l.sha256);
                             older.push(l.sha256);
@@ -1176,7 +1185,7 @@ impl RemoteFs {
                         sha256,
                         new_mode,
                         older,
-                        reread,
+                        own,
                     });
                 }
                 Err(fail)
@@ -1235,15 +1244,14 @@ impl RemoteFs {
         rev: u64,
         expect: Expect,
     ) -> Result<Saved, WriteFail> {
-        let token = self.send_write(p, bytes, expect, None, None)?;
         let old = doc.path.clone();
+        let own = old.as_deref() == Some(p);
+        let token = self.send_write(p, bytes, expect, None, None, own)?;
         let max = old
             .as_deref()
             .and_then(|o| self.sh.meta(o))
             .map(|m| m.max_highlight);
-        if old.as_deref() != Some(p)
-            && let Some(o) = &old
-        {
+        if !own && let Some(o) = &old {
             lock(&self.sh.docs).remove(o);
         }
         self.sh.set_token(p, Some(token), max);
@@ -1371,9 +1379,20 @@ impl WorkspaceFs for RemoteFs {
             self.allow_outside(path);
         }
         let allow = allow_outside || self.sh.outside_allowed(path);
+        // A lost save of the file comes first, so its text is what is read. It leaves the list
+        // only after the read: until then nobody has the version it made.
+        let _turn = self.sh.turns.take(path);
+        if let Some(l) = self.sh.lost_save(path) {
+            match self.resend(&l) {
+                Err(e) if is_passing(&e) => return Err(e),
+                Err(e) => tracing::debug!(error = %e, "a lost save was not sent again"),
+                Ok(_) => {}
+            }
+        }
         let (bytes, token) = self.read(path, allow)?;
         let doc = Document::from_bytes(path, bytes, max_highlight)?;
-        self.sh.note_read(path, token, max_highlight);
+        self.sh.set_token(path, Some(token), Some(max_highlight));
+        lock(&self.sh.lost).retain(|l| l.path != path);
         Ok(doc)
     }
 
@@ -1455,6 +1474,8 @@ impl WorkspaceFs for RemoteFs {
     fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
         let path = doc.path.clone().ok_or(DocError::NoPath)?;
         let max = self.sh.meta(&path).map_or(u64::MAX, |m| m.max_highlight);
+        // A resend between the read and its token would leave the document at an older text.
+        let _turn = self.sh.turns.take(&path);
         let (bytes, token) = match self.read(&path, self.sh.outside_allowed(&path)) {
             Err(DocError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 doc.set_disk_state(DiskState::DeletedOnDisk);
@@ -1463,7 +1484,10 @@ impl WorkspaceFs for RemoteFs {
             r => r?,
         };
         Self::apply_reload(doc, &path, bytes, max)?;
-        self.sh.note_read(&path, token, max);
+        self.sh.set_token(&path, Some(token), Some(max));
+        // The user chose the server's version over their own lost save; another document's save
+        // to this path still waits.
+        lock(&self.sh.lost).retain(|l| l.path != path || !l.own);
         Ok(())
     }
 
@@ -1482,7 +1506,10 @@ impl WorkspaceFs for RemoteFs {
                 self.sh.set_token(&path, Some(now), None);
                 DiskState::InSync
             }
-            (Ok(Some(now)), _) if self.sh.is_lost_save(&path, &now) => DiskState::InSync,
+            // An unmodified document was taken back to the text before the lost save.
+            (Ok(Some(now)), _) if doc.is_modified() && self.sh.is_lost_save(&path, &now) => {
+                DiskState::InSync
+            }
             (Ok(Some(_)), _) => DiskState::ChangedOnDisk,
             (Err(_), _) => return doc.disk_state,
         };

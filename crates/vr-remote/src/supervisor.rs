@@ -40,7 +40,7 @@ use vr_proto::msg::{Request, Response};
 
 use crate::builds::{self, CompiledBuild, HelperFile};
 use crate::error::{ConnectError, RemoteError};
-use crate::fs::{RemoteFs, RootInfo};
+use crate::fs::{RemoteFs, Resent, RootInfo};
 use crate::remote::{FailReason, HostInfo, LinkState, LoginStop, Remote, RemoteEvent};
 use crate::session::Session;
 use crate::ssh::argv::SshEndpoint;
@@ -611,15 +611,19 @@ impl Worker {
             tracing::debug!(error = %e, "re-arming the watches failed");
         }
         let mut changed = self.fs.changed_docs();
+        let mut resent = Vec::new();
         for (path, r) in self.fs.resend_lost_saves() {
             match r {
-                Ok(()) => {}
-                Err(DocError::ChangedOnDisk) => changed.push(path),
+                Ok(Resent::Own(sha256)) => resent.push((path, sha256)),
+                Ok(Resent::Other) | Err(DocError::ChangedOnDisk) => changed.push(path),
                 Err(e) => tracing::debug!(error = %e, "a lost save was not sent again"),
             }
         }
         if !changed.is_empty() {
             self.remote.emit(RemoteEvent::FilesChanged(changed));
+        }
+        if !resent.is_empty() {
+            self.remote.emit(RemoteEvent::SavesResent(resent));
         }
         self.remote.emit(RemoteEvent::Reconnected);
         Next::Done

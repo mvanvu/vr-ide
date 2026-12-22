@@ -213,6 +213,7 @@ pub(crate) fn apply(app: &mut App, id: PlaceId, ev: RemoteEvent) {
         // Open files of this place the server changed while the link was down (AC-R14):
         // reloaded when unmodified, marked changed when modified, one notice names them.
         RemoteEvent::FilesChanged(paths) => crate::place_jobs::files_changed(app, id, paths),
+        RemoteEvent::SavesResent(saves) => crate::place_jobs::saves_resent(app, id, saves),
         RemoteEvent::PtysLost(0) => {}
         RemoteEvent::PtysLost(n) => {
             let a: [(&str, &dyn std::fmt::Display); 2] = [("n", &n), ("target", &target)];
