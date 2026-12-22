@@ -514,10 +514,10 @@ fn secret_word(lang: Lang, kind: SecretKind) -> &'static str {
     }
 }
 
-/// The word of the secret a mismatch names (empty for any other failure).
-fn mismatch_word(lang: Lang, fail: &Fail) -> String {
+/// The word of the secret `fail` names (empty for a failure that names none).
+fn failed_secret(lang: Lang, fail: &Fail) -> String {
     match fail {
-        Fail::SecretMismatch(kind) => secret_word(lang, *kind).to_string(),
+        Fail::SecretMismatch(kind) | Fail::NoSecret(kind) => secret_word(lang, *kind).to_string(),
         _ => String::new(),
     }
 }
@@ -577,7 +577,7 @@ pub fn show_details_with(
                 ("max", &vr_remote::supervisor::MAX_TRIES),
                 ("host", &host),
                 ("target", &target(conn)),
-                ("secret", &mismatch_word(lang, other)),
+                ("secret", &failed_secret(lang, other)),
             ];
             let body = match other {
                 Fail::NoKeyring => app.t("ssh_conn.store_none").to_string(),
@@ -595,6 +595,7 @@ pub fn show_details_with(
                     &[("host", &host), ("target", &target(conn))],
                 ),
                 Fail::Edited => app.t("ssh_conn.edited_body").to_string(),
+                Fail::NoSecret(_) => app.tf("ssh_conn.no_secret_body", &h),
                 Fail::Offline => app.tf("ssh_conn.b_offline", &h),
                 Fail::Unreachable => app.tf("ssh_conn.b_unreachable", &h),
                 Fail::Rejected(Rejected::Password) => app.tf("ssh_conn.b_password", &h),

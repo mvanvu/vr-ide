@@ -8,6 +8,7 @@
 //! succeeded; one the keyring did not take stays in memory for this run, checked against the
 //! entry's binding digest at each use and dropped when ssh rejects it.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -145,6 +146,23 @@ impl ConnView {
         self.attempt.is_some()
     }
 
+    /// The entry the screens name this connection by: while it is up, the server and sign-in it
+    /// was made with, under the saved name (an Edit is used, and named, from the next connect).
+    pub fn shown(&self) -> Cow<'_, SavedConnection> {
+        match &self.live {
+            Some(live) if self.edited() => Cow::Owned(SavedConnection {
+                name: self.entry.name.clone(),
+                ..live.entry.clone()
+            }),
+            _ => Cow::Borrowed(&self.entry),
+        }
+    }
+
+    /// The entry's server or sign-in changed since the connection that is up was made.
+    pub(super) fn edited(&self) -> bool {
+        (self.live.as_ref()).is_some_and(|l| !same_link(&l.entry, &self.entry))
+    }
+
     /// Automatic connects are refused until the user connects.
     pub fn automation_stopped(&self) -> bool {
         self.automation_stopped
@@ -222,6 +240,8 @@ pub struct LiveConn {
     pub place: PlaceId,
     pub entry: SavedConnection,
     pub held: SharedHeld,
+    /// Set by the [`Restarter`]: the last refused restart had no stored secret to send.
+    pub no_secret: Arc<AtomicBool>,
 }
 
 impl LiveConn {
@@ -788,7 +808,7 @@ fn pump_storing(view: &mut ConnView) {
 }
 
 /// The secret kind the entry's sign-in expects, if any.
-fn expected_kind(auth: &AuthKind) -> Option<SecretKind> {
+pub(super) fn expected_kind(auth: &AuthKind) -> Option<SecretKind> {
     match auth {
         AuthKind::Default => None,
         AuthKind::Password => Some(SecretKind::Password),
@@ -1351,10 +1371,11 @@ fn start_queued(app: &mut App) {
 /// the place stays with its documents, and a new connect started by the user with the saved
 /// entry takes that place again.
 pub fn retry(app: &mut App, id: ConnId) {
-    let found = app.ssh.registry.get_mut(&id).and_then(|v| {
-        let live = v.live.as_ref()?;
-        Some((live.place, !same_link(&live.entry, &v.entry)))
-    });
+    let found = app
+        .ssh
+        .registry
+        .get_mut(&id)
+        .and_then(|v| Some((v.live.as_ref()?.place, v.edited())));
     let Some((place, edited)) = found else {
         return connect(app, id, Started::User);
     };
@@ -1392,7 +1413,7 @@ pub fn retry(app: &mut App, id: ConnId) {
 }
 
 /// Two entries reach the same server the same way: target (user, host, port) and sign-in.
-pub(super) fn same_link(a: &SavedConnection, b: &SavedConnection) -> bool {
+fn same_link(a: &SavedConnection, b: &SavedConnection) -> bool {
     let target = |e: &SavedConnection| super::store::target(e).map(|t| t.as_str().to_string());
     target(a) == target(b) && a.auth == b.auth
 }
@@ -1679,6 +1700,7 @@ fn place(app: &mut App, up: Up) {
     let refill = v.refill.take();
     let held = v.held.as_ref().map(Held::copy);
     let held: SharedHeld = Arc::new(std::sync::Mutex::new(held));
+    let no_secret = Arc::new(AtomicBool::new(false));
     let Some(target) = target else {
         remote.shutdown(true);
         end_on_worker(None, take_all(&masters), link, lock);
@@ -1695,6 +1717,7 @@ fn place(app: &mut App, up: Up) {
             secrets: reg.secrets.clone(),
             held: held.clone(),
             state_dir: state_dir.clone(),
+            no_secret: no_secret.clone(),
             n: 0,
         };
         let restart = Box::new(move |s: &vr_remote::supervisor::Stop| restarter.restart(s));
@@ -1758,6 +1781,7 @@ fn place(app: &mut App, up: Up) {
             place,
             entry: Arc::unwrap_or_clone(entry),
             held,
+            no_secret,
         });
     }
     reg.events.push(ConnEvent::State(id));

@@ -291,16 +291,19 @@ pub(crate) fn show_section(app: &mut App) {
             let up = v.live.is_some() || matches!(v.state, ConnState::Connected { .. });
             !v.gone && (refused.is_none() || up || v.busy())
         })
-        .map(|v| SshConn {
-            id: v.entry.id,
-            name: v.entry.name.clone(),
-            user: v.entry.user.clone(),
-            host: v.entry.host.clone(),
-            state: v.state.clone(),
-            place: match v.state {
-                ConnState::Connected { place } => Some(place),
-                _ => registry::kept_place(app, v.entry.id),
-            },
+        .map(|v| {
+            let e = v.shown().into_owned();
+            SshConn {
+                id: e.id,
+                name: e.name,
+                user: e.user,
+                host: e.host,
+                state: v.state.clone(),
+                place: match v.state {
+                    ConnState::Connected { place } => Some(place),
+                    _ => registry::kept_place(app, e.id),
+                },
+            }
         })
         .collect();
     let invalid: Vec<SshConn> = (w.invalid.iter())
@@ -380,6 +383,15 @@ fn entry_of(app: &App, id: ConnId) -> Option<SavedConnection> {
     w.gone.iter().rev().find(|e| e.id == id).cloned()
 }
 
+/// The entry a text about `id` names: while it is up, the one of the server it runs on
+/// ([`registry::ConnView::shown`]), else [`entry_of`].
+fn named_entry(app: &App, id: ConnId) -> Option<SavedConnection> {
+    (app.ssh.registry.list().iter())
+        .find(|v| v.entry.id == id && v.live.is_some())
+        .map(|v| v.shown().into_owned())
+        .or_else(|| entry_of(app, id))
+}
+
 fn state_of(app: &App, id: ConnId) -> Option<ConnState> {
     (app.ssh.registry.list().iter())
         .find(|v| v.entry.id == id)
@@ -395,7 +407,7 @@ fn place_of(app: &App, id: ConnId) -> Option<PlaceId> {
 /// An S10 notice about `id`; an entry no list knows any more is named by nothing rather than
 /// the notice dropped.
 fn notice(app: &mut App, note: Note, id: ConnId) {
-    let entry = entry_of(app, id).unwrap_or_else(|| SavedConnection {
+    let entry = named_entry(app, id).unwrap_or_else(|| SavedConnection {
         id,
         name: String::new(),
         host: String::new(),
@@ -519,6 +531,7 @@ fn own_detail(fail: &Fail, details: Option<&str>) -> Option<String> {
         | Fail::SshTooOld { .. }
         | Fail::NeedsInput { .. }
         | Fail::Edited
+        | Fail::NoSecret(_)
         | Fail::Unreachable
         | Fail::NoKeyring => None,
     }?;
@@ -640,6 +653,7 @@ fn state_changed(app: &mut App, id: ConnId) {
         | Fail::OtherWindow
         | Fail::NeedsInput { .. }
         | Fail::Edited
+        | Fail::NoSecret(_)
         | Fail::Unreachable
         | Fail::NoKeyring
         | Fail::ServerNotSupported { .. }
@@ -786,7 +800,7 @@ pub(super) fn place_docs(app: &App, place: PlaceId) -> Vec<usize> {
 /// S5 of a failed connection (an entry that failed at load: its invalid-entry text). ssh's
 /// words go to the `ssh said:` line; vr-ide's own detail follows the body.
 fn details(app: &mut App, id: ConnId) {
-    let Some(entry) = entry_of(app, id) else {
+    let Some(entry) = named_entry(app, id) else {
         return;
     };
     let (fail, words) = match state_of(app, id) {
@@ -805,17 +819,15 @@ fn details(app: &mut App, id: ConnId) {
 
 /// S7: what Remove deletes, and while connected what its disconnect ends.
 fn ask_remove(app: &mut App, id: ConnId) {
-    let Some(entry) = entry_of(app, id) else {
+    let (Some(entry), Some(here)) = (entry_of(app, id), named_entry(app, id)) else {
         return;
     };
     let connected = place_of(app, id).map(|place| leave_facts(app, id, place));
     let shared_with = (app.ssh.registry.list().iter())
+        .filter(|v| v.entry.id != id && v.live.is_some())
         .find(|v| {
-            v.entry.id != id
-                && v.live.is_some()
-                && v.entry.host == entry.host
-                && v.entry.port == entry.port
-                && v.entry.user == entry.user
+            let there = v.shown();
+            there.host == here.host && there.port == here.port && there.user == here.user
         })
         .map(|v| v.entry.name.clone());
     // Up: the place's own clean-up matches its copies. Not up: the recovery prefix saved with

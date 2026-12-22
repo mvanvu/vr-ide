@@ -269,6 +269,8 @@ pub enum Fail {
     /// A reconnect has no secret left because the saved entry was edited since the connect; the
     /// server the edit names was not asked.
     Edited,
+    /// A reconnect found no stored secret for the server's password or passphrase prompt.
+    NoSecret(SecretKind),
     Unreachable,
     NoKeyring,
     /// `detail`: vr-ide's own text of the error (one sanitized line, at most 512 bytes), the

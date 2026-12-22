@@ -1292,6 +1292,42 @@ fn a_retry_after_a_login_stop_connects_again_into_the_same_place() {
     assert!(w.lock_free(A));
 }
 
+/// D-FIX5-12: only a missing stored secret is told as one. The first prompt refused gives the
+/// reason, and a refusal of an earlier restart that came up all the same does not count.
+#[test]
+fn only_a_missing_secret_is_reported_as_missing() {
+    use PromptClass::{JumpHost, Other, Password};
+    let cases = [
+        (vec![Password], false, "no saved password"),
+        (vec![Password, Other], false, "no saved password"),
+        (vec![JumpHost, Password], false, "no saved password"),
+        (vec![Other, Password], false, "server asked for input"),
+        (vec![JumpHost], false, "server asked for input"),
+        (vec![Other], true, "server asked for input"),
+    ];
+    for (prompts, refused_before, says) in cases {
+        let mut w = World::one(AuthKind::Password);
+        w.up(A);
+        if refused_before {
+            w.rig.prompts.lock().unwrap().push_back(Password);
+            restart(&w.rig, &Stop::default()).expect("up without the password");
+            w.rig.starts.store(0, Ordering::SeqCst);
+        }
+        w.rig.prompts.lock().unwrap().extend(prompts.clone());
+        let ssh = FailReason::Login(LoginStop::AuthFailed);
+        w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+        drop_and_agree(&mut w);
+        until_stopped(&mut w);
+        let Some(ConnState::Failed { fail, .. }) = w.state(A) else {
+            panic!("{prompts:?}: {:?}", w.state(A));
+        };
+        let text = crate::commands::ssh_form::fail_text(crate::i18n::Lang::En, &fail);
+        assert_eq!(text, says, "{prompts:?} {refused_before}");
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
 // ---- the link state pass ----
 
 #[test]

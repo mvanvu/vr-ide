@@ -8,6 +8,7 @@
 //! (`-O exit`, then the process group, then the socket folder) and its lock goes last.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -394,12 +395,17 @@ fn follow_links(app: &mut App) {
         ) {
             v.drop_held();
         }
-        let (mut state, stops) = state_of(&v.entry, place, link);
+        let (mut state, stops) = state_of(&v.shown(), place, link);
         if let ConnState::Failed { fail, .. } = &mut state
             && *fail == (Fail::NeedsInput { jump: false })
-            && (v.live.as_ref()).is_some_and(|l| !registry::same_link(&l.entry, &v.entry))
+            && let Some(l) = (v.live.as_ref()).filter(|l| l.no_secret.load(Ordering::SeqCst))
+            && let Some(kind) = registry::expected_kind(&l.entry.auth)
         {
-            *fail = Fail::Edited;
+            *fail = if v.edited() {
+                Fail::Edited
+            } else {
+                Fail::NoSecret(kind)
+            };
         }
         if stops {
             v.automation_stopped = true;

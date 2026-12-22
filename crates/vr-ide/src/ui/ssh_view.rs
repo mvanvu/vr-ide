@@ -213,9 +213,10 @@ fn ssh_left(app: &App, conn: ConnId, name: &str, avail: usize, count_w: usize) -
     let rest = rest - count_w;
     let host = match view {
         Some(v) if rest > 2 => {
-            let mut at = ssh_dialogs::target(&v.entry);
-            if v.entry.port != DEFAULT_PORT {
-                at.push_str(&format!(":{}", v.entry.port));
+            let e = v.shown();
+            let mut at = ssh_dialogs::target(&e);
+            if e.port != DEFAULT_PORT {
+                at.push_str(&format!(":{}", e.port));
             }
             format!("  {}", super::status_bar::shorten_left(&at, rest - 2))
         }

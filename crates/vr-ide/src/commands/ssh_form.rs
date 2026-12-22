@@ -843,6 +843,13 @@ pub fn fail_text(lang: Lang, fail: &Fail) -> String {
         Fail::OtherWindow => i18n::t(lang, "ssh_conn.st_other_window"),
         Fail::NeedsInput { .. } => i18n::t(lang, "ssh_conn.st_needs_input"),
         Fail::Edited => i18n::t(lang, "ssh_conn.st_edited"),
+        Fail::NoSecret(kind) => {
+            return i18n::tf(
+                lang,
+                "ssh_conn.st_no_secret",
+                &[("secret", &secret_word(lang, *kind))],
+            );
+        }
         Fail::Unreachable => i18n::t(lang, "ssh_conn.st_unreachable"),
         Fail::NoKeyring => i18n::t(lang, "ssh_conn.st_no_keyring"),
         Fail::ServerNotSupported { .. } => i18n::t(lang, "ssh_conn.st_unsupported"),

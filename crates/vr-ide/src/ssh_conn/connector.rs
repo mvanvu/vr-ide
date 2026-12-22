@@ -19,7 +19,7 @@ use vr_remote::supervisor::{Connector, RestartFn, SshConnector, Stop};
 
 use super::askpass::{Decision, Grants, PromptClass, Refusal};
 use super::attempt::{self, Backend, MasterHandle, Question, Questions};
-use super::model::{AuthKind, SavedConnection, Secret, SecretKind, SecretStore, StoreError};
+use super::model::{SavedConnection, Secret, SecretKind, SecretStore, StoreError};
 use super::secret_store::{self, GrantError};
 use crate::remote::connect::Link;
 
@@ -107,6 +107,8 @@ pub struct Restarter {
     /// The state folder of the saved-connection store: a binding mismatch is checked against the
     /// entry saved there now before a secret is deleted (SEC-S2-9).
     pub state_dir: Option<std::path::PathBuf>,
+    /// The stop of the last refused restart was a missing stored secret ([`LoginStop`] cannot say).
+    pub no_secret: Arc<AtomicBool>,
     /// Restarts so far; each one's questions carry its number.
     pub n: u64,
 }
@@ -118,11 +120,22 @@ struct Answers {
     /// itself replaces ([`answer`]).
     verdict: Mutex<Option<LoginStop>>,
     granted: AtomicBool,
+    /// The verdict is a missing stored secret.
+    no_secret: AtomicBool,
 }
 
 impl Answers {
     fn set(&self, stop: LoginStop) {
         lock(&self.verdict).get_or_insert(stop);
+    }
+
+    /// The restart has no stored secret to send; a stop decided before keeps its own reason.
+    fn set_no_secret(&self) {
+        let mut verdict = lock(&self.verdict);
+        if verdict.is_none() {
+            *verdict = Some(LoginStop::NeedsInput { jump: false });
+            self.no_secret.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -181,7 +194,11 @@ impl Restarter {
             // the host key question, as every restart does.
             Err(e @ FailReason::Login(LoginStop::HostKeyDnsMismatch)) => Err(e),
             Err(e) => match lock(&answers.verdict).take() {
-                Some(stop) => Err(FailReason::Login(stop)),
+                Some(stop) => {
+                    let none = answers.no_secret.load(Ordering::SeqCst);
+                    self.no_secret.store(none, Ordering::SeqCst);
+                    Err(FailReason::Login(stop))
+                }
                 None => Err(e),
             },
         }
@@ -280,12 +297,7 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
 /// secret bound to a newer saved entry is neither given nor deleted); without one the restart
 /// needs the user.
 fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
-    let expected = match ctx.entry.auth {
-        AuthKind::Default => None,
-        AuthKind::Password => Some(SecretKind::Password),
-        AuthKind::Key { .. } => Some(SecretKind::Passphrase),
-    };
-    if expected != Some(kind) {
+    if super::registry::expected_kind(&ctx.entry.auth) != Some(kind) {
         ctx.answers.set(LoginStop::NeedsInput { jump: false });
         let _ = q.reply.refuse();
         return;
@@ -312,7 +324,7 @@ fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
             | GrantError::Newer { .. }
             | GrantError::Store(StoreError::Absent),
         ) => {
-            ctx.answers.set(LoginStop::NeedsInput { jump: false });
+            ctx.answers.set_no_secret();
             let _ = q.reply.refuse();
         }
         Err(GrantError::Store(_)) => {

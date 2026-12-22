@@ -764,6 +764,7 @@ fn every_failure_has_a_fixed_text() {
         Fail::OtherWindow,
         Fail::NeedsInput { jump: false },
         Fail::Edited,
+        Fail::NoSecret(SecretKind::Password),
         Fail::Unreachable,
         Fail::NoKeyring,
         Fail::ServerNotSupported { detail: None },
