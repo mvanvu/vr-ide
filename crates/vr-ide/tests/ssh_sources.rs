@@ -492,7 +492,7 @@ fn ssh_sources_every_ssh_spawn_is_on_the_allow_list() {
 const SSH_WORDS: &[Allowed] = &[
     (
         "crates/vr-remote/src/ssh/argv.rs",
-        ".map(|dir| dir.join(\"ssh\"))",
+        "vr_core::find_program(\"ssh\", path_env)",
         1,
         "find_ssh: the path SshEndpoint::command runs",
     ),

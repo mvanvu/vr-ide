@@ -7,7 +7,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -73,12 +72,7 @@ pub const FORBIDDEN: [&str; 17] = [
 
 /// The first absolute PATH entry holding an executable `ssh`.
 pub fn find_ssh(path_env: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path_env)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("ssh"))
-        .find(|c| {
-            std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+    vr_core::find_program("ssh", path_env)
 }
 
 /// `path_env` without empty or relative entries, so the ssh child never runs a program from its

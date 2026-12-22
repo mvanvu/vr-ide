@@ -12,9 +12,9 @@ grep-searcher.workspace = true
 grep-regex.workspace = true
 grep-matcher.workspace = true
 ignore.workspace = true
-rustix.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 vr-core = { workspace = true, features = ["test-util"] }
+rustix.workspace = true
 tempfile.workspace = true

@@ -25,10 +25,11 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+
+pub(crate) use vr_core::find_program;
 
 use crossterm::event::{KeyModifiers, MouseButton as MB, MouseEvent, MouseEventKind as MK};
 use ratatui::buffer::Buffer;
@@ -749,16 +750,6 @@ const OPENER: &str = if cfg!(target_os = "macos") {
 #[cfg(not(test))]
 pub(crate) fn opener() -> Option<PathBuf> {
     find_program(OPENER, &std::env::var_os("PATH")?)
-}
-
-/// `name` in the absolute folders of `path_var` only, so an entry such as `.` never picks a
-/// program out of an opened project.
-pub(crate) fn find_program(name: &str, path_var: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path_var)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        // place: local-state (the system opener on this machine)
-        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
 }
 
 /// `target` for the system opener, unchanged, as one argument and without a shell. `BROWSER`

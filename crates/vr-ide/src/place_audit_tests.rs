@@ -194,8 +194,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // here (a server session returns before), and `/proc` gives the foreground program's
     // folder and this machine's name.
     ("links.rs", "local", 7),
-    // The system opener is looked up and started on this machine.
-    ("links.rs", "local-state", 2),
+    // The system opener is started on this machine.
+    ("links.rs", "local-state", 1),
     // A media tab of LOCAL: its size and whether the file is still there.
     ("media.rs", "guarded", 2),
     // The size of a video of this machine (`LocalPath`).

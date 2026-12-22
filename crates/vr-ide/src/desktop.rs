@@ -338,12 +338,9 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     find_in(std::env::var_os("PATH").as_deref(), name)
 }
 
-/// The program `name` in an absolute entry of `path`; a relative entry never supplies it.
+/// [`vr_core::find_program`] with a `PATH` that may be unset.
 pub(crate) fn find_in(path: Option<&std::ffi::OsStr>, name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path?)
-        .filter(|d| d.is_absolute())
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
+    vr_core::find_program(name, path?)
 }
 
 fn refresh_database(data_home: &Path) {

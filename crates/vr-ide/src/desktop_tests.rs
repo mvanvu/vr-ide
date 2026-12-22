@@ -295,6 +295,20 @@ fn update_desktop_database_ignores_a_relative_only_path() {
     assert_eq!(find_in(Some(&path), "update-desktop-database"), None);
 }
 
+#[test]
+fn a_file_without_the_executable_bit_is_no_program() {
+    let tmp = tempfile::tempdir().unwrap();
+    for dir in ["plain", "bin"] {
+        std::fs::create_dir(tmp.path().join(dir)).unwrap();
+    }
+    std::fs::write(tmp.path().join("plain/tool"), "").unwrap();
+    let program = tmp.path().join("bin/tool");
+    write_executable(&program, "#!/bin/sh\n");
+    let path = std::env::join_paths([tmp.path().join("plain"), tmp.path().join("bin")]).unwrap();
+    assert_eq!(find_in(Some(&path), "tool"), Some(program));
+    assert_eq!(find_in(None, "tool"), None);
+}
+
 fn desktop_of(data: &Path) -> PathBuf {
     data.join("applications/vr-ide.desktop")
 }
