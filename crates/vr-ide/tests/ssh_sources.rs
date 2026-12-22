@@ -584,6 +584,13 @@ const PROGRAMS: &[Allowed] = &[
         "git, the binary vr-git found",
     ),
     (
+        "crates/vr-media/src/launch.rs",
+        "Command::new(job.program)",
+        1,
+        "a media helper on this machine, by absolute path: ffprobe and ffmpeg (find_program), \
+         or this binary as the SVG drawing child (/proc/self/exe)",
+    ),
+    (
         "crates/vr-ide/src/desktop.rs",
         "Command::new(prog)",
         1,

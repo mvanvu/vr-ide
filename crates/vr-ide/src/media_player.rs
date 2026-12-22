@@ -129,7 +129,6 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::fs;
-    use std::os::unix::fs::symlink;
 
     use crate::workspace::test_local as local;
 
@@ -176,7 +175,7 @@ mod tests {
         let fifo = rustix::fs::FileType::Fifo;
         let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
         rustix::fs::mknodat(rustix::fs::CWD, at("pipe.mp4"), fifo, mode, 0).unwrap();
-        symlink("/dev/zero", at("zero.mp4")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", at("zero.mp4")).unwrap();
         for name in ["folder.mp4", "pipe.mp4", "zero.mp4"] {
             let r = launch(&local(at(name)));
             assert!(matches!(r, Err(LaunchError::NotVideo)), "{name}: {r:?}");

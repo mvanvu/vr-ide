@@ -1175,11 +1175,14 @@ fn at_most_two_pictures_are_decoded_at_once() {
     for _ in 0..2 {
         began.recv_timeout(PATIENCE).expect("two decodes began");
     }
-    assert!(began.try_recv().is_err(), "a third decode began");
+    let third = began.recv_timeout(Duration::from_millis(500));
+    assert!(third.is_err(), "a third decode began");
     drop(go);
-    for i in 0..3 {
-        settle(&mut fx.app, i);
-        assert!(has_picture(&fx.app, i));
+    for (i, name) in names.iter().enumerate() {
+        // A tab that was waiting for its turn when it was hidden gave up: show it again.
+        fx.open(name);
+        show(&mut fx.app);
+        assert!(has_picture(&fx.app, i), "{name}");
     }
     assert_eq!(most.load(Ordering::SeqCst), 2);
 }

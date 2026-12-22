@@ -203,8 +203,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the
     // package location), their folders and `/proc/self/exe`; never a server path.
     ("newest.rs", "local-state", 11),
-    // S10a2: an SSH place's tab is watched by that place's own watches only.
-    ("place_jobs.rs", "guarded", 1),
+    // S10a2: an SSH place's tab is watched by that place's own watches only; the size of a
+    // picture is read for LOCAL's file only.
+    ("place_jobs.rs", "guarded", 2),
     // S11: a reconnected SSH place's tabs are watched by that place's own watches only.
     ("places.rs", "guarded", 1),
     // The LOCAL place's own file system (`Places::local`).
