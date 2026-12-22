@@ -2,6 +2,9 @@
 //! for the routing, one real shell for "a mouse program gets no part of the click", and the
 //! checks of what may open.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -411,12 +414,68 @@ fn the_opener_gets_the_url_as_its_one_argument_without_a_shell() {
         ),
     );
     let url = "https://example.com/a?b=1&c=$(id);d `id` 'q' x";
-    let handle = links::spawn_opener(script.to_str().unwrap(), url).expect("spawn");
-    handle.join().unwrap();
+    let handle = links::spawn_opener(&script, OsStr::new(url)).expect("spawn");
+    let status = handle.join().unwrap().unwrap();
+    assert!(status.success(), "{status}");
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
         format!("1\n{url}\nunset\n")
     );
+}
+
+/// SEC-MP-10: any bytes as the target, the folder `/`, a process group of its own (its id is the
+/// group's), no terminal on any stream.
+#[test]
+fn the_opener_runs_apart_from_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("seen");
+    let script = dir.path().join("opener");
+    crate::exec_tests::write_executable(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             for fd in 0 1 2; do fds=\"$fds $(readlink /proc/$$/fd/$fd)\"; done\n\
+             read _ _ _ _ group _ < /proc/$$/stat\n\
+             [ \"$group\" = $$ ] && own=yes\n\
+             printf '%s\\n' \"$(pwd -P)\" \"$own\" \"$fds\" \"$1\" > '{}'\n",
+            out.display()
+        ),
+    );
+    let target = OsStr::from_bytes(b"file:///v/\xff.mp4");
+    let handle = links::spawn_opener(&script, target).expect("spawn");
+    handle.join().unwrap();
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        b"/\nyes\n /dev/null /dev/null /dev/null\nfile:///v/\xff.mp4\n"
+    );
+}
+
+#[test]
+fn the_opener_is_looked_up_in_absolute_path_folders_only() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, mode) in [("plain", 0o644), ("first", 0o755), ("second", 0o755)] {
+        let file = dir.path().join(name).join("xdg-open");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    std::fs::create_dir_all(dir.path().join("folder/xdg-open")).unwrap();
+    let find = |path: String| links::find_program("xdg-open", OsStr::new(&path));
+    let root = dir.path().display();
+    let first = dir.path().join("first/xdg-open");
+    assert_eq!(
+        find(format!(
+            ".::{root}/gone:{root}/folder:{root}/plain:{root}/first:{root}/second"
+        )),
+        Some(first)
+    );
+
+    // The same program, reached through a folder relative to this process's own.
+    let ups = "../".repeat(std::env::current_dir().unwrap().components().count());
+    let relative = format!("{ups}{}/first", root.to_string().trim_start_matches('/'));
+    assert!(Path::new(&relative).join("xdg-open").exists());
+    assert_eq!(find(relative), None);
+    assert_eq!(find(String::new()), None);
 }
 
 // ---- AC-L5: ctrl+hover underline ----------------------------------------------------------------
@@ -1025,14 +1084,14 @@ fn a_ctrl_change_moves_no_menu_row_and_reaches_no_program() {
 #[test]
 fn opener_gets_the_argument_without_browser() {
     let c = links::opener_command(
-        "xdg-open",
-        std::ffi::OsStr::new("https://example.com/a?b=c d"),
+        Path::new("/usr/bin/xdg-open"),
+        OsStr::new("https://example.com/a?b=c d"),
     );
-    assert_eq!(c.get_program(), "xdg-open");
-    let args: Vec<&std::ffi::OsStr> = c.get_args().collect();
-    assert_eq!(args, [std::ffi::OsStr::new("https://example.com/a?b=c d")]);
+    assert_eq!(c.get_program(), "/usr/bin/xdg-open");
+    let args: Vec<&OsStr> = c.get_args().collect();
+    assert_eq!(args, [OsStr::new("https://example.com/a?b=c d")]);
     let envs: Vec<_> = c.get_envs().collect();
-    assert_eq!(envs, [(std::ffi::OsStr::new("BROWSER"), None)]);
+    assert_eq!(envs, [(OsStr::new("BROWSER"), None)]);
 }
 
 /// SEC-S2-24: in an SSH tab (full screen, then in the editor area) ctrl+click opens http(s) URLs

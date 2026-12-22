@@ -20,6 +20,8 @@ pub mod git;
 pub mod i18n;
 pub mod links;
 pub mod media;
+pub mod media_copy;
+pub mod media_player;
 pub mod monitor;
 pub mod newest;
 pub mod place;

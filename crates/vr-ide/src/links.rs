@@ -23,8 +23,9 @@
 //! when it learns of the press), so a link drawn as one address never opens another one unseen.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -704,7 +705,11 @@ fn run(app: &mut App, open: Open) {
 
 #[cfg(not(test))]
 fn open_url(app: &mut App, url: &str) {
-    if let Err(e) = spawn_opener(OPENER, url) {
+    let opened = match opener() {
+        Some(program) => spawn_opener(&program, OsStr::new(url)).map(drop),
+        None => Err(rustix::io::Errno::NOENT.into()),
+    };
+    if let Err(e) = opened {
         let msg = app.tf("nav.link_failed", &[("error", &e)]);
         app.error(msg);
     }
@@ -727,39 +732,53 @@ pub(crate) fn take_opened() -> Vec<String> {
     OPENED.with(|o| std::mem::take(&mut *o.borrow_mut()))
 }
 
-/// The system opener.
+/// The name of the system opener.
 #[cfg(not(test))]
-pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
+const OPENER: &str = if cfg!(target_os = "macos") {
     "open"
 } else {
     "xdg-open"
 };
 
+/// Where the system opener is installed.
+#[cfg(not(test))]
+pub(crate) fn opener() -> Option<PathBuf> {
+    find_program(OPENER, &std::env::var_os("PATH")?)
+}
+
+/// `name` in the absolute folders of `path_var` only, so an entry such as `.` never picks a
+/// program out of an opened project.
+pub(crate) fn find_program(name: &str, path_var: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        // place: local-state (the system opener on this machine)
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
+}
+
 /// `target` for the system opener, unchanged, as one argument and without a shell. `BROWSER`
 /// is removed: `xdg-open` reads it too and would start the launcher again.
-pub(crate) fn opener_command(program: &str, target: &std::ffi::OsStr) -> std::process::Command {
+pub(crate) fn opener_command(program: &Path, target: &OsStr) -> std::process::Command {
     // place: local-state (the system opener: a program on this machine, never a server path)
     let mut c = std::process::Command::new(program);
     c.arg(target).env_remove("BROWSER");
     c
 }
 
-/// Starts `program url` (the URL as one argument, no shell; `BROWSER` removed as for the old
-/// login launcher) with no terminal input or output, in a process group of its own, and reaps
-/// it on a thread of its own so the UI never waits for the opener.
-pub(crate) fn spawn_opener(
-    program: &str,
-    url: &str,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mut cmd = opener_command(program, std::ffi::OsStr::new(url));
-    cmd.stdin(Stdio::null())
+/// The thread that waits for a started opener; it gives the opener's exit status.
+pub type Opener = std::thread::JoinHandle<Option<std::process::ExitStatus>>;
+
+/// Starts `program target` ([`opener_command`]) in `/`, with no terminal input or output, in a
+/// process group of its own, and reaps it on a thread of its own so the UI never waits for it.
+pub(crate) fn spawn_opener(program: &Path, target: &OsStr) -> std::io::Result<Opener> {
+    let mut cmd = opener_command(program, target);
+    cmd.current_dir("/")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd.spawn()?;
     std::thread::Builder::new()
         .name("vr-link-open".into())
-        .spawn(move || {
-            let _ = child.wait();
-        })
+        .spawn(move || child.wait().ok())
 }

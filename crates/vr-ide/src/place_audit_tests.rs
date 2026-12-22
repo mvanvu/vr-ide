@@ -84,6 +84,8 @@ fn other_meaning(rel: &str, pattern: &str) -> bool {
 /// place.rs).
 const LOCAL_STATE: &[&str] = &[
     "cli.rs",
+    // vr-ide's own folder for private video copies, checked at run time.
+    "media_copy.rs",
     "main.rs",
     "desktop.rs",
     // The window process's own stdio and log in the state dir (D95).
@@ -192,8 +194,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     // here (a server session returns before), and `/proc` gives the foreground program's
     // folder and this machine's name.
     ("links.rs", "local", 7),
-    // The system opener's program is started on this machine.
-    ("links.rs", "local-state", 1),
+    // The system opener is looked up and started on this machine.
+    ("links.rs", "local-state", 2),
     // A media tab of LOCAL: its size and whether the file is still there.
     ("media.rs", "guarded", 2),
     // D-WS2-25: vr-ide's own install candidates (the running binary's path, the cargo and the
