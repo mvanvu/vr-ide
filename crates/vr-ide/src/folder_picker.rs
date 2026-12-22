@@ -698,22 +698,11 @@ impl FolderPicker {
         match ev.kind {
             MouseEventKind::ScrollDown if at(g.popup) => self.move_by(WHEEL_STEP as isize),
             MouseEventKind::ScrollUp if at(g.popup) => self.move_by(-(WHEEL_STEP as isize)),
-            MouseEventKind::Down(MouseButton::Left) => {
-                if at(g.open_button) {
-                    return PickOutcome::Picked(self.pick());
-                }
-                if at(g.cancel_button) {
-                    return PickOutcome::Cancelled;
-                }
-                if at(g.hidden_toggle) {
-                    self.toggle_hidden();
-                    return PickOutcome::Pending;
-                }
-                if at(g.list) {
-                    let i = self.top + usize::from(ev.row - g.list.y);
-                    if !self.rows().get(i).is_some_and(Row::selectable) {
-                        return PickOutcome::Pending;
-                    }
+            MouseEventKind::Down(MouseButton::Left) => match self.hit(ev.column, ev.row) {
+                Some(PickerHit::Open) => return PickOutcome::Picked(self.pick()),
+                Some(PickerHit::Cancel) => return PickOutcome::Cancelled,
+                Some(PickerHit::Hidden) => self.toggle_hidden(),
+                Some(PickerHit::Row(i)) => {
                     let double = self
                         .last_click
                         .is_some_and(|(t, row)| row == i && now.duration_since(t) <= DOUBLE_CLICK);
@@ -725,11 +714,41 @@ impl FolderPicker {
                         self.last_click = Some((now, i));
                     }
                 }
-            }
+                None => {}
+            },
             _ => {}
         }
         PickOutcome::Pending
     }
+
+    /// What a left click at the cell reaches.
+    fn hit(&self, x: u16, y: u16) -> Option<PickerHit> {
+        let g = self.geometry;
+        let at = |r: Rect| contains(r, x, y);
+        if at(g.open_button) {
+            Some(PickerHit::Open)
+        } else if at(g.cancel_button) {
+            Some(PickerHit::Cancel)
+        } else if at(g.hidden_toggle) {
+            Some(PickerHit::Hidden)
+        } else if at(g.list) {
+            let i = self.top + usize::from(y - g.list.y);
+            (self.rows().get(i).is_some_and(Row::selectable)).then_some(PickerHit::Row(i))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn click_target(&self, x: u16, y: u16) -> bool {
+        self.hit(x, y).is_some()
+    }
+}
+
+enum PickerHit {
+    Open,
+    Cancel,
+    Hidden,
+    Row(usize),
 }
 
 fn contains(r: Rect, x: u16, y: u16) -> bool {

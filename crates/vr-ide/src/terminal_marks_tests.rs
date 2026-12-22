@@ -33,13 +33,16 @@ fn command(cmd: &str, code: i32) -> String {
 /// A prompt waiting for input.
 const PROMPT: &str = "\\033]133;A\\007$ \\033]133;B\\007";
 
+/// Sets the window title once everything before it is on the screen.
+const PRINTED: &str = "\\033]2;printed\\007";
+
 /// A real terminal in which `/bin/sh` printed `printf` and waits, `rows` high.
 fn marked_term(printf: &str, rows: u16) -> vr_term::Terminal {
     let opts = vr_term::SpawnOptions {
         shell: PathBuf::from("/bin/sh"),
         args: vec![
             OsString::from("-c"),
-            OsString::from(format!("printf '{printf}'; exec sleep 600")),
+            OsString::from(format!("printf '{printf}{PRINTED}'; exec sleep 600")),
         ],
         cwd: PathBuf::from("/"),
         env: Vec::new(),
@@ -51,8 +54,8 @@ fn marked_term(printf: &str, rows: u16) -> vr_term::Terminal {
 }
 
 /// A shown panel whose one tab marks its commands (as a bash or zsh started through the
-/// integration scripts does), drawn at 80x24 once `marks` marks are on the view, the last one a
-/// waiting prompt (everything was printed).
+/// integration scripts does), drawn at 80x24 once everything was printed: `marks` marks on the
+/// view, the last one a waiting prompt.
 fn marked_app(printf: &str, marks: usize) -> (tempfile::TempDir, App, MemoryClipboard) {
     let (d, mut app, clip) = term_app();
     let mut tab = fake_tab("sh", TermStatus::Running);
@@ -65,14 +68,21 @@ fn marked_app(printf: &str, marks: usize) -> (tempfile::TempDir, App, MemoryClip
     loop {
         draw(&mut app, 80, 24);
         let t = &app.terminal.tabs[0];
-        if t.commands.len() == marks
+        // The counts alone also match a half-printed screen.
+        if t.grid.title.as_deref() == Some("printed")
+            && t.commands.len() == marks
             && t.commands
                 .last()
                 .is_some_and(|m| m.state == CommandState::Pending)
         {
             break;
         }
-        assert!(Instant::now() < deadline, "marks: {:?}", t.commands);
+        assert!(
+            Instant::now() < deadline,
+            "title {:?}, marks: {:?}",
+            t.grid.title,
+            t.commands
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     (d, app, clip)

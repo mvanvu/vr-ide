@@ -912,6 +912,8 @@ fn a_key_the_user_bound_is_not_taken_by_the_welcome_list() {
     assert_eq!(app.welcome_sel, None);
     assert_eq!(app.focus, crate::app::Focus::Explorer);
     app.focus = crate::app::Focus::Editor;
+    app.explorer.visible = false;
+    let _ = lines(&mut app, 120, 40);
     key_press(&mut app, crossterm::event::KeyCode::Up);
     assert_eq!(app.welcome_sel, Some(1));
 }

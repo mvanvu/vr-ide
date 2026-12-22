@@ -7,6 +7,7 @@ pub mod app;
 mod app_workspace;
 pub mod changes;
 pub mod cli;
+mod click_targets;
 pub mod clipboard;
 pub mod commands;
 mod config_reload;
@@ -108,6 +109,8 @@ mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
+mod pointer_tests;
+#[cfg(test)]
 mod popup_cards_tests;
 #[cfg(test)]
 mod reload_tests;
@@ -155,6 +158,8 @@ mod terminal_tab_drag_tests;
 mod terminal_tests;
 #[cfg(test)]
 mod tmp_tests;
+#[cfg(test)]
+mod welcome_rule_tests;
 #[cfg(all(test, feature = "window"))]
 mod window_frontend_tests;
 #[cfg(test)]

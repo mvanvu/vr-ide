@@ -82,10 +82,23 @@ pub enum WelcomeHit {
     ConnectSsh,
 }
 
-/// The welcome is drawn only while no tab occupies the main editor area: no file tab and no
-/// editor-strip terminal tab. A terminal tab in the bottom or right panel does not hide it.
+/// Panels the screen may hold for the welcome to be one of them.
+const MAX_PANELS: usize = 2;
+
+/// The one rule every caller uses: no tab, no left column, and at most [`MAX_PANELS`] panels.
 pub fn visible(app: &App) -> bool {
-    app.docs.is_empty() && app.terminal.editor.is_empty()
+    if !app.docs.is_empty() || !app.terminal.editor.is_empty() {
+        return false;
+    }
+    // A screen too narrow for the column does not show it, whatever was asked.
+    let column = (app.changes.shown || app.explorer.visible)
+        && app
+            .frame_area
+            .is_none_or(|a| crate::ui::layout::explorer_width(a.width) > 0);
+    let panels = 1
+        + usize::from(app.terminal.visible)
+        + usize::from(crate::ui::find_bar::field_rows(app) > 0);
+    !column && panels <= MAX_PANELS
 }
 
 struct Palette {

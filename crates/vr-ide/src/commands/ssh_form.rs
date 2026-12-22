@@ -600,6 +600,20 @@ pub fn handle_paste(app: &mut App, text: &str) -> bool {
     true
 }
 
+/// A left click at the cell would act on the open form or its discard question.
+pub(crate) fn click_target(app: &App, x: u16, y: u16, now: Instant) -> bool {
+    let Some(form) = app.ssh.form.open.as_ref() else {
+        return false;
+    };
+    if app.ssh.form.saving.is_some() {
+        return false;
+    }
+    match &form.discard {
+        Some(d) => d.click_target(x, y, now),
+        None => form.dialog.click_target(x, y),
+    }
+}
+
 /// A mouse event while the form is open; the form is modal, so a click outside does nothing.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent, now: Instant) -> bool {
     let Some(form) = app.ssh.form.open.as_mut() else {

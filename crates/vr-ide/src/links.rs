@@ -65,6 +65,9 @@ pub struct Links {
     /// modifier-only pointer update finds its pane here.
     term_grid: Cell<Option<Rect>>,
     ssh_grid: Cell<Option<Rect>>,
+    /// [`click_target`]'s last cell and answer: a lookup reads `/proc` and the disk, and the
+    /// pointer is asked on every step of the event loop.
+    asked: Cell<Option<(Position, bool)>>,
 }
 
 impl Links {
@@ -131,8 +134,13 @@ impl Hover {
             .all(|(s, text)| span_text(grid, s) == *text)
     }
 
+    /// What [`Hover::same`] compares, as a value to keep.
+    pub(crate) fn key(&self) -> String {
+        format!("{:?}{:?}{:?}", self.pane, self.cells, self.target)
+    }
+
     /// The same link: the same pane, cells, text and target.
-    fn same(&self, other: &Hover) -> bool {
+    pub(crate) fn same(&self, other: &Hover) -> bool {
         self.pane == other.pane && self.cells == other.cells && self.target == other.target
     }
 }
@@ -270,6 +278,7 @@ pub(crate) fn underline(
 pub(crate) fn frame_start(links: &Links) {
     links.term_grid.set(None);
     links.ssh_grid.set(None);
+    links.asked.set(None);
     if let Some(h) = &links.hover {
         h.line.borrow_mut().take();
     }
@@ -319,6 +328,32 @@ pub(crate) fn follow_modifiers(app: &mut App, ev: &MouseEvent) {
             return;
         }
     }
+}
+
+/// With ctrl held, a left click at the cell of a drawn terminal grid would open a link.
+pub(crate) fn click_target(app: &App, column: u16, row: u16, mods: KeyModifiers) -> bool {
+    if !mods.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+    let at = Position::new(column, row);
+    if let Some((cell, found)) = app.links.asked.get()
+        && cell == at
+    {
+        return found;
+    }
+    let ev = MouseEvent {
+        kind: MK::Down(MB::Left),
+        column,
+        row,
+        modifiers: mods,
+    };
+    let found = [Pane::Terminal, Pane::Ssh].into_iter().any(|pane| {
+        app.links
+            .grid_rect(pane)
+            .is_some_and(|r| r.contains(at) && hit(app, pane, &ev, r).is_some())
+    });
+    app.links.asked.set(Some((at, found)));
+    found
 }
 
 /// `target` cut to what fits a row of `width` cells beside the " → " marker: the scheme and host
