@@ -1824,8 +1824,9 @@ fn real_sshd_unknown_host_key_asks_and_changed_key_blocks() {
     );
 }
 
-/// Set in the child process of the test below, whose `HOME` is its own.
+/// The private `HOME` of the child process of the test below: its path, under this prefix.
 const OWN_HOME: &str = "VR_E2E_OWN_HOME";
+const OWN_HOME_PREFIX: &str = "e2h-";
 
 /// AC-5, key in `~/.ssh/known_hosts`: the command offered removes the old key and no other, and
 /// the next connect asks about the new one. vr-ide finds that file through `HOME`, so the case
@@ -1837,12 +1838,22 @@ fn real_sshd_changed_key_in_the_default_file_offers_a_command_that_works() {
     let Some(built) = can_run(test, false, true) else {
         return;
     };
-    if std::env::var_os(OWN_HOME).is_none() {
-        let home = tempfile::Builder::new().prefix("e2h-").tempdir().unwrap();
+    // The child writes `known_hosts` under `HOME`, so a variable that happens to be set must
+    // never select it: only a temp home named by it does.
+    let own_home = std::env::var_os("HOME").map(PathBuf::from).filter(|home| {
+        std::env::var_os(OWN_HOME).is_some_and(|v| v == home.as_os_str())
+            && (home.file_name()).is_some_and(|n| n.to_string_lossy().starts_with(OWN_HOME_PREFIX))
+    });
+    let Some(own_home) = own_home else {
+        let tmp = tempfile::Builder::new()
+            .prefix(OWN_HOME_PREFIX)
+            .tempdir()
+            .unwrap();
+        let home = tmp.path().canonicalize().unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--nocapture"])
-            .env("HOME", home.path().canonicalize().unwrap())
-            .env(OWN_HOME, "1")
+            .env("HOME", &home)
+            .env(OWN_HOME, &home)
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
@@ -1852,7 +1863,7 @@ fn real_sshd_changed_key_in_the_default_file_offers_a_command_that_works() {
             String::from_utf8_lossy(&out.stderr)
         );
         return;
-    }
+    };
 
     let keys = tempfile::Builder::new().prefix("e2k-").tempdir().unwrap();
     let dir = keys.path().canonicalize().unwrap();
@@ -1863,7 +1874,9 @@ fn real_sshd_changed_key_in_the_default_file_offers_a_command_that_works() {
         authorized: vec![key.with_extension("pub")],
         identity: Some(key.clone()),
     });
-    let ssh_dir = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".ssh");
+    let ssh_dir = own_home.join(".ssh");
+    // Fails on an existing `.ssh`: no `known_hosts` that was there before is ever written.
+    fs::create_dir(&ssh_dir).unwrap();
     private_dir(&ssh_dir);
     let file = ssh_dir.join("known_hosts");
     let config = sshd.dir.join("ssh_config");
