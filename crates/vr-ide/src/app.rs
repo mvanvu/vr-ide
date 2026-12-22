@@ -1995,6 +1995,15 @@ impl App {
                 && ev.row < r.y + r.height
         };
         self.dirty = true;
+        let overlay = self.dialog.is_some()
+            || self.ssh.form.open.is_some()
+            || self.folder_picker.is_some()
+            || self.explorer.menu.is_some()
+            || self.palette.is_some()
+            || inside(self.layout.notice);
+        if overlay && ev.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.media.overlay_press = Some(self.now());
+        }
         if self.dialog.is_some() {
             let outcome = commands::dialog::handle_mouse(self, &ev, self.now());
             self.answer_dialog(outcome);

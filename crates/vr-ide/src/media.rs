@@ -120,6 +120,8 @@ pub struct Media {
     next_job: u64,
     /// The last cell of a pan by mouse.
     pub(crate) drag: Option<(u16, u16)>,
+    /// The last left press on something in front of the tabs (a dialog, a menu, the palette).
+    pub(crate) overlay_press: Option<Instant>,
     /// The picture of the last frame, for the window to draw over its cells.
     pub(crate) placed: Option<Placed>,
     /// The system said that nothing of the window is on the screen; `false` when it never says.
@@ -152,6 +154,7 @@ impl Default for Media {
             clock: 0,
             next_job: 0,
             drag: None,
+            overlay_press: None,
             placed: None,
             window_unseen: false,
         }
@@ -1589,8 +1592,8 @@ pub(crate) fn handle_key(app: &mut App, key: &KeyEvent, held: bool) -> bool {
 }
 
 /// The wheel zooms, a drag pans, a press on a video's cover or link plays it and one on an SVG's
-/// label opens its text, but not the second press of a double click that opened the tab; true when
-/// the event was the tab's, so nothing reaches the empty document under it.
+/// label opens its text, but not the second press of a double click that opened or uncovered the
+/// tab; true when the event was the tab's, so nothing reaches the empty document under it.
 pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     // A release that ends no pan ends a text selection begun before this tab came up.
     if ev.kind == MouseEventKind::Up(MouseButton::Left) && app.media.drag.take().is_none() {
@@ -1602,7 +1605,10 @@ pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     let at = (ev.column, ev.row).into();
     let inside = app.layout.editor.contains(at);
     let press = inside && ev.kind == MouseEventKind::Down(MouseButton::Left);
-    let meant = tab(app, i).is_some_and(|t| !t.just_opened(app.now()));
+    let now = app.now();
+    let uncovered = (app.media.overlay_press)
+        .is_some_and(|at| now.saturating_duration_since(at) <= DOUBLE_CLICK);
+    let meant = !uncovered && tab(app, i).is_some_and(|t| !t.just_opened(now));
     if tab(app, i).is_some_and(|t| t.kind == Kind::Video) {
         if press && meant && app.media.play_at.iter().any(|r| r.contains(at)) {
             play(app, i);

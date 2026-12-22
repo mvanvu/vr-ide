@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -27,6 +27,7 @@ use crate::app::{App, ENTER_REPEAT_GAP, Focus};
 use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
 use crate::commands::palette::{self, PaletteItem};
+use crate::folder_picker::DOUBLE_CLICK;
 use crate::media;
 use crate::media::testing::{
     cover_with, decode_with, has_picture, image, kept_tabs, opening, play_with, set_end_wait,
@@ -38,6 +39,7 @@ use crate::place_jobs;
 use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
 use crate::theme::{ColorDepth, Theme};
+use crate::ui::dialog::DialogWidget;
 use crate::ui::safe_text::is_unsafe_char;
 
 const MP4: &[u8] = b"\0\0\0\x20ftypisom\0\0\x02\0";
@@ -123,21 +125,9 @@ impl Fx {
 
     /// Opens `name` with a press on its row in the file palette at `at`.
     fn press_in_palette(&mut self, name: &str, at: Instant) {
+        self.app.index_place = self.place;
         let app = &mut self.app;
-        palette::open(app);
-        app.index_place = self.place;
-        app.palette.as_mut().unwrap().items = vec![PaletteItem {
-            name: "",
-            title: name.into(),
-            path: Some(self.dir.join(name)),
-            detail: String::new(),
-            keys: String::new(),
-            hits: Vec::new(),
-        }];
-        draw(app);
-        let list = app.palette.as_ref().unwrap().list_area;
-        mouse_at(app, PRESS, (list.x + 1, list.y), at);
-        assert!(app.palette.is_none());
+        press_row(app, "", Some(self.dir.join(name)), at);
         let path = app.docs[app.active].path.as_deref();
         assert_eq!(path, Some(self.dir.join(name).as_path()));
     }
@@ -258,25 +248,47 @@ fn mouse_at(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16), at: 
     );
 }
 
+/// Presses the only row of an open palette: the command `name`, or the file `path`.
+fn press_row(app: &mut App, name: &'static str, path: Option<PathBuf>, at: Instant) {
+    palette::open(app);
+    app.palette.as_mut().unwrap().items = vec![PaletteItem {
+        name,
+        title: "row".into(),
+        path,
+        detail: String::new(),
+        keys: String::new(),
+        hits: Vec::new(),
+    }];
+    draw(app);
+    let list = app.palette.as_ref().unwrap().list_area;
+    mouse_at(app, PRESS, (list.x + 1, list.y), at);
+    assert!(app.palette.is_none());
+}
+
 fn middle(r: Rect) -> (u16, u16) {
     (r.x + r.width / 2, r.y + r.height / 2)
 }
 
 const PRESS: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
 
-/// Held covers: each says it began and ends only once its worker is cancelled.
+/// Held covers: each says it began and ends only once its worker is cancelled. Counts the ends
+/// that came while the file was still there.
 fn hold_covers(app: &mut App) -> (Receiver<()>, Arc<AtomicUsize>) {
     let (tell, began) = mpsc::channel();
     let tell = Mutex::new(tell);
     let ended = Arc::new(AtomicUsize::new(0));
     let count = ended.clone();
-    cover_with(app, move |_, cancel: &AtomicBool| {
+    cover_with(app, move |file: &Path, cancel: &AtomicBool| {
         let _ = tell.lock().unwrap().send(());
         let end = Instant::now() + PATIENCE;
         while !cancel.load(Ordering::SeqCst) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(1));
         }
-        count.fetch_add(1, Ordering::SeqCst);
+        // Long enough for an exit that does not wait to delete the server video's copy first.
+        std::thread::sleep(Duration::from_millis(200));
+        if file.exists() {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
         Err(MediaError::Cancelled)
     });
     (began, ended)
@@ -452,6 +464,47 @@ fn the_second_press_of_a_double_click_that_opened_the_tab_starts_no_player() {
             fx.open_note();
             now += Duration::from_secs(10);
         }
+    }
+}
+
+/// The video was opened long before; the first press took what was in front of it.
+#[test]
+fn the_second_press_of_a_double_click_that_uncovered_the_tab_starts_no_player() {
+    for by_dialog in [false, true] {
+        let mut fx = local("a.mp4", MP4);
+        cover_with(&mut fx.app, |_, _| Ok(cover((40, 20), None)));
+        let played = note_plays(&mut fx.app);
+        fx.open_note();
+        fx.open("a.mp4");
+        let app = &mut fx.app;
+        app.set_active(0);
+        let now = Instant::now() + Duration::from_secs(60);
+        if by_dialog {
+            app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+            app.run_command("file.close", CmdArgs::None);
+            draw(app);
+            let Some(DialogWidget::Confirm(d)) = app.dialog.as_ref().map(|d| &d.widget) else {
+                panic!("no question");
+            };
+            let discard = middle(d.button_areas[1]);
+            mouse_at(app, PRESS, discard, now);
+            assert!(app.dialog.is_none() && app.docs.len() == 1);
+        } else {
+            press_row(app, "tab.next", None, now);
+            assert_eq!(app.active, 1);
+        }
+        show(app);
+        let [cover, link] = app.media.play_at[..] else {
+            panic!("no cover and link");
+        };
+        for part in [cover, link] {
+            mouse_at(app, PRESS, middle(part), now + Duration::from_millis(200));
+            assert!(!opening(app, app.active), "{by_dialog}: {part:?}");
+        }
+        let after = now + DOUBLE_CLICK + Duration::from_millis(1);
+        mouse_at(app, PRESS, middle(cover), after);
+        landed(app);
+        assert_eq!(plays(&played), 1, "{by_dialog}");
     }
 }
 
