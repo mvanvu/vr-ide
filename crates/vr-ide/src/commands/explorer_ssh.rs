@@ -406,8 +406,5 @@ pub fn has_status(state: &ConnState) -> bool {
 /// The state lists the connection's tree under its row. A dropped place has no rows until its link
 /// is up again, so while it reconnects only the row and its status line show.
 pub fn lists_tree(state: &ConnState) -> bool {
-    matches!(
-        state,
-        ConnState::Connected { .. } | ConnState::Busy(Busy::Reconnecting { .. })
-    )
+    matches!(state, ConnState::Connected { .. })
 }

@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
-assertion_line: 3617
 expression: term.backend()
 ---
 "KHÔNG GIAN LÀM … +   a.rs x                                                     "
@@ -8,10 +7,10 @@ expression: term.backend()
 "│ ▸ src                                                                         "
 "│ ● local-only.txt                                                              "
 "SSH              +                                                              "
-"▾ ◌ web-prod                                                                    "
+"▸ ◌ web-prod                                                                    "
 "  thử lại 2/3                                                                   "
-"│ ▸ src                                                                         "
-"│ ● server-only.txt                                                             "
+"                                                                                "
+"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

@@ -1084,6 +1084,10 @@ impl Explorer {
                 r.first_path().to_path_buf(),
             )
         });
+        let keep_conn = match self.current().and_then(|r| r.ssh.as_ref()) {
+            Some(SshRowKind::Connection(id)) => Some(*id),
+            _ => None,
+        };
         let mut rows = Vec::new();
         self.push_workspace_rows(&mut rows);
         self.push_ssh_rows(&mut rows);
@@ -1091,15 +1095,19 @@ impl Explorer {
         self.rows = rows;
         // The same row, else the compact row that now holds its folder (a chain that grew or
         // shrank keeps the cursor on the folder it was on).
+        // A connection's row changes form with its tree: it is followed by id, not by path.
         let kept = keep.and_then(|(place, header, p, first)| {
             let at = |f: &dyn Fn(&Row) -> bool| {
                 self.rows
                     .iter()
                     .position(|r| r.place == place && r.header == header && f(r))
             };
-            at(&|r| r.path == p)
+            keep_conn
+                .and_then(|id| self.connection_row(id))
+                .or_else(|| at(&|r| r.path == p))
                 .or_else(|| at(&|r| r.stands_for(&p)))
                 .or_else(|| at(&|r| r.stands_for(&first)))
+                .or_else(|| self.row_of_down_place(place))
         });
         self.cursor = kept.unwrap_or(old.min(self.rows.len().saturating_sub(1)));
         if kept.is_none() {
@@ -1124,6 +1132,18 @@ impl Explorer {
         if self.selected.is_empty() {
             self.sel_place = None;
         }
+    }
+
+    fn connection_row(&self, id: crate::ssh_conn::model::ConnId) -> Option<usize> {
+        (self.rows.iter()).position(|r| r.ssh == Some(SshRowKind::Connection(id)))
+    }
+
+    /// The row of the connection that holds `place`, while that place is down.
+    fn row_of_down_place(&self, place: PlaceId) -> Option<usize> {
+        self.section(place).filter(|s| !s.live)?;
+        let conns = &self.ssh.as_ref()?.conns;
+        let id = conns.iter().find(|c| c.place == Some(place))?.id;
+        self.connection_row(id)
     }
 
     /// With a folder open, moves a cursor that sits on a section row (header or add row) to
@@ -1207,12 +1227,12 @@ impl Explorer {
                     )
                 });
                 // A place of the connection is never a section of its own, whatever its state; its
-                // tree shows only while the state lists it (S1-e, A10).
-                let section = c.place.and_then(|p| self.section(p)).filter(|s| s.live);
+                // tree shows only while its link is up and the state lists it.
+                let section = c.place.and_then(|p| self.section(p));
                 if let Some(s) = section {
                     owned.insert(s.place);
                 }
-                let tree = section.filter(|_| super::explorer_ssh::lists_tree(&c.state));
+                let tree = section.filter(|s| s.live && super::explorer_ssh::lists_tree(&c.state));
                 if let Some(s) = tree {
                     let mut srows = s.tree.own_rows().into_iter();
                     let first = srows.next();

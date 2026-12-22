@@ -1736,3 +1736,63 @@ fn a_question_that_another_dialog_replaced_is_asked_again() {
     });
     assert_eq!(tries.load(Ordering::SeqCst), 0);
 }
+
+/// The real drop: the link is stalled while the question is open, then given up, with the place
+/// kept live in the window; its folders draw no row of their own either time.
+#[test]
+fn a_dropped_link_leaves_only_the_connection_row() {
+    use crate::commands::explorer_ssh::{SshConn, SshRowKind, SshView};
+    use crate::ssh_conn::model::{ConnId, ConnState, Fail};
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    let place = fx.place;
+    crate::commands::explorer::ensure_loaded(&mut app);
+    let show = |app: &mut App, state| {
+        app.explorer.set_ssh(Some(SshView {
+            store_refused: None,
+            conns: vec![SshConn {
+                id: ConnId([1; 16]),
+                name: "web".into(),
+                user: None,
+                host: "example.com".into(),
+                state,
+                place: Some(place),
+            }],
+        }));
+    };
+    let folder_rows = |app: &App| {
+        (app.explorer.rows.iter())
+            .filter(|r| r.place == place && !r.header)
+            .count()
+    };
+    let has_row = |app: &App| {
+        (app.explorer.rows.iter()).any(|r| r.ssh == Some(SshRowKind::Connection(ConnId([1; 16]))))
+    };
+    show(&mut app, ConnState::Connected { place });
+    assert!(folder_rows(&app) > 0, "listed while up");
+    {
+        let SshState::Live(live) = &mut app.places.ssh_mut(place).unwrap().state else {
+            panic!("live");
+        };
+        let fs = RemoteFs::new(live.remote.clone());
+        let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+        live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+    }
+    fx.handle.kill();
+    settle(&mut app, "the question", |a| asked(a) == Some(place));
+    crate::commands::explorer::sync_places(&mut app);
+    assert_eq!(folder_rows(&app), 0, "while the question is open");
+    assert!(has_row(&app));
+    answer(&mut app, 0);
+    settle(&mut app, "the give-up", |a| {
+        matches!(link_state(a, place), Some(LinkState::Failed(_)))
+    });
+    crate::commands::explorer::sync_places(&mut app);
+    let offline = ConnState::Failed {
+        fail: Fail::Offline,
+        details: None,
+    };
+    show(&mut app, offline);
+    assert_eq!(folder_rows(&app), 0, "offline");
+    assert!(has_row(&app));
+}
