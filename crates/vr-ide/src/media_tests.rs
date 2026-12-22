@@ -235,7 +235,7 @@ fn snap(dir: &Path) -> Snap {
 }
 
 /// Runs the app until every place job is applied.
-fn quiet(app: &mut App) {
+pub(crate) fn quiet(app: &mut App) {
     let end = Instant::now() + PATIENCE;
     while place_jobs::pending(app) > 0 {
         assert!(Instant::now() < end, "a place job never finished");
@@ -244,20 +244,21 @@ fn quiet(app: &mut App) {
     }
 }
 
-fn draw_in(app: &mut App, theme: &Theme, w: u16, h: u16) -> Buffer {
+pub(crate) fn draw_in(app: &mut App, theme: &Theme, w: u16, h: u16) -> Buffer {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     t.draw(|f| crate::ui::render_with(f, app, theme)).unwrap();
     t.backend().buffer().clone()
 }
 
-fn draw(app: &mut App) -> Buffer {
+pub(crate) fn draw(app: &mut App) -> Buffer {
     draw_in(app, &Theme::with_depth(ColorDepth::TrueColor), 100, 30)
 }
 
 /// Draws and takes the answers until a frame starts no more work.
-fn show(app: &mut App) -> Buffer {
+pub(crate) fn show_in(app: &mut App, w: u16) -> Buffer {
+    let theme = Theme::with_depth(ColorDepth::TrueColor);
     for _ in 0..10 {
-        let buf = draw(app);
+        let buf = draw_in(app, &theme, w, 30);
         if !working(app, app.active) {
             return buf;
         }
@@ -266,11 +267,15 @@ fn show(app: &mut App) -> Buffer {
     panic!("every frame starts new work");
 }
 
+pub(crate) fn show(app: &mut App) -> Buffer {
+    show_in(app, 100)
+}
+
 fn row(buf: &Buffer, y: u16) -> String {
     (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
 }
 
-fn screen(buf: &Buffer) -> String {
+pub(crate) fn screen(buf: &Buffer) -> String {
     let rows: Vec<String> = (0..buf.area.height).map(|y| row(buf, y)).collect();
     rows.join("\n")
 }
@@ -280,7 +285,7 @@ fn unsafe_text(s: &str) -> bool {
 }
 
 /// A picture that tells which bytes it was made from: as wide as they are many.
-fn by_len(bytes: &[u8]) -> Image {
+pub(crate) fn by_len(bytes: &[u8]) -> Image {
     let own = (bytes.len() as u32, 4);
     image(own, own, 1)
 }
@@ -778,22 +783,21 @@ fn a_file_renamed_while_it_loads_is_read_under_its_new_name() {
 
 // ---- ways to open one (AC-1) -------------------------------------------------------------------
 
-/// The explorer row of `name` in the fixture's place, once its folder is listed. A server's late
-/// listing is announced to a watch only, so the folder is asked again after the watch is there.
-fn listed_row(fx: &mut Fx, name: &str) -> usize {
-    let path = fx.dir.join(name);
-    fx.app.ensure_place_watches();
-    fx.app.explorer.reload_all();
+/// The explorer row of `path` in `place`, once its folder is listed. A server's late listing is
+/// announced to a watch only, so the folder is asked again after the watch is there.
+pub(crate) fn listed_row(app: &mut App, place: PlaceId, path: &Path) -> usize {
+    app.ensure_place_watches();
+    app.explorer.reload_all();
     let end = Instant::now() + PATIENCE;
     loop {
-        let row = (fx.app.explorer.rows.iter())
-            .position(|r| r.place == fx.place && !r.header && r.path == path);
+        let row = (app.explorer.rows.iter())
+            .position(|r| r.place == place && !r.header && r.path == path);
         if let Some(i) = row {
             return i;
         }
-        assert!(Instant::now() < end, "{name} was never listed");
+        assert!(Instant::now() < end, "{path:?} was never listed");
         std::thread::sleep(Duration::from_millis(1));
-        fx.app.drain_fs_events();
+        app.drain_fs_events();
     }
 }
 
@@ -810,7 +814,8 @@ fn enter_on_an_explorer_row_opens_the_picture_of_its_place() {
     for mut fx in both(&[("photo.png", b"the right bytes")]) {
         log_decodes(&mut fx.app);
         fx.app.explorer.visible = true;
-        fx.app.explorer.cursor = listed_row(&mut fx, "photo.png");
+        let path = fx.dir.join("photo.png");
+        fx.app.explorer.cursor = listed_row(&mut fx.app, fx.place, &path);
         fx.app.focus = Focus::Explorer;
         key(&mut fx.app, KeyCode::Enter);
         quiet(&mut fx.app);
@@ -980,7 +985,9 @@ fn a_link_out_of_the_servers_folder_is_read_only_after_a_yes() {
     assert!(fx.app.dialog.is_none() && has_picture(&fx.app, 0));
 }
 
-fn session_window(state: &Path) -> App {
+/// A window as a start with the session kept in `state` makes it; `before` sets fakes ahead of
+/// the restore.
+pub(crate) fn session_window(state: &Path, before: impl FnOnce(&mut App)) -> App {
     let started = crate::session::start(state);
     let mut app = App::with_workspace(
         started.workspace,
@@ -989,6 +996,7 @@ fn session_window(state: &Path) -> App {
         Box::new(crate::clipboard::MemoryClipboard::new()),
     );
     app.terminal.shell = Some(PathBuf::from("/bin/sh"));
+    before(&mut app);
     crate::session::restore(&mut app, started.restore);
     app
 }
@@ -999,7 +1007,7 @@ fn thirty_restored_pictures_decode_only_the_one_shown() {
     let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), n.as_bytes())).collect();
     let fx = local(&files);
     let state = fx.dir.parent().unwrap().join("state");
-    let mut app = session_window(&state);
+    let mut app = session_window(&state, |_| {});
     app.add_root(&fx.dir).unwrap();
     for n in &names {
         app.open_path(&fx.dir.join(n)).unwrap();
@@ -1009,7 +1017,7 @@ fn thirty_restored_pictures_decode_only_the_one_shown() {
     crate::commands::terminal::shutdown(&mut app);
     drop(app);
 
-    let mut app = session_window(&state);
+    let mut app = session_window(&state, |_| {});
     let log = log_decodes(&mut app);
     assert_eq!(app.docs.len(), 30, "{}", notices(&app));
     assert!((0..30).all(|i| media::is(&app, i)));

@@ -17,10 +17,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::{Terminal, backend::TestBackend};
 use vr_core::place::At;
 use vr_core::{DiskState, FsEvent};
-use vr_media::{Image, MediaError};
+use vr_media::MediaError;
 use vr_remote::testkit::ServerHandle;
 use vr_term::{Cell, Grid, TermStatus};
 
@@ -32,8 +31,9 @@ use crate::commands::find;
 use crate::commands::terminal::TermTab;
 use crate::explorer_tests::{TwoPlaces, two_places};
 use crate::media;
-use crate::media::testing::{
-    cover_with, decode_with, has_picture, image, kept_tabs, opening, play_with, settle, working,
+use crate::media::testing::{cover_with, decode_with, has_picture, kept_tabs, opening, play_with};
+use crate::media_tests::{
+    by_len, draw, draw_in, listed_row, quiet, screen, session_window, show, show_in,
 };
 use crate::place_jobs;
 use crate::places::{Live, PlaceId, SshState};
@@ -42,6 +42,7 @@ use crate::remote_explorer_tests::snapshot as tree_of;
 use crate::search_tests::wait_search;
 use crate::session;
 use crate::slash_tests::{key, notices, titles, typ};
+use crate::theme::{ColorDepth, Theme};
 use crate::ui::dialog::Outcome;
 
 /// "needle" is in line 2, from column 10.
@@ -245,54 +246,6 @@ impl Fx {
     }
 }
 
-/// Runs the app until every place job is applied.
-fn quiet(app: &mut App) {
-    let end = Instant::now() + PATIENCE;
-    while place_jobs::pending(app) > 0 {
-        assert!(Instant::now() < end, "a place job never finished");
-        std::thread::sleep(Duration::from_millis(1));
-        app.tick(Instant::now());
-    }
-}
-
-fn draw_in(app: &mut App, w: u16, h: u16) -> Buffer {
-    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-    t.draw(|f| crate::ui::render(f, app)).unwrap();
-    t.backend().buffer().clone()
-}
-
-fn draw(app: &mut App) -> Buffer {
-    draw_in(app, 100, 30)
-}
-
-/// Draws and takes the answers until a frame starts no more work.
-fn show_in(app: &mut App, w: u16) -> Buffer {
-    for _ in 0..10 {
-        let buf = draw_in(app, w, 30);
-        if !working(app, app.active) {
-            return buf;
-        }
-        settle(app, app.active);
-    }
-    panic!("every frame starts new work");
-}
-
-fn show(app: &mut App) -> Buffer {
-    show_in(app, 100)
-}
-
-fn screen(buf: &Buffer) -> String {
-    let row = |y| (0..buf.area.width).map(move |x| buf[(x, y)].symbol());
-    let rows: Vec<String> = (0..buf.area.height).map(|y| row(y).collect()).collect();
-    rows.join("\n")
-}
-
-/// A picture that tells which bytes it was made from: as wide as they are many.
-fn by_len(bytes: &[u8]) -> Image {
-    let own = (bytes.len() as u32, 4);
-    image(own, own, 1)
-}
-
 /// Decoders that wait until this is finished or dropped.
 struct Held {
     began: Receiver<()>,
@@ -379,27 +332,11 @@ fn find_row(fx: &Fx, name: &str) -> Option<usize> {
         .position(|r| r.place == fx.place && !r.header && r.path == path)
 }
 
-/// The explorer row of `name` in the place under test, once its folder is listed. A server's
-/// late listing is announced to a watch only, so the folder is asked again after the watch is
-/// there.
-fn listed_row(fx: &mut Fx, name: &str) -> usize {
-    fx.t.app.explorer.visible = true;
-    fx.t.app.ensure_place_watches();
-    fx.t.app.explorer.reload_all();
-    let end = Instant::now() + PATIENCE;
-    loop {
-        if let Some(i) = find_row(fx, name) {
-            return i;
-        }
-        assert!(Instant::now() < end, "{name} was never listed");
-        std::thread::sleep(Duration::from_millis(1));
-        fx.t.app.drain_fs_events();
-    }
-}
-
 /// Right-clicks the drawn row of `name`.
 fn open_menu(fx: &mut Fx, name: &str) {
-    let i = listed_row(fx, name);
+    fx.t.app.explorer.visible = true;
+    let path = fx.path(name);
+    let i = listed_row(&mut fx.t.app, fx.place, &path);
     let (path, place) = (fx.path(name), fx.place);
     let app = &mut fx.t.app;
     app.explorer.cursor = i;
@@ -1375,7 +1312,7 @@ fn ctrl_click_link(app: &mut App, line: &str) {
     app.terminal.tabs = vec![TermTab::fake(grid, "sh", TermStatus::Running)];
     app.terminal.visible = true;
     app.focus = Focus::Terminal;
-    let buf = draw_in(app, 120, 40);
+    let buf = draw_in(app, &Theme::with_depth(ColorDepth::TrueColor), 120, 40);
     let start = (0..buf.area.height).find_map(|y| {
         let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
         let x = (0..row.len()).find(|&x| row[x..].concat().starts_with(line))?;
@@ -1590,9 +1527,9 @@ fn the_label_works_in_every_state_of_the_picture_and_in_a_narrow_window() {
                 let app = &mut fx.t.app;
                 let buf = match &held {
                     Some(held) => {
-                        draw_in(app, width, 30);
+                        draw_in(app, &Theme::with_depth(ColorDepth::TrueColor), width, 30);
                         held.wait();
-                        draw_in(app, width, 30)
+                        draw_in(app, &Theme::with_depth(ColorDepth::TrueColor), width, 30)
                     }
                     None => show_in(app, width),
                 };
@@ -1692,23 +1629,15 @@ fn a_pan_ends_with_the_button_when_the_text_replaced_the_picture() {
 
 // ---- session -------------------------------------------------------------------------------------
 
-/// A window as a start with the session kept in `state` makes it; `before` sets the fakes ahead
-/// of the restore.
-fn session_window(state: &Path, before: impl FnOnce(&mut App)) -> App {
-    let started = session::start(state);
-    let mut app = App::with_workspace(
-        started.workspace,
-        vr_config::Keymap::load(None).0,
-        vr_config::Settings::default(),
-        Box::new(crate::clipboard::MemoryClipboard::new()),
-    );
-    app.enter_settle = Duration::ZERO;
-    app.enter_repeat_gap = Duration::ZERO;
-    app.terminal.shell = Some(PathBuf::from("/bin/sh"));
-    decode_with(&mut app, |ask| Ok(by_len(ask.bytes)));
-    before(&mut app);
-    session::restore(&mut app, started.restore);
-    app
+/// [`session_window`] with decoders that are fakes and Enter that does not wait; `before` adds
+/// more fakes ahead of the restore.
+fn restarted(state: &Path, before: impl FnOnce(&mut App)) -> App {
+    session_window(state, |app| {
+        app.enter_settle = Duration::ZERO;
+        app.enter_repeat_gap = Duration::ZERO;
+        decode_with(app, |ask| Ok(by_len(ask.bytes)));
+        before(app);
+    })
 }
 
 fn quit(mut app: App) {
@@ -1736,7 +1665,7 @@ fn a_session_brings_an_svg_back_in_the_form_it_had() {
     ] {
         fs::write(dir.join(name), body).unwrap();
     }
-    let mut app = session_window(&state, |_| {});
+    let mut app = restarted(&state, |_| {});
     app.add_root(&dir).unwrap();
     app.open_text(&dir.join("a.svg")).unwrap();
     let doc = app.active_doc_mut().unwrap();
@@ -1757,7 +1686,7 @@ fn a_session_brings_an_svg_back_in_the_form_it_had() {
             .collect()
     };
     let (text, picture, other) = ((true, false), (false, true), (false, false));
-    let app = session_window(&state, |_| {});
+    let app = restarted(&state, |_| {});
     let said = notices(&app);
     assert_eq!(forms(&app), [text, picture, picture, other], "{said}");
     assert_eq!(app.docs[0].buffer.text().to_string(), SVG);
@@ -1768,7 +1697,7 @@ fn a_session_brings_an_svg_back_in_the_form_it_had() {
     // A file without the field.
     let old: Vec<&str> = saved.lines().filter(|l| !l.contains("as_text")).collect();
     fs::write(&file, old.join("\n")).unwrap();
-    let app = session_window(&state, |_| {});
+    let app = restarted(&state, |_| {});
     let said = notices(&app);
     assert_eq!(forms(&app), [picture, picture, picture, other], "{said}");
     quit(app);
@@ -1787,12 +1716,12 @@ fn a_restored_video_starts_no_player_until_it_is_asked_for() {
             Ok(std::thread::spawn(|| None))
         });
     };
-    let mut app = session_window(&state, fakes);
+    let mut app = restarted(&state, fakes);
     app.add_root(&dir).unwrap();
     app.open_path(&dir.join("v.mp4")).unwrap();
     quit(app);
 
-    let mut app = session_window(&state, fakes);
+    let mut app = restarted(&state, fakes);
     assert_eq!(app.docs.len(), 1, "{}", notices(&app));
     assert!(media::is(&app, 0) && !opening(&app, 0));
     show(&mut app);
