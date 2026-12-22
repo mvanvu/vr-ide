@@ -470,6 +470,10 @@ impl WindowHandler for WindowApp<'_> {
     fn ime_input(&mut self, composing: bool) {
         self.app.ime_input(composing);
     }
+
+    fn occluded(&mut self, occluded: bool) {
+        self.app.media.window_unseen = occluded;
+    }
 }
 
 /// How a window run ended.

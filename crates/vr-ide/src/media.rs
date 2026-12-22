@@ -122,6 +122,8 @@ pub struct Media {
     pub(crate) drag: Option<(u16, u16)>,
     /// The picture of the last frame, for the window to draw over its cells.
     pub(crate) placed: Option<Placed>,
+    /// The system said that nothing of the window is on the screen; `false` when it never says.
+    pub(crate) window_unseen: bool,
 }
 
 impl Default for Media {
@@ -151,6 +153,7 @@ impl Default for Media {
             next_job: 0,
             drag: None,
             placed: None,
+            window_unseen: false,
         }
     }
 }
@@ -1247,6 +1250,7 @@ pub(crate) fn tick(app: &mut App, now: Instant) {
     while let Ok(l) = app.media.launched.1.try_recv() {
         launch_over(app, l);
     }
+    let unseen = app.media.window_unseen;
     let Some(tab) = visible(app).and_then(|i| tab_mut(app, i)) else {
         return;
     };
@@ -1255,7 +1259,7 @@ pub(crate) fn tick(app: &mut App, now: Instant) {
         app.dirty = true;
         return;
     }
-    if tab.next_frame.is_some_and(|at| at > now) {
+    if unseen || tab.next_frame.is_some_and(|at| at > now) {
         return;
     }
     let step = usize::from(tab.next_frame.is_some());
@@ -1271,8 +1275,12 @@ pub(crate) fn tick(app: &mut App, now: Instant) {
     app.dirty |= step > 0;
 }
 
-/// When the shown animation needs its next frame; `None` for a still picture or a hidden tab.
+/// When the shown animation needs its next frame; `None` for a still picture, a hidden tab or a
+/// window that is not on the screen.
 pub(crate) fn next_wake(app: &App, now: Instant) -> Option<Duration> {
+    if app.media.window_unseen {
+        return None;
+    }
     let tab = tab(app, visible(app)?)?;
     tab.picture().filter(|s| s.frames.len() > 1)?;
     Some(tab.next_frame?.saturating_duration_since(now))
@@ -1841,6 +1849,18 @@ pub(crate) mod testing {
         ensure(&mut app, 0, (80, 40));
         settle(&mut app, 0);
         assert!(has_picture(&app, 0));
+    }
+
+    #[test]
+    fn a_read_is_tried_again_also_while_nobody_sees_the_window() {
+        let (_dir, mut app) = app_with(&["a.png"]);
+        answer(&mut app, 0, Out::Failed(Failure::NotConnected));
+        app.media.window_unseen = true;
+        tick(&mut app, Instant::now());
+        assert_eq!(message(&app, 0), app.t("media.not_connected"));
+        app.dirty = false;
+        tick(&mut app, Instant::now() + RETRY);
+        assert!(app.dirty, "a frame is drawn for the next try");
     }
 
     #[test]

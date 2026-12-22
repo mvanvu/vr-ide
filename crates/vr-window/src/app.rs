@@ -134,6 +134,9 @@ pub trait WindowHandler {
     ///
     /// [`step`]: WindowHandler::step
     fn ime_input(&mut self, _composing: bool) {}
+    /// Nothing of the window is on the screen any more, or some of it is again. Wayland, Windows
+    /// and a composited X11 desktop never say so: without a call the window counts as visible.
+    fn occluded(&mut self, _occluded: bool) {}
 }
 
 /// Opens the window and runs until a step quits (or presenting or the display fails). Returns
@@ -425,6 +428,7 @@ impl<H: WindowHandler> ApplicationHandler for Runner<'_, H> {
                 live.relayout(size);
             }
             WindowEvent::RedrawRequested => live.full_present = true,
+            WindowEvent::Occluded(occluded) => self.handler.occluded(occluded),
             WindowEvent::Focused(focused) => {
                 live.control.focused = focused;
                 if !focused {

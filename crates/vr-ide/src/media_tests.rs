@@ -1537,6 +1537,63 @@ fn a_hidden_animation_neither_moves_nor_wakes_the_loop() {
     assert!(!fx.app.dirty);
 }
 
+/// What the window system says about the window, through the window's own handler.
+#[cfg(feature = "window")]
+fn occluded(app: &mut App, occluded: bool) {
+    use vr_window::app::WindowHandler;
+    crate::window_frontend::WindowApp::new(app).occluded(occluded);
+}
+
+#[cfg(feature = "window")]
+#[test]
+fn a_window_nobody_sees_moves_no_animation_until_it_is_seen_again() {
+    let delay = Duration::from_millis(50);
+    let mut fx = animation(delay);
+    let app = &mut fx.app;
+    let mut now = Instant::now() + Duration::from_secs(60);
+    media::tick(app, now);
+    assert_eq!(
+        media::next_wake(app, now),
+        Some(delay),
+        "visible until the system says otherwise"
+    );
+    let at = frame(app, 0);
+    occluded(app, true);
+    app.dirty = false;
+    for _ in 0..3 {
+        now += Duration::from_secs(1);
+        media::tick(app, now);
+        assert_eq!(media::next_wake(app, now), None);
+        assert_eq!(frame(app, 0), at);
+        assert!(!app.dirty);
+    }
+    occluded(app, false);
+    media::tick(app, now);
+    assert_eq!(frame(app, 0), (at + 1) % 3);
+    assert!(app.dirty, "drawn at once");
+    assert_eq!(media::next_wake(app, now), Some(delay));
+    media::tick(app, now + delay);
+    assert_eq!(frame(app, 0), (at + 2) % 3);
+}
+
+#[test]
+fn a_window_nobody_sees_keeps_its_other_timers() {
+    let mut fx = animation(Duration::from_millis(20));
+    let app = &mut fx.app;
+    app.media.window_unseen = true;
+    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let out = crate::event_loop::step(
+        &mut t,
+        &mut crate::frontend::tests::FakeFrontend::default(),
+        &mut crate::event_loop::StepState::default(),
+        app,
+        [],
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(out.next_wake, crate::event_loop::poll_interval(app));
+}
+
 #[test]
 fn a_still_picture_never_wakes_the_loop() {
     let mut fx = large_picture();
@@ -1721,6 +1778,10 @@ fn control_and_direction_characters_of_a_name_never_reach_the_screen() {
         // A frame drops what it cannot draw: only the visible form proves the cleaning.
         let shown = safe_screen(&mut fx, "open");
         assert!(shown.contains("a^[[2J<U+202E>b^G.png"), "{shown}");
+        // The status bar shows the name too, so the tab's own cells are asked.
+        let buf = draw(&mut fx.app);
+        let tabs = tab_bar(&fx.app, &buf);
+        assert!(tabs.contains("a^[[2J<U+202E>b^G.png"), "{tabs}");
         press(&mut fx.app, "ctrl+s");
         assert!(refused(&fx.app));
         safe_screen(&mut fx, "refused save");
