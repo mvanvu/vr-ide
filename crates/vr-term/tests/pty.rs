@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use common::*;
 use vr_core::testutil::tie_to_test;
 use vr_term::{
-    Color, Copies, CursorShape, KILL_GRACE, KeyCode, KeyEvent, MAX_COPY, MAX_PENDING_INPUT, Modes,
-    SpawnOptions, TermError, TermStatus, Terminal, encode_key,
+    Color, Copied, Copies, CursorShape, KILL_GRACE, KeyCode, KeyEvent, MAX_COPY, MAX_PENDING_INPUT,
+    Modes, SpawnOptions, TermError, TermStatus, Terminal, encode_key,
 };
 
 const T: Duration = Duration::from_secs(30);
@@ -159,6 +159,10 @@ fn wait_copies(term: &Terminal) -> Copies {
     }
 }
 
+fn text(copied: Option<Copied>) -> Option<String> {
+    copied.map(|c| c.text)
+}
+
 #[test]
 fn a_program_copies_with_osc_52_and_each_text_is_taken_once() {
     let (term, wake) = spawn(
@@ -166,8 +170,12 @@ fn a_program_copies_with_osc_52_and_each_text_is_taken_once() {
     );
     wait_for(&term, &wake, T, |g| has_text(g, "done"));
     let copies = term.take_copies();
-    assert_eq!(copies.clipboard.as_deref(), Some("hello"), "the newest");
-    assert_eq!(copies.primary.as_deref(), Some("world"));
+    assert_eq!(
+        text(copies.clipboard).as_deref(),
+        Some("hello"),
+        "the newest"
+    );
+    assert_eq!(text(copies.primary).as_deref(), Some("world"));
     assert!(!copies.too_long);
     assert_eq!(term.take_copies(), Copies::default());
 }
@@ -191,7 +199,7 @@ fn osc_52_takes_no_text_over_the_limit_and_no_empty_or_broken_one() {
           printf '\033]52;c;\007\033]52;c;%%%%\007\033]52;c;/w==\007\033]52;x;aGVsbG8=\007'; echo done; sleep 20",
     );
     let copies = wait_copies(&term);
-    assert_eq!(copies.clipboard.map(|t| t.len()), Some(MAX_COPY - 1));
+    assert_eq!(text(copies.clipboard).map(|t| t.len()), Some(MAX_COPY - 1));
     assert!(!copies.too_long);
     term.write(b"\n").unwrap();
     let copies = wait_copies(&term);

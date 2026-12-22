@@ -156,6 +156,7 @@ reload = "Tải lại"
 
 [app]
 clipboard_unavailable = "không dùng được bộ nhớ tạm của hệ thống; chỉ sao chép trong vr-ide"
+primary_unavailable = "không dùng được vùng chọn chính (dán bằng nút giữa chuột)"
 kb_remedy_key = "hãy dùng bảng lệnh ({key})"
 kb_remedy = "hãy chạy chúng từ bảng lệnh"
 kb_notice = "Bàn phím: cửa sổ dòng lệnh này không gửi được một số phím; {remedy}."

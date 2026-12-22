@@ -658,8 +658,14 @@ fn remote_terminal_output_copies_to_the_clipboard_but_never_reads_it_or_sets_the
         "printf '\\033]52;c;aGVsbG8=\\007\\033]0;[SSH: bank]\\033x\\007'; echo osc-$((8*8))",
     );
     wait_text(&app, "osc-64");
-    term::refresh(&mut app);
-    assert_eq!(s.clip.get().as_deref(), Some("hello"));
+    let deadline = Instant::now() + WAIT;
+    while s.clip.get().as_deref() != Some("hello") {
+        assert!(Instant::now() < deadline, "the copy never arrived");
+        if app.terminal.take_wake() {
+            term::refresh(&mut app);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     app.terminal.tabs[0].refresh();
     let title = tab(&app).title();
     assert!(!title.contains('\u{1b}'), "{title:?}");

@@ -39,7 +39,7 @@ use crate::link::{AttachOptions, PtyControl, PtyLink, PtySignal};
 use crate::marks::{self, Mark};
 use crate::snapshot;
 use crate::types::{
-    CommandMark, Copies, Grid, MAX_COPY, Notify, SelectionKind, SpawnExtras, SpawnOptions,
+    CommandMark, Copied, Copies, Grid, MAX_COPY, Notify, SelectionKind, SpawnExtras, SpawnOptions,
     TermError, TermStatus,
 };
 
@@ -201,9 +201,13 @@ impl Listener {
             copies.too_long = true;
             return;
         }
+        let copied = Some(Copied {
+            at: Instant::now(),
+            text,
+        });
         match target {
-            ClipboardType::Clipboard => copies.clipboard = Some(text),
-            ClipboardType::Selection => copies.primary = Some(text),
+            ClipboardType::Clipboard => copies.clipboard = copied,
+            ClipboardType::Selection => copies.primary = copied,
         }
     }
 }
@@ -284,42 +288,86 @@ fn change_term<R>(shared: &Shared, f: impl FnOnce(&mut Term<Listener>) -> R) -> 
     }
 }
 
-/// Where the last selection started, to start it again when the emulator dropped it.
-#[derive(Clone, Copy)]
-struct Anchor {
-    ty: SelectionType,
-    /// Counted from the top of the history, so it stays on its text while output scrolls. Once
-    /// the history is full it stays on its screen row instead.
-    line: i64,
+/// One end of a held selection, found again after the program drew its lines again.
+struct Place {
+    line: i32,
     col: Column,
-    cols: usize,
-    alt: bool,
+    text: String,
+    /// The history's length at the time: what it grew by is how far the lines moved up.
+    history: i32,
 }
 
-impl Anchor {
-    fn new(term: &Term<Listener>, ty: SelectionType, point: Point) -> Anchor {
-        let g = term.grid();
-        Anchor {
-            ty,
-            line: i64::from(point.line.0) + g.history_size() as i64,
+impl Place {
+    fn new(term: &Term<Listener>, point: Point) -> Place {
+        Place {
+            line: point.line.0,
             col: point.column,
-            cols: g.columns(),
-            alt: term.mode().contains(TermMode::ALT_SCREEN),
+            text: line_text(term, point.line.0),
+            history: term.history_size() as i32,
         }
     }
 
-    /// A new selection at the same place; `None` when the line is gone or the lines were
-    /// wrapped again or swapped for another screen.
-    fn selection(&self, term: &Term<Listener>) -> Option<Selection> {
+    /// Where it is now: on its line, moved up with the output, when that still reads the same,
+    /// else on its screen row, where a live region stays. A `full` history does not tell how
+    /// far lines moved: the nearest one above that reads the same, at most a screen up.
+    fn point(&self, term: &Term<Listener>, full: bool) -> Option<Point> {
         let g = term.grid();
-        let line = self.line - g.history_size() as i64;
-        let same =
-            self.cols == g.columns() && self.alt == term.mode().contains(TermMode::ALT_SCREEN);
-        if !same || line >= g.screen_lines() as i64 {
+        let (history, rows) = (g.history_size() as i32, g.screen_lines() as i32);
+        let moved = self.line - (history - self.history);
+        let up = if full { rows } else { 0 };
+        let line = (moved - up..=moved)
+            .rev()
+            .find(|l| (-history..rows).contains(l) && line_text(term, *l) == self.text)
+            .unwrap_or(self.line);
+        (-history..rows)
+            .contains(&line)
+            .then(|| Point::new(Line(line), self.col))
+    }
+}
+
+/// The characters of a grid line without its trailing blanks.
+fn line_text(term: &Term<Listener>, line: i32) -> String {
+    let row = &term.grid()[Line(line)];
+    let text: String = (0..term.columns()).map(|c| row[Column(c)].c).collect();
+    text.trim_end().to_string()
+}
+
+/// The selection whose button is still down.
+struct Held {
+    ty: SelectionType,
+    start: Place,
+    /// `None`: nothing but the start (its cell, word or line).
+    end: Option<Place>,
+    /// The view cell of the pointer.
+    pointer: (usize, usize),
+    size: (usize, usize),
+    alt: bool,
+    /// The program erased its lines, so the emulator cannot tell where it belongs.
+    dropped: bool,
+    /// The text under the highlight in the last snapshot; `None`: none was taken since the
+    /// pointer moved.
+    shown: Option<Option<String>>,
+}
+
+/// What a held selection must not lose: the grid's size and which screen shows.
+fn screen_of(term: &Term<Listener>) -> ((usize, usize), bool) {
+    let alt = term.mode().contains(TermMode::ALT_SCREEN);
+    ((term.columns(), term.screen_lines()), alt)
+}
+
+impl Held {
+    /// The selection again, on the lines as they are now; `None` when they are gone, or the
+    /// terminal has another size or shows its other screen.
+    fn selection(&self, term: &Term<Listener>, full: bool) -> Option<Selection> {
+        if (self.size, self.alt) != screen_of(term) {
             return None;
         }
-        let point = Point::new(Line(line as i32), self.col);
-        Some(Selection::new(self.ty, point, Side::Left))
+        let mut sel = Selection::new(self.ty, self.start.point(term, full)?, Side::Left);
+        if let Some(end) = &self.end {
+            sel.update(end.point(term, full)?, Side::Right);
+            sel.include_all();
+        }
+        Some(sel)
     }
 }
 
@@ -412,8 +460,8 @@ pub struct Terminal {
     wake: Arc<OwnedFd>,
     /// The shell started through vr-ide's shell integration scripts.
     integrated: bool,
-    /// The start of the current selection; locked after the emulator, never before.
-    anchor: Mutex<Option<Anchor>>,
+    /// The selection being dragged; locked after the emulator, never before.
+    held: Mutex<Option<Held>>,
 }
 
 impl std::fmt::Debug for Terminal {
@@ -542,7 +590,7 @@ impl Terminal {
             alive,
             wake,
             integrated: injection.is_some(),
-            anchor: Mutex::default(),
+            held: Mutex::default(),
         };
         // A host (ssh) is never the program that left: what its group shows is the remote side.
         let root = match pid {
@@ -601,7 +649,7 @@ impl Terminal {
             alive,
             wake,
             integrated: false,
-            anchor: Mutex::default(),
+            held: Mutex::default(),
         };
         let root = if extras.hosts_programs {
             Root::None
@@ -877,7 +925,11 @@ impl Terminal {
     /// [`marks`]): one per prompt that starts on the view, empty command lines left out.
     pub fn snapshot_marked(&self) -> (Grid, Vec<CommandMark>) {
         let exited = self.status() != TermStatus::Running;
-        let term = self.term();
+        let mut term = self.term();
+        self.keep_held(&mut term, true);
+        if let Some(held) = lock(&self.held).as_mut() {
+            held.shown = Some(selected_text(&term));
+        }
         self.shared.dirty.store(false, Ordering::SeqCst);
         let captured = snapshot::capture(&term);
         let at_bottom =
@@ -1002,14 +1054,15 @@ impl Terminal {
     /// Starts a selection of `kind` at cell (`row`, `col`) of the view (clamped to it), in
     /// place of any other. A simple one selects nothing until [`Terminal::select_to`] reaches
     /// another cell; a word or line one holds its word or line at once. The emulator keeps it
-    /// on its text while output scrolls the screen or the view moves through the history; a
-    /// width change or a clear of the screen drops it. Nothing is selected on the kept screen
-    /// of an exited program (see [`alt`]).
+    /// on its text while output scrolls the screen or the view moves through the history. It is
+    /// held until [`Terminal::select_end`] or [`Terminal::select_release`]: when the program
+    /// draws its lines again meanwhile, every snapshot selects them again. A new size or another
+    /// screen drops it. Nothing is selected on the kept screen of an exited program (see [`alt`]).
     pub fn select_start(&self, kind: SelectionKind, row: usize, col: usize) {
         let mut term = self.term();
         if self.shared.composed.load(Ordering::SeqCst) {
             term.selection = None;
-            *lock(&self.anchor) = None;
+            *lock(&self.held) = None;
             return;
         }
         let point = view_point(&term, row, col);
@@ -1019,43 +1072,85 @@ impl Terminal {
             SelectionKind::Line => SelectionType::Lines,
         };
         term.selection = Some(Selection::new(ty, point, Side::Left));
-        *lock(&self.anchor) = Some(Anchor::new(&term, ty, point));
+        let (size, alt) = screen_of(&term);
+        *lock(&self.held) = Some(Held {
+            ty,
+            start: Place::new(&term, point),
+            end: None,
+            pointer: (row, col),
+            size,
+            alt,
+            dropped: false,
+            shown: None,
+        });
         self.shared.mark_dirty();
     }
 
     /// Moves the selection's end to cell (`row`, `col`) of the view (clamped to it): the cells
     /// from its start to there are selected, both ends included, whichever way it goes. A
-    /// simple selection back on its first cell selects nothing again. The emulator drops a
-    /// selection whose lines the program erases; it starts again where it started, at the same
-    /// width and on the same screen. No-op without one.
+    /// simple selection back on its first cell selects nothing again. A pointer still on the
+    /// cell it was on last leaves the selection on its text, wherever output moved that.
+    /// No-op without a selection.
     pub fn select_to(&self, row: usize, col: usize) {
         self.move_end(&mut self.term(), row, col);
     }
 
-    /// [`Terminal::select_to`] and the selected text ([`Terminal::selection_text`]) in one step,
-    /// so a program that draws its lines again has no time to drop the selection in between.
+    /// [`Terminal::select_to`], then lets go as [`Terminal::select_release`] does and returns the
+    /// selected text: what the last snapshot highlighted when the pointer has not moved since. A
+    /// program that changed that text meanwhile loses the selection, as it now covers another.
     pub fn select_end(&self, row: usize, col: usize) -> Option<String> {
         let mut term = self.term();
         self.move_end(&mut term, row, col);
-        selected_text(&term)
+        let now = selected_text(&term);
+        let Some(shown) = lock(&self.held).take().and_then(|h| h.shown) else {
+            return now;
+        };
+        if shown != now {
+            term.selection = None;
+            self.shared.mark_dirty();
+        }
+        shown
+    }
+
+    /// The button is up: the selection stays, but a program that draws its lines again drops it.
+    pub fn select_release(&self) {
+        *lock(&self.held) = None;
+    }
+
+    /// Selects the held selection again when the program dropped it by drawing its lines again.
+    /// `anew`: also when it was put back before. The screen may have been half drawn then.
+    fn keep_held(&self, term: &mut Term<Listener>, anew: bool) {
+        let mut held = lock(&self.held);
+        let Some(held) = held.as_mut() else { return };
+        let lost = term.selection.is_none() || (anew && held.dropped);
+        if !lost || self.shared.composed.load(Ordering::SeqCst) {
+            return;
+        }
+        held.dropped = true;
+        term.selection = held.selection(term, term.history_size() >= self.shared.scrollback);
     }
 
     fn move_end(&self, term: &mut Term<Listener>, row: usize, col: usize) {
-        let point = view_point(term, row, col);
-        let anchor = || {
-            let composed = self.shared.composed.load(Ordering::SeqCst);
-            let anchor = (*lock(&self.anchor)).filter(|_| !composed)?;
-            anchor.selection(term)
-        };
-        let Some(mut sel) = term.selection.clone().or_else(anchor) else {
+        self.keep_held(term, false);
+        let mut held = lock(&self.held);
+        if held.as_ref().is_some_and(|h| h.pointer == (row, col)) {
+            return;
+        }
+        let Some(mut sel) = term.selection.clone() else {
             return;
         };
+        let point = view_point(term, row, col);
         sel.update(point, Side::Right);
         sel.include_all();
         let one_cell =
             sel.ty == SelectionType::Simple && sel.to_range(term).is_some_and(|r| r.start == r.end);
         if one_cell {
             sel = Selection::new(SelectionType::Simple, point, Side::Left);
+        }
+        if let Some(held) = held.as_mut() {
+            held.end = (!one_cell).then(|| Place::new(term, point));
+            held.pointer = (row, col);
+            held.shown = None;
         }
         term.selection = Some(sel);
         self.shared.mark_dirty();
@@ -1070,7 +1165,7 @@ impl Terminal {
     /// Drops the selection.
     pub fn clear_selection(&self) {
         let mut term = self.term();
-        *lock(&self.anchor) = None;
+        *lock(&self.held) = None;
         if term.selection.take().is_some() {
             self.shared.mark_dirty();
         }
@@ -1081,7 +1176,9 @@ impl Terminal {
     /// left out. A line selection comes without its final newline, so pasting it never runs it.
     /// `None` when nothing is selected.
     pub fn selection_text(&self) -> Option<String> {
-        selected_text(&self.term())
+        let mut term = self.term();
+        self.keep_held(&mut term, false);
+        selected_text(&term)
     }
 }
 

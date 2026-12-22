@@ -159,6 +159,7 @@ reload = "Reload"
 
 [app]
 clipboard_unavailable = "the system clipboard is not available; copied inside vr-ide only"
+primary_unavailable = "the primary selection is not available"
 kb_remedy_key = "use the command palette ({key})"
 kb_remedy = "run them from the command palette"
 kb_notice = "Keyboard: this terminal cannot send some keys; {remedy}."
