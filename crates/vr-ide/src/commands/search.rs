@@ -1294,6 +1294,7 @@ fn open_result(
         return Ok(true);
     }
     if let Some(i) = tab_of(app, place, path) {
+        crate::media::opened_again(app, i);
         app.set_active(i);
         return Ok(true);
     }
@@ -1701,7 +1702,9 @@ fn preview_tab(
     };
     let doc = &app.docs[i];
     let text = doc.buffer.text().clone();
-    if doc.read_only {
+    if crate::media::is(app, i) {
+        f.error = Some(OPEN_AS_PICTURE.to_string());
+    } else if doc.read_only {
         f.error = Some("open read-only (not UTF-8); not replaced".to_string());
     } else {
         match buffer_hunks(&text, q, replacement) {
@@ -1731,6 +1734,7 @@ fn drop_preview(app: &mut App) {
     app.dirty = true;
 }
 
+const OPEN_AS_PICTURE: &str = "open as a picture; close its tab to replace here";
 const MOVED_WHILE_SEARCHING: &str =
     "files were moved in the explorer while this search ran; search again for their new paths";
 
@@ -1751,6 +1755,7 @@ pub fn worker_text(lang: crate::i18n::Lang, text: &str) -> String {
         "closed since the preview; not replaced (search again)" => t(lang, "search.w_closed_since"),
         "edited since the preview; not replaced (search again)" => t(lang, "search.w_edited_since"),
         "open read-only; not replaced" => t(lang, "search.w_read_only"),
+        OPEN_AS_PICTURE => t(lang, "search.w_picture"),
         "opened in a tab since the preview; not replaced (search again)" => {
             t(lang, "search.w_opened_since")
         }
@@ -2939,5 +2944,30 @@ mod refused_open_tests {
         assert!(app.search.visible, "the panel and its progress stay shown");
         let n = app.notices.back().unwrap();
         assert_eq!(n.level, crate::app::NoticeLevel::Warning, "{}", n.text);
+    }
+}
+
+#[cfg(test)]
+mod open_again_tests {
+    use super::*;
+    use crate::media::{self, testing};
+
+    #[test]
+    fn the_result_of_an_open_server_picture_that_failed_reads_it_again() {
+        let mut two = crate::explorer_tests::two_places("bob@devbox", "devbox");
+        std::fs::write(two.server.join("a.svg"), "<svg/>").unwrap();
+        let path = two.local.join("a.svg");
+        let app = &mut two.app;
+        testing::decode_with(app, |_| Err(vr_media::MediaError::Broken));
+        crate::place_jobs::open_at(app, two.ssh, path.clone(), false);
+        let i = app.active;
+        media::ensure(app, i, (80, 40));
+        testing::settle(app, i);
+        assert_eq!(media::message(app, i), app.t("media.broken"));
+        testing::decode_with(app, |_| Ok(testing::image((4, 4), (4, 4), 1)));
+        assert!(open_result(app, two.ssh, &path, |_| {}).unwrap());
+        media::ensure(app, i, (80, 40));
+        testing::settle(app, i);
+        assert!(testing::has_picture(app, i));
     }
 }

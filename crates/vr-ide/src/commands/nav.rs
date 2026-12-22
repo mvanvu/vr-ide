@@ -15,7 +15,7 @@ pub const COMMANDS: &[CommandSpec] = &[CommandSpec {
 
 /// Asks for "line[:col]".
 fn goto_line(app: &mut App, _: CmdArgs) -> CmdResult {
-    let Some(doc) = app.active_doc() else {
+    let Some(doc) = app.active_doc().filter(|_| !crate::media::no_text(app)) else {
         app.info(app.t("nav.no_file"));
         return Ok(());
     };

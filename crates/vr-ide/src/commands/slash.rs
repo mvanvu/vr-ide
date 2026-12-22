@@ -1237,7 +1237,7 @@ fn lang(app: &mut App, id: &str) -> Result<(), String> {
         interface_language(app, to);
         return Ok(());
     }
-    if app.docs.is_empty() {
+    if crate::media::no_text(app) {
         return Err(app.t("slash.no_file").into());
     }
     if !app.syntax.set_language(app.active, id) {

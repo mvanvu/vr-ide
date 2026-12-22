@@ -37,6 +37,8 @@ const MAX_PIXELS: usize = 512 << 20;
 const MAX_SVG_SIDE: u32 = 4096;
 /// Shortest time a frame of an animation stays.
 const MIN_DELAY: Duration = Duration::from_millis(20);
+/// How long a tab waits after a read that found no connection.
+const RETRY: Duration = Duration::from_secs(2);
 /// What `+`, `-` and the wheel step through, in percent.
 const ZOOMS: [u32; 16] = [
     10, 25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400, 600, 800, 1200, 1600,
@@ -162,6 +164,8 @@ pub(crate) enum Failure {
     TimedOut,
     Gone,
     NotConnected,
+    /// No permission to read the file.
+    Denied(PathBuf),
     /// A link that leads out of a server's folders; the user is asked before it is read.
     Outside,
     Other(String),
@@ -243,6 +247,9 @@ pub(crate) struct Tab {
     pub(crate) kind: Kind,
     /// The file must be read, as soon as the tab is drawn.
     load: bool,
+    /// `load` waits until then. Set by an answer, never by the state of the link: a read can fail
+    /// before the place reports the drop, or after it is back.
+    retry_at: Option<Instant>,
     job: Option<Job>,
     body: Body,
     /// The version of the file `body` was read from.
@@ -268,6 +275,7 @@ impl Tab {
         Tab {
             kind,
             load: true,
+            retry_at: None,
             job: None,
             body: Body::Empty,
             seen: None,
@@ -294,6 +302,7 @@ impl Tab {
     /// Reads the file again at the next frame that shows the tab.
     fn read_again(&mut self) {
         self.load = true;
+        self.retry_at = None;
         if let Some(job) = &mut self.job {
             job.stale = true;
             job.cancel.store(true, Ordering::SeqCst);
@@ -524,13 +533,13 @@ pub(crate) fn recheck(app: &mut App, i: usize) {
     if let (Ok(m), Some(tab)) = (&found, tab_mut(app, i)) {
         tab.size = Some(m.len());
     }
-    checked(app, i, gone);
+    checked(app, i, gone, false);
 }
 
 /// What a disk check of media tab `i` found: the file is `gone` (the last picture stays and the
 /// tab is marked like any other), or it is there and is read again once the tab is drawn (an
-/// unchanged one is not decoded again).
-pub(crate) fn checked(app: &mut App, i: usize, gone: bool) {
+/// unchanged one is not decoded again). `quiet`: the caller tells the user itself.
+pub(crate) fn checked(app: &mut App, i: usize, gone: bool, quiet: bool) {
     let state = if gone {
         DiskState::DeletedOnDisk
     } else {
@@ -544,7 +553,7 @@ pub(crate) fn checked(app: &mut App, i: usize, gone: bool) {
         if let Some(tab) = tab_mut(app, i).filter(|t| t.job.is_some()) {
             tab.read_again();
         }
-        if before != state {
+        if before != state && !quiet {
             let name = name(app, i);
             let place = app.views[i].place;
             let text = crate::remote::lifecycle::kept_notice(app, place, &name, true);
@@ -624,6 +633,7 @@ fn read_failure(e: DocError) -> Out {
     use std::io::ErrorKind as K;
     let kind = match &e {
         DocError::Io(io) => io.kind(),
+        DocError::PermissionDenied(p) => return Out::Failed(Failure::Denied(p.clone())),
         _ => K::Other,
     };
     Out::Failed(match kind {
@@ -702,6 +712,7 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
     let place = app.views[i].place;
     let connected = crate::place_jobs::connected(app, place);
     let fs = app.places.fs(place);
+    let now = app.now();
     let Some(path) = app.docs[i].path.clone() else {
         return;
     };
@@ -729,6 +740,10 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
             }
             return;
         };
+        if tab.retry_at.is_some_and(|at| at > now) {
+            return;
+        }
+        tab.retry_at = None;
         tab.load = false;
         if matches!(tab.body, Body::Failed(_)) {
             tab.body = Body::Empty;
@@ -799,7 +814,7 @@ fn apply(app: &mut App, a: Answer) {
     };
     let same_path = app.docs[i].path.as_deref() == Some(a.path.as_path());
     let place = app.views[i].place;
-    let connected = crate::place_jobs::connected(app, place);
+    let now = app.now();
     let Some(tab) = app.media.tabs.get_mut(&a.doc) else {
         return;
     };
@@ -851,7 +866,8 @@ fn apply(app: &mut App, a: Answer) {
             match f {
                 Failure::Gone => state = Some(DiskState::DeletedOnDisk),
                 Failure::NotConnected => {
-                    tab.load = !connected;
+                    tab.load = true;
+                    tab.retry_at = Some(now + RETRY);
                     state = None;
                 }
                 _ => {}
@@ -922,6 +938,11 @@ pub(crate) fn tick(app: &mut App, now: Instant) {
     let Some(tab) = visible(app).and_then(|i| tab_mut(app, i)) else {
         return;
     };
+    // Taken, so a link that is still down is not drawn again and again.
+    if tab.retry_at.take_if(|at| *at <= now).is_some() {
+        app.dirty = true;
+        return;
+    }
     if tab.next_frame.is_some_and(|at| at > now) {
         return;
     }
@@ -985,6 +1006,11 @@ pub(crate) fn message(app: &App, i: usize) -> String {
             Failure::TimedOut => app.t("media.timed_out"),
             Failure::Gone => app.t("media.gone"),
             Failure::NotConnected => app.t("media.not_connected"),
+            Failure::Denied(path) => {
+                let e = DocError::PermissionDenied(path.clone());
+                let error = sanitize(&crate::i18n::doc_error(app.lang(), &e));
+                return app.tf("media.failed", &[("error", &error)]);
+            }
             Failure::Outside => app.t("media.outside"),
             Failure::Other(e) => return app.tf("media.failed", &[("error", e)]),
         },
@@ -1067,6 +1093,10 @@ pub(crate) fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
 /// The wheel zooms and a drag pans in the editor area of a media tab; true when the event was
 /// the tab's (nothing reaches the empty document under it).
 pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
+    // A release that ends no pan ends a text selection begun before this tab came up.
+    if ev.kind == MouseEventKind::Up(MouseButton::Left) && app.media.drag.take().is_none() {
+        return false;
+    }
     let Some(i) = active(app) else {
         return false;
     };
@@ -1090,7 +1120,7 @@ pub(crate) fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
                 );
             }
         }
-        (MouseEventKind::Up(MouseButton::Left), Some(_)) => app.media.drag = None,
+        (MouseEventKind::Up(MouseButton::Left), _) => {}
         _ => return inside,
     }
     app.dirty = true;
@@ -1236,6 +1266,135 @@ pub(crate) mod testing {
         assert_eq!(kept_tabs(&app), 2);
         app.close_doc(0);
         assert_eq!(kept_tabs(&app), 1);
+    }
+
+    /// Gives tab `i` the answer `out` of a read, as its worker would.
+    fn answer(app: &mut App, i: usize, out: Out) {
+        let doc = app.docs[i].id();
+        let path = app.docs[i].path.clone().unwrap();
+        let tab = tab_mut(app, i).unwrap();
+        tab.load = false;
+        tab.job = Some(Job {
+            id: u64::MAX,
+            render: None,
+            before: (0, 0),
+            stale: false,
+            cancel: Arc::default(),
+        });
+        let job = u64::MAX;
+        app.media
+            .tx
+            .send(Answer {
+                doc,
+                job,
+                path,
+                out,
+            })
+            .unwrap();
+    }
+
+    /// A drop fails the reads of a place before the place says that it is not connected.
+    #[test]
+    fn a_read_without_a_connection_is_tried_again_after_a_pause() {
+        let (_dir, mut app) = app_with(&["a.png"]);
+        decode_with(&mut app, |_| Ok(image((4, 4), (4, 4), 1)));
+        assert!(crate::place_jobs::connected(&app, PlaceId::LOCAL));
+        answer(&mut app, 0, Out::Failed(Failure::NotConnected));
+        tick(&mut app, Instant::now());
+        assert_eq!(message(&app, 0), app.t("media.not_connected"));
+        ensure(&mut app, 0, (80, 40));
+        assert_eq!(started(&app), 0, "no read before the pause is over");
+        app.dirty = false;
+        tick(&mut app, Instant::now() + RETRY);
+        assert!(app.dirty, "a frame is drawn for the next try");
+        ensure(&mut app, 0, (80, 40));
+        settle(&mut app, 0);
+        assert!(has_picture(&app, 0));
+    }
+
+    #[test]
+    fn reload_does_not_wait_for_the_pause_after_a_lost_connection() {
+        let (_dir, mut app) = app_with(&["a.png"]);
+        decode_with(&mut app, |_| Ok(image((4, 4), (4, 4), 1)));
+        answer(&mut app, 0, Out::Failed(Failure::NotConnected));
+        tick(&mut app, Instant::now());
+        reload(&mut app, 0);
+        ensure(&mut app, 0, (80, 40));
+        settle(&mut app, 0);
+        assert!(has_picture(&app, 0));
+    }
+
+    #[test]
+    fn a_link_that_stays_down_is_not_read_and_not_drawn_again_and_again() {
+        let (dir, mut app) = app_with(&[]);
+        let ssh = app.places.test_add("bob@devbox");
+        crate::place_jobs::open_at(&mut app, ssh, dir.path().join("a.png"), false);
+        let i = app.active;
+        answer(&mut app, i, Out::Failed(Failure::NotConnected));
+        tick(&mut app, Instant::now());
+        let later = Instant::now() + RETRY;
+        tick(&mut app, later);
+        ensure(&mut app, i, (80, 40));
+        assert_eq!(started(&app), 0);
+        assert_eq!(message(&app, i), app.t("media.not_connected"));
+        app.dirty = false;
+        tick(&mut app, later + RETRY);
+        assert!(!app.dirty, "nothing changed on the screen");
+        assert!(tab(&app, i).unwrap().load, "read once the link is back");
+    }
+
+    #[test]
+    fn a_picture_without_permission_says_so_in_the_language_of_the_interface() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, mut app) = app_with(&["a.png"]);
+        app.settings.language = crate::i18n::Lang::Vi;
+        let path = app.docs[0].path.clone().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            return; // root reads it all the same
+        }
+        ensure(&mut app, 0, (80, 40));
+        settle(&mut app, 0);
+        let error = app.tf("doc.permission_denied", &[("path", &path.display())]);
+        assert!(!error.contains("permission denied"), "{error}");
+        let want = app.tf("media.failed", &[("error", &error)]);
+        assert_eq!(message(&app, 0), want);
+    }
+
+    #[test]
+    fn a_release_over_a_picture_ends_the_text_selection_begun_before_it() {
+        let (_dir, mut app) = app_with(&["a.txt", "a.png"]);
+        decode_with(&mut app, |_| Ok(image((4, 4), (4, 4), 1)));
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut show = |app: &mut App, i: usize| {
+            app.set_active(i);
+            t.draw(|f| crate::ui::render(f, app)).unwrap();
+            app.layout.editor
+        };
+        let mouse = |app: &mut App, kind: MouseEventKind, at: Rect| {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: at.x + at.width / 2,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        let (down, up) = (
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        );
+        let at = show(&mut app, 0);
+        mouse(&mut app, down, at);
+        assert!(app.dragging);
+        let at = show(&mut app, 1);
+        mouse(&mut app, up, at);
+        assert!(!app.dragging);
+        // The same the other way round: a pan begun over the picture.
+        mouse(&mut app, down, at);
+        assert!(app.media.drag.is_some());
+        let at = show(&mut app, 0);
+        mouse(&mut app, up, at);
+        assert!(app.media.drag.is_none());
     }
 
     #[test]

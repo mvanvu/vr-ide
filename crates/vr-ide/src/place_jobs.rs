@@ -1399,7 +1399,7 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
         return;
     }
     if crate::media::is(app, i) {
-        return recheck_media(app, i, what, keys);
+        return recheck_media(app, i, what, keys, quiet);
     }
     let doc = &app.docs[i];
     let before = doc.disk_state;
@@ -1481,7 +1481,7 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
 
 /// [`recheck_at`] of media tab `i`: asks only whether its file (the one of `keys`) is still
 /// there; the tab reads it again itself when it is shown, and no text is ever put in it.
-fn recheck_media(app: &mut App, i: usize, what: String, keys: Vec<At>) {
+fn recheck_media(app: &mut App, i: usize, what: String, keys: Vec<At>, quiet: bool) {
     let place = place_of(app, i);
     if place.is_local() {
         return crate::media::recheck(app, i);
@@ -1503,10 +1503,10 @@ fn recheck_media(app: &mut App, i: usize, what: String, keys: Vec<At>) {
                 return;
             };
             match seen {
-                Ok(seen) => crate::media::checked(app, i, is_absent(&seen)),
+                Ok(seen) => crate::media::checked(app, i, is_absent(&seen), quiet),
                 // The next reconnect lists the files that changed meanwhile.
                 Err(e) if is_disconnected(&e) => {}
-                Err(_) => crate::media::checked(app, i, false),
+                Err(_) => crate::media::checked(app, i, false, quiet),
             }
         },
     );

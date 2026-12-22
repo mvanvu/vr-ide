@@ -1249,3 +1249,38 @@ fn find_box_in_50k_file_project_stays_responsive() {
     assert!(enter < Duration::from_millis(50), "Enter {enter:?}");
     assert!(worst < Duration::from_millis(50), "frame {worst:?}");
 }
+
+/// The File scope has nothing to search in a picture: the box is not drawn over it, takes no
+/// keys or pastes there, and is back with the next text tab.
+#[test]
+fn the_file_box_is_not_shown_over_a_picture() {
+    let (d, _p, mut app, _) = app_with_file("foo\nfoo\n");
+    std::fs::write(d.path().join("p.svg"), "<svg/>").unwrap();
+    crate::media::testing::decode_with(&mut app, |_| {
+        Ok(crate::media::testing::image((4, 4), (4, 4), 1))
+    });
+    app.handle_key(ctrl('f'));
+    typ(&mut app, "foo");
+    draw(&mut app, 80, 24);
+    assert!(app.layout.find_bar.height > 0);
+    app.open_path(&d.path().join("p.svg")).unwrap();
+    app.focus = Focus::FindBar;
+    let t = draw(&mut app, 80, 24);
+    assert_eq!(app.layout.find_bar.height, 0);
+    let screen: String = (0..24).map(|y| row_text(&t, y)).collect();
+    assert!(!screen.contains("No results"), "{screen}");
+    app.handle_paste("x");
+    assert_eq!(app.focus, Focus::Editor);
+    app.focus = Focus::FindBar;
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.find.input.text(), "foo");
+    for name in ["find.next", "find.prev"] {
+        app.notices.clear();
+        crate::app_tests::run(&mut app, name);
+        assert_eq!(app.notices.back().unwrap().text, app.t("find.no_file"));
+    }
+    app.set_active(0);
+    draw(&mut app, 80, 24);
+    assert!(app.find.open && app.layout.find_bar.height > 0);
+}

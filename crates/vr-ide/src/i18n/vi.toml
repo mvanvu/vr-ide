@@ -287,6 +287,7 @@ w_read_only_utf8 = "đang mở chỉ đọc (không phải UTF-8); chưa thay th
 w_closed_since = "đã đóng từ lúc xem trước; chưa thay thế (hãy tìm lại)"
 w_edited_since = "đã sửa từ lúc xem trước; chưa thay thế (hãy tìm lại)"
 w_read_only = "đang mở chỉ đọc; chưa thay thế"
+w_picture = "đang mở dạng hình; hãy đóng thẻ đó để thay thế ở đây"
 w_opened_since = "đã mở trong một thẻ từ lúc xem trước; chưa thay thế (hãy tìm lại)"
 w_not_previewed_not_replaced = "chưa xem trước; chưa thay thế"
 w_same_file = "cùng tệp với một kết quả khác; chỉ thay thế một lần"

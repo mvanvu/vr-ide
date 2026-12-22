@@ -550,3 +550,13 @@ fn eol_on_a_file_without_line_breaks_sets_the_style_for_new_lines() {
     app.run_command("file.save", crate::commands::CmdArgs::None);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "one line\r\n");
 }
+
+/// A picture has no text to highlight: the command says so instead of claiming it did.
+#[test]
+fn lang_of_a_file_is_refused_on_a_picture() {
+    let (d, _p, mut app, _) = app_with_file("fn main() {}\n");
+    std::fs::write(d.path().join("p.svg"), "<svg/>").unwrap();
+    app.open_path(&d.path().join("p.svg")).unwrap();
+    let want = app.t("slash.no_file");
+    refused(&mut app, "/lang rust", want);
+}

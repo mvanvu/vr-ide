@@ -146,6 +146,16 @@ fn cursor(app: &App) -> vr_core::Pos {
 }
 
 #[test]
+fn goto_line_asks_nothing_over_a_picture() {
+    let (d, _p, mut app, _) = app_with_file("one\ntwo\n");
+    std::fs::write(d.path().join("p.svg"), "<svg/>").unwrap();
+    app.open_path(&d.path().join("p.svg")).unwrap();
+    app.run_command("nav.goto_line", CmdArgs::None);
+    assert!(app.dialog.is_none());
+    assert_eq!(app.notices.back().unwrap().text, app.t("nav.no_file"));
+}
+
+#[test]
 fn goto_line_moves_cursor_and_clamps() {
     let (_d, _p, mut app, _) = app_with_file("one\ntwo\nthree\n");
     app.handle_key(ctrl('g'));

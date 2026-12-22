@@ -1825,3 +1825,26 @@ fn remote_file_server_job_never_delays_a_local_job_on_the_same_path() {
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\n");
 }
+
+/// The notice of a reconnect names every changed file: a deleted picture adds none of its own.
+#[test]
+fn remote_file_deleted_pictures_are_named_by_the_one_notice_of_a_reconnect() {
+    let mut two = crate::explorer_tests::two_places("bob@devbox", "devbox");
+    let names = ["a.png", "b.png"];
+    let app = &mut two.app;
+    for name in names {
+        fs::write(two.server.join(name), name).unwrap();
+        crate::place_jobs::open_at(app, two.ssh, two.local.join(name), false);
+        fs::remove_file(two.server.join(name)).unwrap();
+    }
+    assert_eq!(app.docs.len(), 2);
+    app.notices.clear();
+    let paths = names.map(|n| two.local.join(n)).to_vec();
+    crate::place_jobs::files_changed(app, two.ssh, paths);
+    assert!(settle(app, 5, |a| crate::place_jobs::pending(a) == 0));
+    for (doc, name) in app.docs.iter().zip(names) {
+        assert_eq!(doc.disk_state, DiskState::DeletedOnDisk, "{name}");
+        let named = app.notices.iter().filter(|n| n.text.contains(name));
+        assert_eq!(named.count(), 1, "{}", notices(app));
+    }
+}

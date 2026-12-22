@@ -1677,3 +1677,24 @@ fn workspace_folder_scope_is_the_active_files_place() {
         Some((PlaceId::LOCAL, root.clone()))
     );
 }
+
+/// An SVG open as a picture holds no text: it is left alone, and its row says why.
+#[test]
+fn project_replace_leaves_an_svg_open_as_a_picture() {
+    use crate::i18n::Lang;
+    let (d, mut app) = project(&[("a.svg", "<svg>foo</svg>\n"), ("b.txt", "foo\n")]);
+    app.open_path(&d.path().join("a.svg")).unwrap();
+    preview(&mut app, "foo", "bar");
+    let f = &app.search.preview.as_ref().unwrap().files[preview_index(&app, "a.svg")];
+    let why = f.error.clone().expect("a reason");
+    assert!(!f.checked);
+    assert_eq!(why, "open as a picture; close its tab to replace here");
+    assert_eq!(search::worker_text(Lang::En, &why), why);
+    assert_eq!(
+        search::worker_text(Lang::Vi, &why),
+        "đang mở dạng hình; hãy đóng thẻ đó để thay thế ở đây"
+    );
+    confirm(&mut app);
+    assert_eq!(read(&d, "a.svg"), "<svg>foo</svg>\n");
+    assert_eq!(read(&d, "b.txt"), "bar\n");
+}

@@ -29,7 +29,7 @@ pub fn field_rows(app: &App) -> u16 {
         return 0;
     }
     let replace = match app.find.scope {
-        Scope::File if app.active_doc().is_none() => return 0,
+        Scope::File if crate::media::no_text(app) => return 0,
         Scope::File => app.find.replace_mode,
         Scope::Project => app.search.replace_mode,
     };
@@ -270,12 +270,12 @@ fn search_status(app: &App) -> String {
 }
 
 /// Lines shown in an empty list: how to search, and the key that switches the scope (not
-/// with no file open: the project box cannot switch to a file then).
+/// over a picture or with no file open: the project box cannot switch to a file then).
 fn hint(app: &App) -> String {
     let syntax = app.t("find.syntax");
     let other = match app.find.scope {
         Scope::File => app.t("find.scope_project"),
-        Scope::Project if app.active_doc().is_some() => app.t("find.scope_file"),
+        Scope::Project if !crate::media::no_text(app) => app.t("find.scope_file"),
         Scope::Project => return syntax.to_string(),
     };
     let key = app.key_hint("find.open");

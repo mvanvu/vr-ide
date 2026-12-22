@@ -346,7 +346,7 @@ pub(crate) fn replace_row_fits(column_rows: Option<u16>) -> bool {
 /// keys. A selection on one line becomes the query (typed so that it searches literally),
 /// unless it is a match of the current query (reopening keeps what was searched for).
 fn open_bar(app: &mut App, replace: bool) {
-    let Some(doc) = app.active_doc() else {
+    let Some(doc) = app.active_doc().filter(|_| !crate::media::no_text(app)) else {
         app.info(app.t("find.no_file"));
         return;
     };
@@ -558,7 +558,7 @@ fn step(app: &mut App, forward: bool) {
         super::search::step_result(app, forward);
         return;
     }
-    let Some(doc) = app.active_doc() else {
+    let Some(doc) = app.active_doc().filter(|_| !crate::media::no_text(app)) else {
         app.info(app.t("find.no_file"));
         return;
     };
@@ -746,6 +746,11 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         close_box(app);
         return false;
     }
+    // Not drawn over a picture: the picture has the keys, and the box is back with the next text.
+    if crate::media::no_text(app) {
+        app.focus = Focus::Editor;
+        return false;
+    }
     let bound = chord_from_key(key, app.keyboard_enhanced).and_then(|c| {
         app.keymap
             .command_for_in(Context::Editor, &c)
@@ -867,6 +872,10 @@ fn run(app: &mut App, f: fn(&mut App, CmdArgs) -> CmdResult) -> CmdResult {
 
 /// Bracketed paste (or ctrl+v) into the focused field.
 pub fn paste(app: &mut App, text: &str) {
+    if crate::media::no_text(app) {
+        app.focus = Focus::Editor;
+        return super::edit::insert_pasted(app, text);
+    }
     match app.find.field {
         Field::Find => {
             app.find.input.insert_str(text);
