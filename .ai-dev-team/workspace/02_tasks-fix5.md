@@ -13,6 +13,7 @@
 | INT | Apply the three patches on the main tree, snapshots once, one build + test gate | fe | CP, SC, UI, SAVE, FLAKE, HOST, KEY, ROW | snapshots, i18n | COST | sonnet | done | 0 | 0 |
 | QC | Walk AC-1..AC-8 on the gate binary | — | INT | — | — | sonnet | done | 0 | 0 |
 | CI1 | CI red on a951943f: two real-sshd tests still expect the ssh-keygen -R command with a custom known_hosts file (D-FIX5-15); CI stops at the first red binary | be | KEY | crates/vr-ide/tests/ssh_e2e.rs, .github/workflows/test.yml, a docker test runner in qa-artifacts/FIX5-ci1 | BASE, COST | sonnet/medium (tests and one CI flag) | done | 0 | 1 |
+| QC2 | Drive what only tests cover: "connection edited · Connect" and the missing-secret text (keyring), the key removal command for IPv6 and HostKeyAlias, on a real sshd in the container | — | CI1 | none (scripts in qa-artifacts/FIX5-qc2) | BASE, COST | sonnet/medium | done | 0 | 0 |
 
 ## Notes
 - 23:34 phase0: paths ✓ · profile ✓ · playwright n-a (TUI) · env-drift n-a · upstream ✓ 0/0, CI green · guard coverage: remote_guard is in ci (tests) and the Guard map ✓ · commit identity ✓ mvanvu · build mode ✓ batch · plugin ✓ 1.0.101 · caps dev 4, ver 5 (8 threads, 11 GB available)
@@ -156,3 +157,5 @@
 - eta: ~05:35
 - 05:21 CI run 51181481521 on 74fea46e green: lint, test (4123 passed, 0 failed, the sshd and bash tests included), remote-guard. BASE-42 of SAVE closed. The six fix5 worktrees and team/fix5-* branches removed (disk 100G free). Kept: docker image vr-ide-ci-test (583 MB) and its scripts in qa-artifacts/FIX5-ci1, to run the sshd tests before a push.
 - 05:21 run finished: every row done; presence: away stays until /iam-back
+- 05:22 QC2 opened (hang-up rule: no follow-up is left for the user): the container with sshd makes the flows drivable. end-clean runs again when the machine's heavy slots are free. eta: ~06:00
+- 05:31 verdict gate QC2: ✓ QC_PASS, 6 flows, 47 checks, 0 defects → done. Every row done. end-clean is refused while another project's command holds a heavy slot; the worktrees with this run's build output are already gone, one retry follows.

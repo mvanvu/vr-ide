@@ -123,3 +123,29 @@ Notes (not defects):
 | BASE-50, 54 | pass | only files under `qa-artifacts/FIX5-qc/` and this report written |
 | COST-13, 19 | pass | one flow script, extended with flows 3b and 4b |
 | COST-20 | pass | only the failed or new flows were rerun |
+
+## QC2, real sshd — QC_PASS
+Code: master 0deb2b8a (product code 5aedb836). Binary: `cargo build --release --locked -p vr-ide` in the main tree, sha256 897730c6… (same as the earlier QC binary), run as `vr-ide --tui` with `dist/server` helpers beside it.
+Environment: one container per flow, `--network none`, image `vr-ide-ci-test` plus gnome-keyring, libsecret-tools, dbus (`FIX5-qc2/ctx/Dockerfile`); sshd on port 2222 (IPv4 and IPv6), app as `ubuntu` with HOME from the password database, private D-Bus session and keyring. Scripts `qa-artifacts/FIX5-qc2/{run.sh,entry.sh,flows2.py}`, screens in `FIX5-qc2/logs/flow<n>.log`. Run: `bash run.sh 1 2 3 4a 4b 5`.
+
+| Flow | Result | Evidence (screen text) |
+|---|---|---|
+| 1 edit while live, then drop | pass (14 checks) | after Save of host 127.0.0.2 the row stays `web  ubuntu@127.0.0.1`; drop: `[Reconnect] [Not now]`, notice `1 terminal on ubuntu@127.0.0.1:2222 ended: connection lost`; after Reconnect row `connection edited · Connect`, Details `This saved connection was edited, and vr-ide did not sign in with the old details. Choose Connect...`; Connect: `SSH  web  ubuntu@127.0.0.2:2222` |
+| 2 secret gone from the keyring | pass (11 checks) | after `secret-tool clear` and Reconnect: row `no saved password · Connect`, no dialog on its own; Details `vr-ide has no saved password to sign in to 127.0.0.1 again. Choose Connect to enter it.`; Connect asks the password and connects |
+| 3 changed key, `[::1]`:2222 | pass (6 checks) | Details `ssh-keygen -R '[::1]:2222'`; run as shown: `# Host [::1]:2222 found: line 1`, only that line removed (decoys kept); Retry: `Unknown Host Key` with the server's fingerprint; Accept connects |
+| 4a HostKeyAlias | pass (6 checks) | `ssh-keygen -R qc-alias`; same removal, question and connect |
+| 4b HostName differs from the saved name | pass (6 checks) | saved `web.test`, command `ssh-keygen -R '[127.0.0.1]:2222'`; same removal, question and connect |
+| 5 custom UserKnownHostsFile | pass (4 checks) | body `The host key of web.test is not the one saved for it...`, only `[Close]`, no vr-ide command, both files unchanged |
+
+Not covered: the passphrase variant of flow 2; Details of a place while it is connected (its menu has no Details entry).
+Note (no defect, ui-spec S5 keeps the `ssh said:` line): ssh's own text in that line includes its `remove with: ssh-keygen -f '<file>' -R '<name>'` hint, in flow 5 too (it names the custom file); it is cut and wrapped, and is not what [Copy Command] offers.
+
+### Rule check
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-14/15 | pass | containers `--rm`, none left; only own containers |
+| BASE-17/30 | pass | run copy of the binary and the QC2 image removed (Dockerfile kept); keyring and sshd lived only in the containers |
+| BASE-24/50 | pass | no index, history or project file change |
+| BASE-46 | pass | commit and sha256 above |
+| USER-21/31 | pass | throwaway local names only; files under `qa-artifacts/FIX5-qc2/` |
+| COST | pass | one script taking a flow list, one line per flow, at most 3 containers |
