@@ -158,7 +158,8 @@ pub struct MasterConfig {
 pub struct SshNames {
     /// `user`: the remote login name.
     pub user: String,
-    /// `hostname`: the host ssh connects to.
+    /// `hostname`: the host ssh connects to, in lower case as ssh's prompts and `known_hosts` have
+    /// it (`ssh -G` prints an IPv6 address as typed).
     pub hostname: String,
     /// `hostkeyalias`: the name ssh looks the host key up under instead of `hostname`;
     /// `None` when ssh prints no alias or `none`.
@@ -276,7 +277,7 @@ impl NamesReader {
                     true
                 }
                 ("hostname", Some(v)) => {
-                    self.hostname = Some(v.to_owned());
+                    self.hostname = Some(v.to_ascii_lowercase());
                     true
                 }
                 ("hostkeyalias", Some(v)) => {
@@ -968,6 +969,15 @@ mod tests {
         assert!(!log.exists(), "the log goes with the failed start");
         let ok = with_fresh_log(&log, || Ok(7));
         assert!(ok.is_ok() && log.exists());
+    }
+
+    /// `ssh -G` prints an IPv6 address as typed, but ssh asks for and stores it in lower case.
+    #[test]
+    fn a_host_name_is_read_in_lower_case_as_ssh_uses_it() {
+        let out = b"user Dev\nhostname 2001:DB8::1\nport 2222\n";
+        let names = parse_master_config(out).names.unwrap();
+        assert_eq!(names.hostname, "2001:db8::1");
+        assert_eq!(names.user, "Dev", "a login name keeps its case");
     }
 
     /// The lines OpenSSH 10.2p1 writes for a changed key, with a warning about the address before.

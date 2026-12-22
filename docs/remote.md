@@ -50,6 +50,7 @@ Press `left` to **Accept**, then `enter`. Accepting writes the key to your `know
 
 If the key of a known server **changed**, vr-ide refuses. **Details** shows an
 `ssh-keygen -R host.example` command. Fix `known_hosts`, then connect again.
+If ssh keeps the key in another file, no command is shown.
 
 ## Problems
 

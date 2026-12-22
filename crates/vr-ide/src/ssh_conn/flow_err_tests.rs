@@ -2244,7 +2244,8 @@ fn a_key_kept_in_another_file_gives_no_removal_command() {
 }
 
 /// D-FIX5-13: a secret typed for a connection another window removed meanwhile does not stay in
-/// the keyring; one that cannot be deleted is on the pending list and told once.
+/// the keyring, also when the keyring gave no answer in time and stored it all the same; one that
+/// cannot be deleted is on the pending list and told once.
 #[test]
 fn a_typed_secret_of_a_removed_connection_is_not_kept() {
     for (auth, class, kind) in [
@@ -2259,8 +2260,8 @@ fn a_typed_secret_of_a_removed_connection_is_not_kept() {
             SecretKind::Passphrase,
         ),
     ] {
-        for stuck in [false, true] {
-            let what = format!("{kind:?}, delete fails {stuck}");
+        for (late, stuck) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("{kind:?}, no answer in time {late}, delete fails {stuck}");
             let mut w = World::signing_in(auth);
             let id = w.id;
             w.connect_held();
@@ -2271,6 +2272,10 @@ fn a_typed_secret_of_a_removed_connection_is_not_kept() {
             w.type_secret("pw");
             w.until("the typed secret", |w| w.rig.has("secret:typed"));
             w.delete();
+            if late {
+                w.keyring.fail(MemOp::Set, Some(StoreError::Timeout));
+                w.keyring.put_raw(&id, kind, b"pw");
+            }
             if stuck {
                 w.keyring.fail(MemOp::Delete, Some(StoreError::Locked));
             }

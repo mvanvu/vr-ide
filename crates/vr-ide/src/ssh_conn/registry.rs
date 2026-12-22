@@ -770,16 +770,24 @@ fn on_up(a: &mut Attempt, ctx: &mut Ctx<'_>) {
         .spawn(move || {
             let store = secrets.get_or_init(secret_store::open).clone();
             let stored = StoredSecret { binding, secret };
-            let back = match store.set(&id, kind, &stored) {
+            let file = Store::new(&state_dir);
+            let put = store.set(&id, kind, &stored);
+            let removed = match &put {
                 Ok(()) => {
-                    let file = Store::new(&state_dir);
-                    match file.set_secret_flag(id, kind, true) {
-                        Err(SaveError::Gone) => Stored::Removed {
-                            deleted: secret_store::take_back(&*store, &file, &id, kind),
-                        },
-                        _ => Stored::Kept,
-                    }
+                    let flagged = file.set_secret_flag(id, kind, true);
+                    matches!(flagged, Err(SaveError::Gone))
                 }
+                // The keyring may have stored it all the same.
+                Err(StoreError::Timeout | StoreError::Other(_)) => {
+                    file.load().is_ok_and(|now| now.get(&id).is_none())
+                }
+                Err(_) => false,
+            };
+            let back = match put {
+                _ if removed => Stored::Removed {
+                    deleted: secret_store::take_back(&*store, &file, &id, kind),
+                },
+                Ok(()) => Stored::Kept,
                 Err(_) => Stored::Refused(stored.secret),
             };
             let _ = tx.send(back);

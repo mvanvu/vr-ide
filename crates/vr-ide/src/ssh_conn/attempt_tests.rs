@@ -1187,8 +1187,15 @@ fn typed_secret_is_not_stored_after_a_failed_login() {
 
 #[test]
 fn secret_the_keyring_refused_is_held_reused_and_dropped_on_rejection() {
+    for refused in [StoreError::Locked, StoreError::Timeout] {
+        a_refused_secret_is_held(refused);
+    }
+}
+
+fn a_refused_secret_is_held(refused: StoreError) {
     let mut w = World::new(AuthKind::Password);
-    w.store.fail(MemOp::Set, Some(StoreError::Locked));
+    w.save_entry(&entry(AuthKind::Password));
+    w.store.fail(MemOp::Set, Some(refused));
     let n = w.connect(Started::User);
     w.rig.ask(n, PromptClass::Password, "p");
     w.until("ask", |w| w.asked_secret().is_some());
@@ -1546,6 +1553,10 @@ fn changed_key_hint_names_the_host_as_ssh_stores_it() {
         changed_key_hint(Some(&n(None, "::1", 2222))),
         "ssh-keygen -R '[::1]:2222'"
     );
+    // A hashed known_hosts is found only by the lower-case name ssh stored.
+    let out = b"user dev\nhostname 2001:DB8::1\nport 22\n";
+    let read = master::parse_master_config(out).names.unwrap();
+    assert_eq!(changed_key_hint(Some(&read)), "ssh-keygen -R 2001:db8::1");
     // No name, or one that fails the host rules: no command, never one with another name.
     assert_eq!(changed_key_hint(None), "");
     for bad in ["-oProxyCommand=x", "a\x1bb", "h;rm", "a b", "", "a'b"] {
