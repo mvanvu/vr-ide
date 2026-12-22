@@ -24,7 +24,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use vr_core::{DocError, Document, FsEvent, motion};
+use vr_core::{DiskState, DocError, Document, FsEvent, motion};
 use vr_fs::IndexMsg;
 use vr_fs::place::{SaveHow, WorkspaceFs};
 use vr_remote::builds::{CompiledBuild, HelperFile, HelperOptions, TRIPLES};
@@ -521,6 +521,334 @@ fn reconnect_starts_nothing_after_a_drop_until_the_user_agrees_each_time() {
     sup.stop();
 }
 
+// ------------------------------------------------- a save lost in the drop, saved again since
+
+/// The thread the look at the known files and the resend of lost saves run on.
+const SUPERVISOR: &str = "vr-remote-supervisor";
+
+impl Window {
+    /// Saves `doc` so that its answer is lost with the link, which is gone after. `landed`: the
+    /// helper wrote the file before.
+    fn lose(&self, doc: &mut Document, landed: bool) {
+        if landed {
+            let want = doc.buffer.text().to_string();
+            let file = doc.path.clone().unwrap();
+            self.handle.cut_answers();
+            thread::scope(|s| {
+                let saver = s.spawn(|| self.place.save_doc(doc, SaveHow::Checked));
+                let end = Instant::now() + T;
+                while fs::read_to_string(&file).unwrap() != want {
+                    assert!(Instant::now() < end, "the save did not land in time");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                self.handle.kill();
+                let r = saver.join().unwrap();
+                assert!(matches!(&r, Err(DocError::Io(_))), "{r:?}");
+            });
+        } else {
+            self.handle.cut();
+            let r = self.place.save_doc(doc, SaveHow::Checked);
+            assert!(
+                matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+                "{r:?}"
+            );
+            self.handle.kill();
+        }
+    }
+
+    /// Holds the supervisor before its next request about `name` is sent.
+    fn hold_supervisor_at(&self, name: &str) -> (Arc<Hold>, Opener) {
+        let hold = Arc::new(Hold::default());
+        let (h, target) = (hold.clone(), self.at(name));
+        self.place.set_locate_hook(move |p| {
+            if p == target && thread::current().name() == Some(SUPERVISOR) {
+                h.wait(0);
+            }
+        });
+        (hold.clone(), Opener(hold))
+    }
+
+    fn supervise(&self) -> (Receiver<RemoteEvent>, Arc<Mutex<Log>>, Supervisor) {
+        let (conn, log) = TestConnector::new(&self.server_dir());
+        let events = self.remote.events();
+        let clock = Box::new(FakeClock::default());
+        let sup = Supervisor::start(self.place.clone(), Box::new(conn), clock);
+        (events, log, sup)
+    }
+
+    fn text(&self, name: &str) -> String {
+        fs::read_to_string(self.at(name)).unwrap()
+    }
+}
+
+/// The files the events call changed on the server.
+fn told_changed(got: &[RemoteEvent]) -> Vec<PathBuf> {
+    got.iter()
+        .filter_map(|e| match e {
+            RemoteEvent::FilesChanged(p) => Some(p.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Loses a save of `a.txt` ("one\ntwo\n") in a drop, does `meanwhile` to the server's files,
+/// reconnects, and runs `then` while the look at `b.txt` still holds back the resend. The
+/// events up to the end of the reconnect.
+fn in_the_window(
+    landed: bool,
+    meanwhile: impl FnOnce(&Window),
+    then: impl FnOnce(&Window, &mut Document),
+) -> (Window, Vec<RemoteEvent>) {
+    let w = Window::new();
+    let (events, _log, sup) = w.supervise();
+    let mut doc = w.open("a.txt");
+    let _b = w.open("b.txt");
+    type_at_end(&mut doc, "two\n");
+    w.lose(&mut doc, landed);
+    assert_eq!(w.place.lost_saves(), 1);
+    meanwhile(&w);
+    let (hold, _open) = w.hold_supervisor_at("b.txt");
+    agree(&events, &sup);
+    hold.until_held(1);
+    assert_eq!(w.remote.state(), LinkState::Connected);
+    then(&w, &mut doc);
+    hold.open();
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    sup.stop();
+    (w, got)
+}
+
+#[test]
+fn reconnect_a_save_before_the_resend_replaces_the_lost_one_unasked() {
+    for landed in [true, false] {
+        let (w, got) = in_the_window(
+            landed,
+            |_| {},
+            |w, doc| {
+                for line in ["three\n", "four\n", "five\n"] {
+                    type_at_end(doc, line);
+                    let r = w.place.save_doc(doc, SaveHow::Checked);
+                    assert!(r.is_ok(), "landed {landed}, {line:?}: {r:?}");
+                    assert_eq!(doc.disk_state, DiskState::InSync);
+                }
+            },
+        );
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+        assert_eq!(w.text("a.txt"), "one\ntwo\nthree\nfour\nfive\n");
+        assert_eq!(w.place.lost_saves(), 0);
+    }
+}
+
+#[test]
+fn reconnect_a_save_before_the_resend_still_finds_a_foreign_change() {
+    for landed in [true, false] {
+        // As long as what the server had: only the bytes tell.
+        let theirs = if landed { "ONE\nTWO\n" } else { "ONE\n" };
+        let (w, got) = in_the_window(
+            landed,
+            |w| fs::write(w.at("a.txt"), theirs).unwrap(),
+            |w, doc| {
+                assert_eq!(w.place.check_doc(doc), DiskState::ChangedOnDisk);
+                doc.set_disk_state(DiskState::InSync);
+                type_at_end(doc, "three\n");
+                let r = w.place.save_doc(doc, SaveHow::Checked);
+                assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{landed} {r:?}");
+                assert_eq!(doc.disk_state, DiskState::ChangedOnDisk);
+                assert!(doc.is_modified());
+            },
+        );
+        assert_eq!(told_changed(&got), [w.at("a.txt")], "landed {landed}");
+        assert_eq!(w.text("a.txt"), theirs, "landed {landed}");
+        assert_eq!(w.place.lost_saves(), 0);
+    }
+}
+
+/// The bytes the user last saw are that version, whoever wrote them (as for a touched file).
+#[test]
+fn reconnect_a_save_replaces_old_bytes_put_back_over_the_landed_one() {
+    let (w, got) = in_the_window(
+        true,
+        |w| {
+            fs::write(w.at("tmp"), "one\n").unwrap();
+            fs::rename(w.at("tmp"), w.at("a.txt")).unwrap();
+        },
+        |w, doc| {
+            type_at_end(doc, "three\n");
+            w.place.save_doc(doc, SaveHow::Checked).unwrap();
+        },
+    );
+    assert_eq!(told_changed(&got), Vec::<PathBuf>::new());
+    assert_eq!(w.text("a.txt"), "one\ntwo\nthree\n");
+}
+
+#[test]
+fn reconnect_a_save_recreates_a_file_deleted_during_the_drop() {
+    for landed in [true, false] {
+        let (w, got) = in_the_window(
+            landed,
+            |w| fs::remove_file(w.at("a.txt")).unwrap(),
+            |w, doc| {
+                type_at_end(doc, "three\n");
+                w.place.save_doc(doc, SaveHow::Checked).unwrap();
+            },
+        );
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+        assert_eq!(w.text("a.txt"), "one\ntwo\nthree\n", "landed {landed}");
+    }
+}
+
+/// A lost save of a file that is gone is not written: the deletion is told.
+#[test]
+fn reconnect_a_lost_save_does_not_recreate_a_file_deleted_during_the_drop() {
+    let (w, got) = in_the_window(
+        false,
+        |w| fs::remove_file(w.at("a.txt")).unwrap(),
+        |_, _| {},
+    );
+    assert_eq!(told_changed(&got), [w.at("a.txt")]);
+    assert!(!w.at("a.txt").exists());
+    assert_eq!(w.place.lost_saves(), 0);
+}
+
+#[test]
+fn reconnect_a_check_or_save_as_before_the_resend_knows_the_landed_save() {
+    let (w, got) = in_the_window(
+        true,
+        |_| {},
+        |w, doc| {
+            assert_eq!(w.place.check_doc(doc), DiskState::InSync);
+            type_at_end(doc, "three\n");
+            let own = w.at("a.txt");
+            let seen = w.place.seen(&own).unwrap();
+            let r = w.place.save_doc(doc, SaveHow::AsSeen(&own, &seen));
+            assert!(r.is_ok(), "{r:?}");
+        },
+    );
+    assert_eq!(told_changed(&got), Vec::<PathBuf>::new());
+    assert_eq!(w.text("a.txt"), "one\ntwo\nthree\n");
+}
+
+#[test]
+fn reconnect_two_lost_saves_one_saved_again_and_one_sent_again() {
+    let w = Window::new();
+    let (events, _log, sup) = w.supervise();
+    let (mut a, mut c, _b) = (w.open("a.txt"), w.open("c.txt"), w.open("b.txt"));
+    type_at_end(&mut a, "two\n");
+    type_at_end(&mut c, "shell\n");
+    w.handle.cut();
+    thread::scope(|s| {
+        for doc in [&mut a, &mut c] {
+            s.spawn(|| assert!(w.place.save_doc(doc, SaveHow::Checked).is_err()));
+        }
+    });
+    w.handle.kill();
+    assert_eq!(w.place.lost_saves(), 2);
+    let (hold, _open) = w.hold_supervisor_at("b.txt");
+    agree(&events, &sup);
+    hold.until_held(1);
+    type_at_end(&mut a, "three\n");
+    w.place.save_doc(&mut a, SaveHow::Checked).unwrap();
+    assert_eq!(w.place.lost_saves(), 1, "only the save of c.txt waits");
+    hold.open();
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    assert_eq!(told_changed(&got), Vec::<PathBuf>::new());
+    assert_eq!(w.text("a.txt"), "one\ntwo\nthree\n");
+    assert_eq!(w.text("c.txt"), "sea\nshell\n");
+    assert_eq!(w.place.lost_saves(), 0);
+    sup.stop();
+}
+
+/// The resend is under way when the user saves again. A text taken back to what the server has
+/// is the hard case: that file still is the version the lost save expects.
+#[test]
+fn reconnect_a_lost_save_never_lands_over_a_newer_one() {
+    for (taken_back, want) in [(true, "one\n"), (false, "one\ntwo\nthree\n")] {
+        let w = Window::new();
+        let (events, _log, sup) = w.supervise();
+        let mut doc = w.open("a.txt");
+        type_at_end(&mut doc, "two\n");
+        w.lose(&mut doc, false);
+        let (hold, _open) = w.hold_supervisor_at("a.txt");
+        agree(&events, &sup);
+        hold.until_held(1);
+        assert_eq!(w.place.lost_saves(), 1, "kept until its answer");
+        if taken_back {
+            doc.buffer.undo();
+        } else {
+            type_at_end(&mut doc, "three\n");
+        }
+        assert_eq!(doc.buffer.text().to_string(), want);
+        let (tx, rx) = mpsc::channel();
+        let place = w.place.clone();
+        let saver = thread::spawn(move || {
+            let r = place.save_doc(&mut doc, SaveHow::Checked).map(|_| ());
+            let _ = tx.send(());
+            r
+        });
+        // Time to land first, were it not to wait for the resend.
+        let _ = rx.recv_timeout(UNASKED);
+        hold.open();
+        let r = saver.join().unwrap();
+        assert!(r.is_ok(), "{want:?}: {r:?}");
+        let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "{want:?}");
+        assert_eq!(w.text("a.txt"), want);
+        assert_eq!(w.place.lost_saves(), 0);
+        sup.stop();
+    }
+}
+
+#[test]
+fn reconnect_a_second_drop_during_the_resend_loses_nothing() {
+    for landed in [true, false] {
+        let w = Window::new();
+        let (events, log, sup) = w.supervise();
+        let mut doc = w.open("a.txt");
+        type_at_end(&mut doc, "two\n");
+        w.lose(&mut doc, landed);
+        let (hold, _open) = w.hold_supervisor_at("a.txt");
+        agree(&events, &sup);
+        hold.until_held(1);
+        drop_newest(&log);
+        until(&events, stalled);
+        hold.open();
+        type_at_end(&mut doc, "three\n");
+        let r = w.place.save_doc(&mut doc, SaveHow::Checked);
+        assert!(matches!(&r, Err(DocError::Io(_))), "{landed}: {r:?}");
+        assert!(doc.is_modified());
+        assert_eq!(doc.disk_state, DiskState::InSync);
+        assert_eq!(w.place.lost_saves(), 1, "landed {landed}");
+        until(&events, |e| *e == RemoteEvent::Reconnected);
+
+        sup.retry();
+        let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+        assert_eq!(told_changed(&got), Vec::<PathBuf>::new(), "landed {landed}");
+        assert_eq!(w.text("a.txt"), "one\ntwo\n", "landed {landed}");
+        w.place.save_doc(&mut doc, SaveHow::Checked).unwrap();
+        assert_eq!(w.text("a.txt"), "one\ntwo\nthree\n");
+        assert_eq!(w.place.lost_saves(), 0);
+        sup.stop();
+    }
+}
+
+#[test]
+fn reconnect_a_save_during_the_look_at_the_known_files_is_no_foreign_change() {
+    let w = Window::new();
+    let (events, _log, sup) = w.supervise();
+    let mut doc = w.open("c.txt");
+    w.handle.kill();
+    let (hold, _open) = w.hold_supervisor_at("c.txt");
+    agree(&events, &sup);
+    hold.until_held(1);
+    type_at_end(&mut doc, "shell\n");
+    w.place.save_doc(&mut doc, SaveHow::Checked).unwrap();
+    hold.open();
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    assert_eq!(told_changed(&got), Vec::<PathBuf>::new());
+    assert_eq!(w.text("c.txt"), "sea\nshell\n");
+    sup.stop();
+}
 #[test]
 fn reconnect_starts_nothing_when_the_window_closes_before_the_answer() {
     let w = Window::new();

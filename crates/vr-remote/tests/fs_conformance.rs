@@ -1580,6 +1580,100 @@ mod fs_conformance {
         assert_eq!(place.lost_saves(), 0);
     }
 
+    /// Two saves of `/w/a.txt` lost one after the other, then the resend refused: the helper has
+    /// other bytes than the kept save expects. The resend's thread, after the `Hash` it then
+    /// asks, whose stream comes with it.
+    #[allow(clippy::type_complexity)]
+    fn refuse_the_second_lost_save(
+        place: &RemoteFs,
+        f: &mut Fake,
+    ) -> (
+        u32,
+        Vec<u8>,
+        thread::JoinHandle<Vec<(PathBuf, Result<(), DocError>)>>,
+    ) {
+        let (mut doc, _) = open_fake_doc(place, f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (mut doc, _, first) = lose_a_save(place, f, doc);
+        type_at_end(&mut doc, "three\n");
+        let (_, _, second) = lose_a_save(place, f, doc);
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.resend_lost_saves());
+        let (id, _, body) = f.write_past_cancels();
+        assert_eq!(body, second, "the newest");
+        f.res(id, Err(RpcError::Conflict { current: None }));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+        (id, first, t)
+    }
+
+    #[test]
+    fn lost_save_replaces_an_older_lost_one_that_landed() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (id, first, t) = refuse_the_second_lost_save(&place, &mut f);
+        let landed = token_of(&first, 7);
+        f.res(id, Ok(Response::Token(landed)));
+        let (id, req, body) = f.write_past_cancels();
+        assert!(
+            matches!(&req, Request::Write { expect: Expect::Token(t), .. } if *t == landed),
+            "{req:?}"
+        );
+        assert_eq!(body, b"one\ntwo\nthree\n");
+        f.res(
+            id,
+            Ok(Response::Written {
+                token: token_of(&body, 9),
+            }),
+        );
+        let r = t.join().unwrap();
+        assert!(matches!(&r[..], [(_, Ok(()))]), "{r:?}");
+        assert_eq!(place.lost_saves(), 0);
+    }
+
+    #[test]
+    fn lost_save_is_not_sent_over_bytes_no_lost_save_had() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (id, first, t) = refuse_the_second_lost_save(&place, &mut f);
+        // As long as the older lost save.
+        let theirs = first.to_ascii_uppercase();
+        f.res(id, Ok(Response::Token(token_of(&theirs, 7))));
+        let r = t.join().unwrap();
+        assert!(
+            matches!(&r[..], [(_, Err(DocError::ChangedOnDisk))]),
+            "{r:?}"
+        );
+        assert_eq!(place.lost_saves(), 0);
+    }
+
+    /// A tab that read the file again does not hold the lost save's edits: its bytes on the
+    /// helper are a change like any other.
+    #[test]
+    fn lost_save_is_not_taken_for_own_once_the_file_was_read_again() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, _) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (_, _, lost) = lose_a_save(&place, &mut f, doc);
+        let (pl, path) = (place.clone(), PathBuf::from("/w/a.txt"));
+        let t = thread::spawn(move || pl.open_doc(&path, 1 << 20, false));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Read { .. }), "{req:?}");
+        f.data(id, b"one\n");
+        let token = token_of(b"one\n", 1);
+        let outside = false;
+        f.res(id, Ok(Response::ReadDone { token, outside }));
+        let mut doc = t.join().unwrap().unwrap();
+        type_at_end(&mut doc, "other\n");
+        let pl = place.clone();
+        let saver = thread::spawn(move || pl.save_doc(&mut doc, SaveHow::Checked).map(|_| ()));
+        let (id, _, _) = f.write_past_cancels();
+        f.res(id, Err(RpcError::Conflict { current: None }));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+        f.res(id, Ok(Response::Token(token_of(&lost, 7))));
+        let r = saver.join().unwrap();
+        assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
+    }
+
     #[test]
     fn open_root_refuses_a_helper_path_that_is_not_absolute_and_normal() {
         let (place, mut f) = fake();
