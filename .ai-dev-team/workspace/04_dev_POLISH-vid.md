@@ -16,7 +16,7 @@
 | guard for an uncovering press | app.rs `route_mouse`, media.rs `overlay_press` | one more condition in `overlay` |
 | terminal tab without a real PTY | `grep -rn "fn fake_tab"` | `terminal_tests::fake_tab` |
 | place of the tab's x | terminal_tab_drag_tests.rs | `ui::terminal_view::tab_bar` |
-| read the worker's cancel flag | media.rs `testing` | new `cover_cancelled` there |
+| read the worker's cancel flag | media.rs `testing` | new `testing::cancelled` there |
 - 01:53 edits made, `rustfmt` on the three files, check started
 - 01:56 check exit 0 (it waited for a heavy slot); notes written
 

@@ -156,3 +156,66 @@ Fix: let this test's cover sleep about 200 ms between seeing `cancel` and counti
 | SEC-15 | pass | (SEC-MP-15) the new message goes through `sanitize` in `failure_text` |
 
 APPROVED MP-4B
+
+## Quick pass 1
+Scope: commit ac82535a, its three files and the callers they touch. Nothing was built or run; "goes red" is reasoned from the code. Skills loaded: `ai-dev-team:code-review-checklist`, `ai-dev-team:security-review-checklist`. Counts: 0 blocker, 0 major, 2 minor (both new). N1 and N2 as filed are fixed.
+
+### State of N1 and N2
+| # | Result | Evidence |
+|---|---|---|
+| N1 | fixed for the named routes | app.rs:1998-2006 sets the time before any of the handlers runs: dialog, SSH form (also its discard question and while saving), folder picker, menu (every kind uses `explorer.menu`), palette, notice. media.rs:1608-1611 asks it for the cover, the link and the SVG label. One route that is not an overlay is left: N3 |
+| N2 | fixed | media_video_tests.rs `hold_covers`: without the wait, `remove_all` deletes the copy while the cover goes on for 200 ms, `file.exists()` is false and the count stays 0. The side effect on the check before the exit is N4 |
+
+### The time and wanted clicks
+- A press that uncovers nothing (inside a dialog, on the notice) does set the time. It can swallow a click on the cover or link for at most 400 ms after that press: a swallowed press on the video does not set the time again, and event times do not run back.
+- A press outside a menu or the palette closes it and is consumed, as before; a second press on the cover within 400 ms is ignored, a later one is obeyed.
+- A deliberate click after 400 ms is obeyed: the test presses at `DOUBLE_CLICK` + 1 ms and expects one launch. Enter does not ask the time.
+- `layout.notice` is empty in a frame without a notice, so an old notice sets nothing after the next frame.
+
+### Can the exit test fail by chance
+No. The worker takes its `children` count (`run_video`) before the cover tells that it began, and drops it after the count is raised; the wait is 20 s against 200 ms, and the copies are removed only after the wait. Only broken code could pass by chance, if the removal took over 200 ms.
+
+### New findings
+
+[minor] N3 crates/vr-ide/src/app.rs:1998 — a double click on the x of the last terminal tab can still start the player (BASE-23)
+Scenario: a video is the active tab, the terminal panel is open with one idle shell. The first press on its x closes the shell without a question and hides the panel (commands/terminal.rs:1408, :1460). The editor area grows over the place of the panel, the cover is drawn larger, and where it reaches that cell the second press lands on it: `overlay` was false, the video was opened long before, so `play` runs. Most likely with the panel on the right, or with a cover as wide as the editor.
+Rating: minor, for the reasons of N1 (a needless double click, a checked file, nothing lost).
+Fix: count a press inside `layout.terminal` as well: `|| inside(self.layout.terminal)` in `overlay`, and name the panel in the field's comment. The rect is empty while the panel is hidden. Cost: a click on the cover within 400 ms of a click in the terminal is ignored. Test: a third case, panel with one idle terminal, press on its x, press on the cover at +200 ms -> nothing.
+
+[minor] N4 crates/vr-ide/src/media_video_tests.rs:871 — "the open question does not end the cover" can no longer go red (BASE-3)
+Scenario: `ended == 0` is checked right after `app.quit` opened its question. A held cover now counts its end 200 ms after `cancel`, so if the quit command cancelled the worker at once, the count would still be 0 here and 1 after the exit: the test passes. The copies are still checked.
+Fix: read the flag itself: a helper in `media::testing` that gives `job.cancel` of tab `i`, asserted false here. No time is involved.
+
+## Files read (quick pass 1)
+| File | State |
+|---|---|
+| crates/vr-ide/src/app.rs | read (diff, `handle_mouse_at`, `route_mouse`, `now`, `dismiss_notice`) |
+| crates/vr-ide/src/media.rs | read (diff, `handle_mouse`, `shutdown`, `run_video` around the cover, `testing`) |
+| crates/vr-ide/src/media_video_tests.rs | read (diff, fixtures, both exit tests, the closing test) |
+| crates/vr-ide/src/media_copy.rs | read (`remove_all`, `start_removal`) |
+| crates/vr-ide/src/event_loop.rs | read (`exit_with`) |
+| crates/vr-ide/src/commands/terminal.rs | read (`handle_mouse`, `editor_mouse`, `ask_close`, `take_tab`, `hide`) |
+| crates/vr-ide/src/commands/explorer_menu.rs | read (`handle_mouse`) |
+| crates/vr-ide/src/commands/palette.rs | read (`handle_mouse`) |
+| crates/vr-ide/src/commands/ssh_form.rs | read (`handle_mouse`) |
+| crates/vr-ide/src/commands/find.rs | read (`handle_mouse`) |
+| crates/vr-ide/src/ui/mod.rs | read (drawing order) |
+| crates/vr-ide/src/ui/layout.rs | read (`AppLayout`, terminal placement) |
+| crates/vr-ide/src/ui/media_view.rs | read (`render`, `video_lines`) |
+
+## Rule check MP-4B
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-1 | pass | three files; each change belongs to N1 or N2; `press_row` is taken out of `press_in_palette` for the new test |
+| BASE-3 | fail | the two named tests go red without the behaviour (+200 ms launches; count 0); the check at media_video_tests.rs:871 no longer can (N4, minor) |
+| BASE-6 | pass | added comments: English, at most 3 lines, no history |
+| BASE-23 | fail | all overlays and the notice are covered, app.rs:1998-2003; the x of the last terminal tab is not (N3, minor) |
+| BASE-32 | pass | D-MP-2, D-MP-9, D-MP-11 untouched: no change in what is shown, started or removed |
+| BASE-42 | pass | mouse times are given ones; the 200 ms pause cannot fail right code, the wait is 20 s |
+| BASE-47 | pass | own search: `overlay_press` has one writer (app.rs:2005) and one reader (media.rs:1609) |
+| BASE-56 | pass | one field, one place that sets it, `DOUBLE_CLICK` reused |
+| AC-6 | pass | cover, link and Enter still reach `play`; a click is ignored for at most 400 ms; the look needs a built window |
+| AC-12 | pass | `shutdown` unchanged, media.rs:585; its wait is now tested |
+| SEC-MP-9 | pass | `play` is still reached only by a key or a press; the guard only takes launches away; N3 is a real press of the user, rated under BASE-23 |
+
+APPROVED MP-4B

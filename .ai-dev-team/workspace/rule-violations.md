@@ -47,5 +47,9 @@
 - 12:49 MP-2: SEC-MP-2 / BASE-9 fail — a chunk's name trusted to say how the decoder reads it (WebP ALPH). Fixed in round: 2 (done)
 - 13:11 MP-3T: BASE-42 / SEC-MP-15 fail — a test that passes without the guard it names, a server listing not waited for. Fixed in round: 1 (done)
 - 13:11 MP-4B: BASE-23 / BASE-42 fail — wrong expected value in the cover test, exit test bound to real time limits. Fixed in round: 1 (done)
-- 13:21 MP-4C: BASE-23 fail — the switch to a picture on a server without a connection gives up the text. Fixed in round: 1 (pending)
-- 13:30 MP-4C: BASE-47 fail — jobs that find their tab by document id lose it when the switch replaces the document. Fixed in round: 2 (pending)
+- 13:21 MP-4C: BASE-23 fail — the switch to a picture on a server without a connection gives up the text. Fixed in round: 1 (done)
+- 13:30 MP-4C: BASE-47 fail — jobs that find their tab by document id lose it when the switch replaces the document. Fixed in round: 2 (done)
+- 13:51 MP-4B: BASE-3 / BASE-23 fail (minor) — the terminal panel is one more press route over a video, a quit check that cannot go red. Fixed in round: POLISH-vid (done)
+- 13:53 MP-4C: BASE-47 fail — the switch looks for later jobs under the new path only, after a rename. Fixed in round: 3 (done)
+- 13:54 MP-4T: BASE-16 fail (minor) — test helpers of media_tests.rs written again. Fixed in round: POLISH-tests (done)
+- 15:16 FIX-ssh: COST-31 fail (own report) — failure cases written into the notes after the tests. Accepted, no rework

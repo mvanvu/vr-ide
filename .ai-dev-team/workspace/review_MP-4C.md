@@ -141,3 +141,120 @@ Fix: `vr_media::MAX_SVG_FILE` at :649 (the tab is an SVG here). The server then 
 | USER-25 | pass | used texts are short and plain |
 
 CHANGES_REQUESTED MP-4C
+
+## Re-check round 2
+Scope: commit fd7f5598, read as of that commit. Nothing was built, run or seen on a screen. New: 0 blocker, 1 major (a rest of the round 1 major), 0 minor.
+
+### Earlier findings
+| Finding | State | Evidence |
+|---|---|---|
+| 1 major, picture asked first, then Save As | fixed for a tab whose path stays the same; a gap is left when the path changes first (below) | place_jobs.rs:672 and :708 put the switch behind every waiting job on the file, `drain` moves it to the end (:355) |
+| 1, Save As first, then picture | fixed | the check holds the tab's own file too (:1452, :1372), so the switch is `blocked` (:682); the check's answer starts the save before it (:178) |
+| 1, wrong form | fixed | `keep_text` at :567 (menu, New File, search), file.rs:799 (key), search.rs:1300; the older answer ends at :705 |
+| 2 minor, SVG of 8 to 16 MiB | fixed | SSH asks with `MAX_SVG_FILE` (:701), the error is caught at :722; LOCAL looks at the size first (:758). The text stays in both |
+
+LOCAL runs every job at once, so neither order can lose a save there.
+
+### New finding
+
+[major] crates/vr-ide/src/place_jobs.rs:672 — a Save As is still dropped without a word when the tab got a new path before the switch starts (BASE-47)
+Scenario: SSH, `logo.svg` saved and open as text, the link hangs for some seconds. The user renames it in the explorer to `b.svg` (R), asks "Open as Picture" (P), then Save As `copy.svg` (S). The queue is R {logo, b}, P {logo}, S {copy, logo}. R's answer gives the tab the path `b.svg` (explorer.rs:3336). P starts and builds its keys from the new path, {b}. `later_waits` compares {b} with S's {copy, logo}: nothing shared. The link is well again, the read answers within 300 ms, and the picture takes the tab with a new document id. S then finds no document (:1454) and ends. `copy.svg` is never written and no message comes. The same happens with a first Save As in place of the rename (Save As `a.svg`, picture, Save As `b.svg`): the second copy is missing.
+How likely: rare. It needs three requests during one hang and a quick read after it; when the read takes over 300 ms, S queues again with the right keys and is done. No text is lost, but the user believes there is a copy.
+Fix: let the switch also look for jobs on the files it was queued with. Give `to_picture` the keys it waited on and call `later_waits` with those plus the present path, at :672 and :708. Test: hold `logo.svg` with a rename, ask the picture, ask Save As, release: `copy.svg` exists and the tab ends as a picture.
+
+### Answers
+1. Fixed on LOCAL and SSH in both orders, except the changed path above (SSH only).
+2. No endless wait. A job waits only for jobs before it in the list (`drain` :327, `blocked` :178), so two jobs with two shared files cannot wait on each other. Only `to_picture` moves itself back, and only when a later job shares its file; of two switches on one tab the older ends at `asked_tab` (:732). Two tabs that both move back (folder rename) end behind the rename, each once. Claims are the list entries: a job leaves the list before its answer is applied, also on error, closed tab, dropped link or closed place (`NotConnected`). A worker that ends without an answer gives `rfile.stopped` (:361), no thread adds no entry (:286). `clear` empties the list; `last` is filled only while one switch is applied and emptied right after (:355).
+3. Yes. Save, Replace with a version, Keep mine and Save on close have the same keys and code as before. The Save As check and Replace without a version now also wait for a job on the tab's own file; the save after them waited for it before too. A file without a name has only the target as key. LOCAL Save As does not go through this code. Save on close: the save runs, the tab closes, the switch finds no document.
+4. Yes. A good switch makes a new `View` with 0 (app.rs:1001). After a refusal, an error or a lost link the number stays, but nothing waits for it any more, and `finish_open` (:842) reads it only on a picture tab. "Open as Picture" on a picture leaves a number there; the next request for the text sets it to 0 (:567) before its read starts.
+
+Also looked at: the late switch no longer changes the active tab, and the two callers that open do it themselves (app.rs:974, place_jobs.rs:844). Terminal links are LOCAL only, so they need no `keep_text`.
+
+## Files read
+| File | State |
+|---|---|
+| crates/vr-ide/src/place_jobs.rs | read (diff; whole file but the module head and tests helpers) |
+| crates/vr-ide/src/app.rs | read (diff; open_form, replace_doc, set_active) |
+| crates/vr-ide/src/commands/file.rs | read (diff; Save As, Replace, open_as_text) |
+| crates/vr-ide/src/commands/search.rs | read (diff; open_result) |
+| crates/vr-ide/src/commands/explorer.rs | read (rename, retarget) |
+| crates/vr-ide/src/media.rs | read (svg_text, svg_picture, open, closed) |
+| crates/vr-ide/src/links.rs | read (run) |
+| crates/vr-ide/src/remote/lifecycle.rs, ssh_conn/actions.rs, app_workspace.rs | read (users of `pending` and `clear`) |
+| crates/vr-remote/src/fs.rs | read (read_media, error kinds) |
+
+## Rule check MP-4C
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-1 | pass | 4 files; each hunk belongs to a finding or to the two cases found with it (active tab, late text) |
+| BASE-2 | pass | `open_as_picture`, `open_at`, `open_text_at_then`, `replace_doc` keep their signatures; the three callers of `replace_doc` follow the new rule on the active tab |
+| BASE-6 | pass | `rule-checks.sh comments MP-4C`: the lines shown are `other`; the added comments read, English, at most 3 lines, no history |
+| BASE-9 | pass | tab, choice, waiting jobs, path, unsaved text and deletion asked again after the read (place_jobs.rs:705 to 714) |
+| BASE-16 | pass | `defer`, `blocked`, `shares`, `DocRef`, `read_media`, `media.too_large` reused; `target_keys` stands once for two checks |
+| BASE-23 | pass | menu, palette, label, key, search, New File and the outside-link yes end in `open_form` or `keep_text`; terminal links are LOCAL; both Save As checks use `target_keys` |
+| BASE-32 | pass | D-MP-3, D-MP-12 kept: `media.gone` at :720 and :747; Go to Line and the session not touched |
+| BASE-47 | fail | a waiting Save As that holds the tab's old path is not seen by the switch (:672, major above); the notes say every such job shares the tab's file |
+| BASE-56 | pass | one number per tab and one end-of-queue list, no option |
+| AC-13 | pass | no new text; the used keys are in en.toml and vi.toml |
+| AC-14 | pass | both directions work on LOCAL and SSH; the later choice wins |
+| SEC-MP-14 | pass | app.rs:986 puts in a fresh document; unsaved text refused at :679 and :713; one tab per path |
+| USER-25 | pass | no new text in this round |
+
+CHANGES_REQUESTED MP-4C
+
+## Re-check round 3
+Scope: commit 358b90e6, read as of that commit. Nothing was built or run (batch mode); red and green of the tests are traced from the code. New: 0 blocker, 0 major, 0 minor.
+
+### Earlier findings
+| Finding | State | Evidence |
+|---|---|---|
+| Round 2 major, Save As dropped when the tab got a new path before the switch | fixed | the document is a key of the switch (place_jobs.rs:677), of every save (:1021) and of both Save As checks (:1435-1442); `later_waits` (:679, :715) sees them whatever path the tab has |
+| Round 1 major and minor | still fixed | the tab's file stays a key in the same three places; `keep_text`, the size limit and `only_copy` are not touched |
+| MP-4T 1, second ask not proven | closed | media_svg_tests.rs:683: 3 jobs (held file, command, press); an ignored press gives 2 |
+| MP-4T 2, reverse order red only by reply order | closed | media_svg_tests.rs:1011: one "waits for the earlier server call" in both orders; side by side both say "waiting for the server", so the count is 0 |
+
+### Answers
+1. Yes. A path changes under a waiting job, the document id only in `replace_doc` (app.rs:999), so rename, first Save As, folder rename and any mix of them keep the order. A Save As answered with Replace after a rename is covered too: its save holds the document (:1021).
+   Other jobs that find the tab by id: `ask_change` (:1231), `reload_remote` (:1560), `recheck_at` (:1627), `recheck_media` (:1718) hold only the path. None writes a file. With the same path the switch waits behind them. With a new path the first three end by their own path check, with or without the switch. Unsaved text is kept by `only_copy` (:686, :720). `finish_trash` (explorer.rs:4106) uses ids only to compare revisions of tabs found by path. Dialogs with a `DocRef` hold `drain` (:329), and their answer is queued before the next answer is applied. Nothing the user asked for is lost through the switch.
+2. No. Keys are read by `shares` (:130) and by `recheck_media` (`keys.first()`, :1726), whose keys come from `recheck_at` and hold no document. Workers get their own `At` built from the path (:676, :1074-1096, :1471), never a key. A rename changes `docs[i].path`, not keys. Closing a place does not read them; `clear` drops them whole. No notice shows a key (`what` is shown); `Debug` escapes the NUL byte. The key is a relative name of one part: `starts_with` compares whole parts, so `doc1` is not above `doc10`, and no absolute file or folder is above it. Place ids and document ids are not used twice.
+3. No endless wait: a job waits only for jobs before it (:333), and only the switch moves itself back, and only while a later job shares a key. Two switches of different tabs share no key once each has looked at its present path. New waits exist in two cases: two Save As of one unnamed document, and a save asked after a new path while an older Save As of the same tab waits. Both show the "waits" notice and run in the order asked. Close and quit wait for all jobs of the window as before (lifecycle.rs:626, actions.rs:923); the key adds no job.
+4. Yes, both go red without the fix. The old switch has the keys {b.svg}, the waiting Save As {copy.svg, a.svg}: the switch starts in the pass that applies the new name. Then either the picture is there (`is_text_of`, :1112, fails) or its read runs and says "waiting for the server" (:1116 fails). `copy.svg` is held, so the Save As cannot save the result.
+   Expected values are right: 5 jobs (two held files, rename or first Save As, picture, second Save As; no `tick` in between). "Open b.svg: waits for the earlier server call…" comes from `rfile.queued` with `rfile.job_open`; the server folder has the same path string as the window's folder, so the name shown is `b.svg`. `rename_in_at` gives `Ok(None)` when it waits (`unwrap_or`, explorer.rs:3305), and the folder passed is the place's root (`open_root(&local)` in `two_places`), as in media_tests.rs `Fx::rename`.
+
+Note, older than this task and not a finding of it: a Reload that waits behind a rename of its own file ends without a message (place_jobs.rs:1563), because its path check fails. No text is lost.
+
+## Files read
+| File | State |
+|---|---|
+| crates/vr-ide/src/place_jobs.rs | read (diff; queue, open, switch, save, Save As, reload, checks) |
+| crates/vr-ide/src/media_svg_tests.rs | read (diff; fixture, helpers, the overlap tests) |
+| crates/vr-ide/src/commands/explorer.rs | read (rename, retarget, delete) |
+| crates/vr-ide/src/commands/file.rs | read (doc_place, Save As, close) |
+| crates/vr-ide/src/commands/dialog.rs | read (DocRef, reopen_with_error) |
+| crates/vr-ide/src/app.rs | read (replace_doc, notices, tick, open_dialog) |
+| crates/vr-ide/src/remote/lifecycle.rs | read (Save all, leave_when_saved) |
+| crates/vr-ide/src/ssh_conn/actions.rs | read (finish_waiting) |
+| crates/vr-ide/src/explorer_tests.rs | read (two_places) |
+| crates/vr-ide/src/remote_file_tests.rs | read (tests that count waiting jobs, in part) |
+| crates/vr-ide/src/place_audit_tests.rs | read (pattern list) |
+| crates/vr-ide/src/i18n/en.toml | read (the notice texts) |
+| crates/vr-core/src/place.rs | read (At) |
+
+## Rule check MP-4C
+| ID | Result | Evidence |
+|---|---|---|
+| BASE-1 | pass | commit holds place_jobs.rs, media_svg_tests.rs and the task's notes only |
+| BASE-3 | pass | answer 4, traced, not run; the gate runs them |
+| BASE-6 | pass | comments of the diff read: English, at most 3 lines, no history |
+| BASE-9 | pass | the read's answer asks again for tab, choice, waiting jobs, path, unsaved text (place_jobs.rs:712-720) |
+| BASE-16 | pass | `shares`, `later_waits`, `blocked`, `run_paths`, `target_keys`, `save_as`, `quiet` reused |
+| BASE-23 | pass | menu, palette, label, key end in `to_picture`; Save As dialog, slash command, Replace, `file.save_as` with a path, ctrl+s, Save on close and Save all end in `target_keys` or `start_save` |
+| BASE-27 | pass | new tests use `window(true)`: temporary folders, recovery folder beside them, in-process server |
+| BASE-32 | pass | D-MP-3, D-MP-12: `only_copy` and `media.gone` (:725, :754) not changed; session code not touched |
+| BASE-42 | pass | held jobs end when the test drops their sender; `PATIENCE` only bounds a hang; both sides of the 300 ms wait give the same result |
+| BASE-47 | pass | answers 1 and 2; the list in the notes' `## Readers` agrees with the code |
+| BASE-56 | pass | one private function of one line, one more key in three places |
+| AC-14 | pass | both forms reachable in one tab, the later choice wins, saves asked around it are done |
+| SEC-MP-14 | pass | `replace_doc` puts in a new document (app.rs:999); no new way to an editable placeholder |
+
+APPROVED MP-4C
