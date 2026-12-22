@@ -414,6 +414,29 @@ fn a_header_that_claims_too_much_is_refused_before_any_large_allocation() {
 }
 
 #[test]
+fn a_damaged_header_is_not_called_too_large() {
+    let small = encoded(ImageFormat::Png, &halves(4, 2));
+    // Where the size would stand, both hold numbers over every limit.
+    let garbage = [&small[..8], b"nothing a decoder knows"].concat();
+    let late_header = [&small[..8], &png_chunk(b"tEXt", &[0xff; 8]), &small[8..]].concat();
+    let mut unknown_dib = dib_header(65_535, 65_535);
+    unknown_dib[0] = 41;
+    let unknown_bmp = [&bmp_header(1, 1)[..14], &unknown_dib].concat();
+    for (name, bytes) in [
+        ("png garbage", garbage.clone()),
+        ("png late header", late_header.clone()),
+        ("bmp header length", unknown_bmp),
+        ("ico garbage", ico_of(&garbage)),
+        ("ico late header", ico_of(&late_header)),
+        ("ico header length", ico_of(&unknown_dib)),
+    ] {
+        let width = decode_image(&bytes).map(|image| image.width);
+        let plain = matches!(width, Err(MediaError::Broken | MediaError::Unsupported));
+        assert!(plain, "{name}: {width:?}");
+    }
+}
+
+#[test]
 fn a_packed_colour_profile_is_never_unpacked() {
     let png = encoded(ImageFormat::Png, &halves(16, 8));
     let small = with_profile(&png, 1_000);
@@ -790,6 +813,57 @@ fn a_jpeg_with_a_scan_for_each_component_decodes_whatever_its_comments_hold() {
             let image = decode_image(&plain_jpeg(frame, 8, &body)).unwrap();
             assert_eq!((image.width, image.height), (8, 8));
             let shown = pixel(&image.frames[0], 3, 3);
+            assert!(close(shown, [255, 157, 228, 255]), "{frame:x}: {shown:?}");
+        }
+    }
+}
+
+/// An application segment of four bytes. The decoder takes five from it, so that it looks for
+/// markers inside the segment behind it.
+fn short_app0() -> Vec<u8> {
+    jpeg_segment(0xe0, &[0; 4])
+}
+
+#[test]
+fn scans_hidden_in_a_header_segment_count_as_well() {
+    let hidden = jpeg_segment(0xdb, &scan(1, 63, &[0]).repeat(101));
+    let body = [&short_app0()[..], &hidden, b"\xff\xd9"].concat();
+    let width = decode_image(&plain_jpeg(0xc0, 64, &body)).map(|image| image.width);
+    assert!(matches!(width, Err(MediaError::TooLarge)), "{width:?}");
+}
+
+#[test]
+fn a_short_application_segment_does_not_hide_the_next_one() {
+    let scans = [1, 2, 3].map(|component| scan(component, 63, &[0xb2, 0x3f]));
+    let jpeg = plain_jpeg(0xc0, 8, &[&scans.concat()[..], b"\xff\xd9"].concat());
+    let with_short = [&jpeg[..2], &short_app0(), &jpeg[2..]].concat();
+    let shown = |bytes: &[u8]| pixel(&decode_image(bytes).unwrap().frames[0], 3, 3);
+    assert_eq!(shown(&with_short), shown(&jpeg));
+}
+
+#[test]
+fn a_jpeg_with_a_thumbnail_and_restart_markers_decodes() {
+    // A restart after every block; the first coefficients are those of the test above.
+    let restart = jpeg_segment(0xdd, &[0, 1]);
+    for (frame, last, bright, blue) in [
+        (0xc0, 63, [0xb2, 0x3f], 0x3f),
+        (0xc2, 0, [0xb2, 0x7f], 0x7f),
+    ] {
+        let twice = |block: &[u8]| [block, b"\xff\xd0", block].concat();
+        let scans = [
+            scan(1, last, &twice(&bright)),
+            scan(2, last, &twice(&[blue])),
+            scan(3, last, &twice(&bright)),
+        ];
+        let body = [&restart[..], &scans.concat(), b"\xff\xd9"].concat();
+        let picture = plain_jpeg(frame, 16, &body);
+        // The orientation says a quarter turn.
+        let exif = [b"Exif\0\0", QUARTER_TURN, &picture].concat();
+        let whole = [&picture[..2], &jpeg_segment(0xe1, &exif), &picture[2..]].concat();
+        let image = decode_image(&whole).unwrap();
+        assert_eq!((image.width, image.height), (8, 16));
+        for y in [3, 11] {
+            let shown = pixel(&image.frames[0], 3, y);
             assert!(close(shown, [255, 157, 228, 255]), "{frame:x}: {shown:?}");
         }
     }

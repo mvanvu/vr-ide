@@ -22,8 +22,10 @@ pub(super) fn png_picture(bytes: &[u8]) -> Vec<u8> {
         let length = u32::from_be_bytes([a, b, c, d]) as usize;
         // Length, name and checksum stand around the content.
         let (chunk, after) = rest.split_at((length + 12).min(rest.len()));
-        // A capital first letter marks a chunk no decoder may ignore.
-        if name[0].is_ascii_uppercase() || matches!(&name, b"tRNS" | b"eXIf") {
+        // A capital first letter marks a chunk no decoder may ignore. The first one must be the
+        // header, and the decoder says so if it is not.
+        let first = out.len() == PNG_SIGNATURE.len();
+        if first || name[0].is_ascii_uppercase() || matches!(&name, b"tRNS" | b"eXIf") {
             out.extend_from_slice(chunk);
         }
         rest = after;
@@ -55,15 +57,7 @@ pub(super) fn jpeg_picture(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
             break;
         };
         if marker == SCAN {
-            let start = out.len();
             append_scans(&bytes[at - 1..], &mut out);
-            // The decoder goes over the whole picture again for every scan, however short, and
-            // has a limit only in progressive files. Every pair counts, also one inside a table:
-            // no scan the decoder may find is missed.
-            let pairs = out[start..].windows(2);
-            if pairs.filter(|pair| *pair == [0xff, SCAN]).count() > MAX_SCANS {
-                return Err(MediaError::TooLarge);
-            }
             break;
         }
         if marker == END {
@@ -75,8 +69,11 @@ pub(super) fn jpeg_picture(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
         let length = usize::from(u16::from_be_bytes([high, low])).max(2);
         let segment = &body[..length.min(body.len())];
         let needed = match marker {
-            // Frame headers, tables and restart interval, then JFIF and the Adobe colour model.
-            0xc0..=0xcf | 0xdb..=0xdd | 0xe0 | 0xee => true,
+            // Frame headers, tables and restart interval, then the Adobe colour model.
+            0xc0..=0xcf | 0xdb..=0xdd | 0xee => true,
+            // JFIF. From four bytes of content the decoder takes five, and would then look for
+            // markers inside the next segment.
+            0xe0 => segment.len() != 6,
             0xe1 => segment[2..].starts_with(b"Exif\0\0"),
             _ => false,
         };
@@ -85,6 +82,13 @@ pub(super) fn jpeg_picture(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
             out.extend_from_slice(segment);
         }
         at += 1 + segment.len();
+    }
+    // The decoder goes over the whole picture again for every scan, however short, and has a
+    // limit only in progressive files. Each scan it starts takes a pair of its own from these
+    // bytes, so the count covers them all, wherever it looks for markers.
+    let pairs = out.windows(2).filter(|pair| *pair == [0xff, SCAN]);
+    if pairs.count() > MAX_SCANS {
+        return Err(MediaError::TooLarge);
     }
     Ok(out)
 }

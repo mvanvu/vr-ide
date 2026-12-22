@@ -230,6 +230,9 @@ fn claimed_size(format: ImageFormat, bytes: &[u8]) -> Option<(u64, u64)> {
     let four = |at: usize| Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
     match format {
         ImageFormat::Png => {
+            if bytes.get(12..16)? != b"IHDR" {
+                return None;
+            }
             let side = |at: usize| Some(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?));
             Some((side(16)?.into(), side(20)?.into()))
         }
@@ -238,7 +241,7 @@ fn claimed_size(format: ImageFormat, bytes: &[u8]) -> Option<(u64, u64)> {
         ImageFormat::Ico => (0..usize::from(two(4)?))
             .filter_map(|n| {
                 let entry = bytes.get(four(6 + n * 16 + 12)? as usize..)?;
-                if entry.starts_with(b"\x89PNG") {
+                if entry.starts_with(container::PNG_SIGNATURE) {
                     return claimed_size(ImageFormat::Png, entry);
                 }
                 // The height covers the picture and its mask.
@@ -249,15 +252,17 @@ fn claimed_size(format: ImageFormat, bytes: &[u8]) -> Option<(u64, u64)> {
     }
 }
 
-/// Width and height of a Windows bitmap header. A negative height means top-down rows.
+/// Width and height of a Windows bitmap header, if its length is one the decoder knows. A negative
+/// height means top-down rows.
 fn dib_size(header: &[u8]) -> Option<(u64, u64)> {
     let two = |at: usize| Some(u16::from_le_bytes(*header.get(at..)?.first_chunk()?));
     let four = |at: usize| Some(i32::from_le_bytes(*header.get(at..)?.first_chunk()?));
-    if four(0)? == 12 {
-        return Some((two(4)?.into(), two(6)?.into()));
-    }
     let side = |at: usize| Some(u64::from(four(at)?.unsigned_abs()));
-    Some((side(4)?, side(8)?))
+    match four(0)? {
+        12 => Some((two(4)?.into(), two(6)?.into())),
+        40 | 52 | 56 | 108 | 124 => Some((side(4)?, side(8)?)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

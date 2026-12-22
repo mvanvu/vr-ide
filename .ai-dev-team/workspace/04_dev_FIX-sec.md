@@ -91,26 +91,26 @@ Experiment undone: `cmp` of container.rs and raster/tests.rs with the copies in 
 |---|---|---|
 | BASE-1 | pass | the two findings and media.rs:723 only |
 | BASE-2 | pass | `pub` items of vr-media unchanged (`jpeg_picture` is `pub(super)`) |
-| BASE-3 | pass | `## Tests for the gate`, `## Self-review`; only the scan test has a red measured run, the others are for the gate |
-| BASE-4 | pass | `## Measurement`, `## Commands` |
+| BASE-3 | pass | `## Tests for the gate`, `## Self-review`; round 1: both tests seen red through the real decoder, `### Red run` |
+| BASE-4 | pass | `## Measurement`, `## Commands`; round 1: `### Commands (round 1)` |
 | BASE-5 | pass | run-heavy.sh for every build; all background tasks ended |
 | BASE-6 | pass | comments of at most 3 lines in English, no history |
 | BASE-8 | pass | no manifest or lock change |
-| BASE-9 | pass | scans counted before `JpegDecoder::new` |
+| BASE-9 | pass | scans counted over all bytes the decoder gets, before `JpegDecoder::new` (round 1) |
 | BASE-11 | pass | none used |
 | BASE-14 | pass | background tasks with notification |
-| BASE-15 | pass | stopped only my own task bmtxjw4bs |
+| BASE-15 | pass | stopped only my own tasks bmtxjw4bs and bvhrdqkbb |
 | BASE-16 | pass | `## Reuse` |
 | BASE-18 | pass | no sub-agent |
 | BASE-19 | pass | notes from 14:23 |
 | BASE-23 | pass | picture, SVG, SVG drawn again, local and server cover go through `Gate::enter`; `## Readers` |
 | BASE-24 | pass | no git write |
-| BASE-25 | pass | clippy rc=0; fmt clean on my files, one difference in lib.rs not mine |
-| BASE-32 | pass | D-MP-9 (`hidden` is read only in the wait), D-MP-10 and D-MP-6 untouched |
+| BASE-25 | not-run | round 1: rustfmt clean on both files; clippy on the round 1 code is left to the combined run of the leader |
+| BASE-32 | pass | D-MP-9 (`hidden` is read only in the wait), D-MP-10, D-MP-13 and D-MP-6 untouched |
 | BASE-38 | pass | rustfmt on my four files |
 | BASE-42 | pass | no assertion on elapsed time; the pause is moved an hour ahead |
 | BASE-47 | pass | `## Readers` |
-| BASE-51 | pass | limit switched off for the measurement, restored by `cp`, `cmp` equal |
+| BASE-51 | pass | mutations and the measuring test undone by `cp`; round 1: `cmp` of both files with r1/*.final.rs equal |
 | BASE-54 | pass | qa-artifacts/FIX-sec and the named target dir |
 | BASE-56 | pass | one count, two signals, one flag for the pause |
 | COST-1 | pass | wrapped, one at a time |
@@ -121,7 +121,92 @@ Experiment undone: `cmp` of container.rs and raster/tests.rs with the copies in 
 | COST-26 | pass | only the named test ran |
 | COST-31 | pass | `## Failure cases`, `## Self-review` |
 | AC-5 | pass | `tick` sets `hidden`; test a_tab_hidden_before_its_turn_starts_nothing_and_loads_when_shown_again (gate) |
-| AC-8 | pass | 101 scans -> `TooLarge` -> `media.too_large` |
+| AC-8 | pass | more than 100 scans, hidden ones too -> `TooLarge` -> `media.too_large`; 98.6 s -> 7.3 ms |
 | AC-11 | pass | the two tests of a changing and a deleted picture (gate) |
-| SEC-2 | pass | scan limit before the decoder allocates anything |
-| SEC-3 | pass | two turns, given back on drop; waiting workers leave on close and hide |
+| SEC-MP-2 | pass | scan limit before the decoder allocates anything; size checks unchanged |
+| SEC-MP-3 | pass | round 1: no hidden scan or XMP packet holds a decode turn; two turns, given back on drop; waiting workers leave on close and hide |
+| USER-21 | pass | no names in code, tests or notes |
+| USER-28 | not-run | tests ran on the code before a last comment-only edit; the check after it is the combined run |
+
+## Round 1
+- started: read finding 1, the decoder's header, scan and bit-stream walks, `image` 0.25.10 around it
+- red run, fix, green run with times: done; one mutation run done; the other mutation, the final run and clippy stopped on the message of the leader, who runs one combined check
+
+Finding 1: fixed. Finding 2: left as it is (D-MP-13). Finding 3: another task. Files: crates/vr-media/src/raster/container.rs, raster/tests.rs.
+
+### What changed (round 1)
+1. `jpeg_picture` counts the pairs `ff da` once, in all bytes the decoder will get, on every way out of its loop (first scan, end marker, cut file, end of file). The former count began at the first scan our own walk found.
+2. An APP0 of length 6 is left out. It is the only place where the decoder's header walk differs from ours, and it also let extended XMP packets past the filter: each hidden packet makes the decoder go through all earlier ones again. The count of scans does not cover that.
+
+### Why no more than 100 scans can reach the decoder
+Read in zune-jpeg 0.5.15; `image` 0.25.10 gives it exactly our output (`JpegDecoder::new` reads all bytes, `read_image` decodes them once).
+- A scan starts only after `parse_sos`. Its marker comes from `decode_headers_internal`, `BitStream::refill` or `get_marker`. All three take `da` as a marker only when the byte before it is `ff` (fill bytes are `ff`; after a zero the header walk sees no marker, and the other two take it as coded data).
+- The position never goes back over a marker: `rewind(4)` in `refill` runs before any of the four bytes is used, `peek_at` returns to where it was, `skip` only adds. So every scan uses up its own pair, wherever the decoder looks.
+
+### Other places where the two walks could differ
+| Form | Decoder | Closed by |
+|---|---|---|
+| APP0 of length 6 | takes 5 bytes of 4 | left out; test a_short_application_segment_does_not_hide_the_next_one |
+| APP0 of other lengths | 3 to 5: skips length - 2; from 7: 5 + (length - 7) | same end as ours |
+| length 0 or 1 | error for every segment we keep | decode ends; pairs counted anyway |
+| cut segment | kept to the end of the file, nothing stands behind it | read error or end of data |
+| fill bytes, zeros between markers | same rule | our output holds plain `ff xx` markers only |
+| DNL, arithmetic coding, lossless frames, second frame header | error | decode ends |
+| frame header, DRI, DHT, DQT whose length does not fit the content | error | decode ends |
+| APP14, Exif | end exactly at their length, or error | same end as ours |
+| 0x01, RST, start marker, unknown markers and APPn before the scans | skipped by length | left out by the same length |
+| end marker before the scans | error | loop ends, the count is still made |
+| between scans | may take other bytes as coded data or markers than `append_scans` | the count does not depend on the walk; XMP packets there are only stored, not gone through again |
+
+### Failure cases (round 1)
+- scans hidden in header segments - test raster/tests.rs::scans_hidden_in_a_header_segment_count_as_well
+- a segment that hides the next one - test raster/tests.rs::a_short_application_segment_does_not_hide_the_next_one
+- ordinary baseline and progressive files with Exif thumbnail, orientation and restart markers - test raster/tests.rs::a_jpeg_with_a_thumbnail_and_restart_markers_decodes (green before and after: guards against refusing too much)
+- a test that cannot fail - the first two were red in the run without the fix; the first one also with the count switched off
+- network, sign-out, writers, jobs: n-a, pure function over bytes
+
+### New states (round 1)
+None.
+
+### Red run, real decoder (container.rs of e4d2448b; r1/red.log)
+```
+a_short_application_segment_does_not_hide_the_next_one: called `Result::unwrap()` on an `Err` value: Broken
+scans_hidden_in_a_header_segment_count_as_well: Ok(Image { format: "JPEG", width: 64, height: 8, ...
+test result: FAILED. 23 passed; 2 failed   (one of the 23 is the measuring test, removed again)
+```
+
+### Time of one bypass file (baseline 32767 x 8, dev build; r1/red.log, r1/green.log)
+| File | Before | After |
+|---|---|---|
+| 5 900 hidden scans, 65 KB | 414 ms, decoded | 24 us, TooLarge |
+| 147 500 hidden scans, 1.6 MB | 10.3 s, decoded | 0.6 ms, TooLarge |
+| 1 498 600 hidden scans, 16.5 MB | 98.6 s, decoded | 7.3 ms, TooLarge |
+| 4 000 / 8 000 / 16 000 / 32 000 hidden XMP packets, 0.3 to 2.5 MB | 0.07 / 0.30 / 1.13 / 5.07 s, decoded | at most 2 ms, Broken |
+
+XMP time grows with the square; calculated, not measured: 64 MB about one hour. A header full of Huffman tables (900 000, 16 MB) takes 0.54 s and grows evenly: no limit needed.
+
+### Commands (round 1)
+```
+run-heavy.sh cargo test -p vr-media --locked --no-fail-fast -- raster --nocapture
+with the fix (r1/green.log): test result: ok. 25 passed; 0 failed   rc=0   (24 without the measuring test)
+count switched off (r1/mut-count.log): FAILED. 22 passed; 2 failed   (a_jpeg_with_very_many_scans_is_refused, scans_hidden_in_a_header_segment_count_as_well)
+rustfmt --edition 2024 --check container.rs tests.rs: clean
+cmp of container.rs and raster/tests.rs with r1/container.final.rs and r1/tests.final.rs: equal
+```
+After the green run only the wording of two comments in container.rs changed and the measuring test was taken out.
+
+### Not run, for the combined run
+- clippy and the raster tests on the final text of both files
+- the mutation "keep the APP0 of length 6, count on"; its test was red in the run without the fix
+
+### Self-review (round 1)
+- A picture whose Exif blocks and scans hold more than 100 pairs together is refused; an Exif thumbnail adds 1 to about 10.
+- The measured times are of the dev build; two such files at once held both decode turns.
+
+### Addition: a damaged header is not "too large" (raster.rs, raster/container.rs, raster/tests.rs)
+- `claimed_size`: a PNG (alone or in an ICO) has a size only if its first chunk is IHDR; a Windows bitmap (BMP, ICO) only if its header length is one BmpDecoder knows (12, 40, 52, 56, 108, 124). GIF and WebP already read a fixed place behind a checked name.
+- `png_picture` keeps the first chunk whatever its name, so that the decoder refuses a file whose IHDR comes later instead of opening it.
+- Limits: real headers are checked as before; without a claimed size `check_output` and the limits of `PngDecoder` still stand before the pixels are reserved.
+- Not run (no cargo, by order): test raster/tests.rs::a_damaged_header_is_not_called_too_large, media_tests::the_real_decoder_draws_a_bitmap_and_reports_damaged_files, clippy. rustfmt clean. The copies in r1/*.final.rs are older than this addition.
+
+DONE FIX-sec
