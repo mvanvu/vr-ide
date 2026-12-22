@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/vr-core", "crates/vr-config", "crates/vr-fs", "crates/vr-search", "crates/vr-syntax", "crates/vr-ide", "crates/vr-term", "crates/vr-git", "crates/vr-window", "crates/vr-proto", "crates/vr-server", "crates/vr-remote"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 
