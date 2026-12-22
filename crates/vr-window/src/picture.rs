@@ -190,7 +190,7 @@ impl Layer {
         let at = drawn(rect);
         for (y, canvas_y) in (at.y..at.bottom()).zip(rect.y..) {
             let from = ((y - held.y) as usize * held.width as usize + (at.x - held.x) as usize) * 4;
-            let source = pixels[from..][..at.width as usize * 4].chunks_exact(4);
+            let source = pixels[from..][..at.width as usize * 4].as_chunks::<4>().0;
             let row = canvas.row_mut(rect.x, canvas_y, rect.width);
             for ((x, px), dst) in (at.x..at.right()).zip(source).zip(row) {
                 let color = rgb(px[0], px[1], px[2]);

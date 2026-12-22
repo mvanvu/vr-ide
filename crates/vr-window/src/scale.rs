@@ -97,7 +97,7 @@ fn scale_rows(rgba: &[u8], width: u32, columns: &[Span], rows: &[Span], out: &mu
                 add(sum, xs.sum(row), weight);
             }
         }
-        for ((sum, xs), px) in sums.iter().zip(columns).zip(out.chunks_exact_mut(4)) {
+        for ((sum, xs), px) in sums.iter().zip(columns).zip(out.as_chunks_mut::<4>().0) {
             let alpha = sum[3];
             if alpha > 0.0 {
                 for (px, channel) in px.iter_mut().zip(&sum[..3]) {
@@ -204,7 +204,7 @@ const SUM_BYTES: usize = 65_536 * 4;
 /// The sum of at most [`SUM_BYTES`] of pixels.
 fn premultiplied(pixels: &[u8]) -> [f64; 4] {
     let mut sum = [0u32; 4];
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0 {
         let alpha = u32::from(px[3]);
         sum[0] += u32::from(px[0]) * alpha;
         sum[1] += u32::from(px[1]) * alpha;
@@ -226,11 +226,7 @@ mod tests {
         let source = (pixels.len() as u32, 1);
         let window = PixelRect::new(0, 0, width, 1);
         let scaled = Scaled::new(&pixels.concat(), source, (width, 1), window);
-        scaled.rgba.chunks_exact(4).map(rgba).collect()
-    }
-
-    fn rgba(px: &[u8]) -> [u8; 4] {
-        px.try_into().expect("four channels")
+        scaled.rgba.as_chunks::<4>().0.to_vec()
     }
 
     #[test]

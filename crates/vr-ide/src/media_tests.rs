@@ -337,7 +337,7 @@ fn hold_decodes(app: &mut App) -> Held {
     Held { began, go }
 }
 
-fn answer(app: &mut App, button: usize) {
+pub(crate) fn answer(app: &mut App, button: usize) {
     let d = app.dialog.take().expect("a dialog");
     crate::commands::dialog::answer(app, d, Outcome::Chosen(button));
     quiet(app);

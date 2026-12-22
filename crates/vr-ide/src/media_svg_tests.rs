@@ -33,7 +33,7 @@ use crate::explorer_tests::{TwoPlaces, two_places};
 use crate::media;
 use crate::media::testing::{cover_with, decode_with, has_picture, kept_tabs, opening, play_with};
 use crate::media_tests::{
-    by_len, draw, draw_in, listed_row, quiet, screen, session_window, show, show_in,
+    answer, by_len, draw, draw_in, listed_row, quiet, screen, session_window, show, show_in,
 };
 use crate::place_jobs;
 use crate::places::{Live, PlaceId, SshState};
@@ -302,12 +302,6 @@ fn mouse(app: &mut App, kind: MouseEventKind, at: (u16, u16), modifiers: KeyModi
 fn click(app: &mut App, at: (u16, u16)) {
     mouse(app, DOWN, at, NONE);
     mouse(app, UP, at, NONE);
-}
-
-fn answer(app: &mut App, button: usize) {
-    let d = app.dialog.take().expect("a dialog");
-    crate::commands::dialog::answer(app, d, Outcome::Chosen(button));
-    quiet(app);
 }
 
 /// The text selected in the active tab.

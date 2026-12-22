@@ -192,7 +192,7 @@ fn fit_drawing(own: (f32, f32), max: (u32, u32)) -> (u32, u32) {
 
 fn straight_alpha(pixels: Pixmap) -> Vec<u8> {
     let mut rgba = pixels.take();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         if alpha != 0 && alpha != 255 {
             for colour in &mut pixel[..3] {
