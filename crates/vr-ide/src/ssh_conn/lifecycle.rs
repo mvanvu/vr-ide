@@ -16,6 +16,8 @@ use vr_remote::error::ConnectError;
 use vr_remote::remote::{FailReason, LinkState, LoginStop};
 use vr_remote::ssh::scripts::InstallDir;
 
+use super::askpass::GHost;
+use super::connector::{Unanswered, lock};
 use super::model::{
     AuthKind, Busy, ConnEvent, ConnId, ConnState, Fail, NoticeKind, Rejected, SavedConnection,
     SecretKind, StoreError, StoreKind, TermId,
@@ -394,12 +396,20 @@ fn follow_links(app: &mut App) {
         ) {
             v.drop_held();
         }
-        let (mut state, stops) = state_of(&v.entry, place, link);
+        let last = (v.live.as_ref())
+            .map(|l| lock(&l.last).clone())
+            .unwrap_or_default();
+        let (mut state, stops) = state_of(&v.shown(), place, link, last.names.as_ref());
         if let ConnState::Failed { fail, .. } = &mut state
             && *fail == (Fail::NeedsInput { jump: false })
-            && (v.live.as_ref()).is_some_and(|l| !registry::same_link(&l.entry, &v.entry))
         {
-            *fail = Fail::Edited;
+            let kind = (v.live.as_ref()).and_then(|l| registry::expected_kind(&l.entry.auth));
+            match (last.why, kind) {
+                (Unanswered::Other, _) => {}
+                _ if v.edited() => *fail = Fail::Edited,
+                (Unanswered::NoSecret, Some(kind)) => *fail = Fail::NoSecret(kind),
+                _ => {}
+            }
         }
         if stops {
             v.automation_stopped = true;
@@ -412,8 +422,14 @@ fn follow_links(app: &mut App) {
 }
 
 /// The state connection `entry`, up as place `place`, shows for its link state (`None`: the
-/// place has no link any more), and whether it stops automatic connects (SEC-S2-19).
-fn state_of(entry: &SavedConnection, place: PlaceId, link: Option<LinkState>) -> (ConnState, bool) {
+/// place has no link any more), and whether it stops automatic connects (SEC-S2-19). `names`:
+/// ssh's, for the command of a changed host key ([`super::connector::LastStop`]).
+fn state_of(
+    entry: &SavedConnection,
+    place: PlaceId,
+    link: Option<LinkState>,
+    names: Option<&GHost>,
+) -> (ConnState, bool) {
     let failed = |fail: Fail, details: Option<String>| ConnState::Failed { fail, details };
     let state = match link {
         Some(LinkState::Connected) => ConnState::Connected { place },
@@ -422,7 +438,7 @@ fn state_of(entry: &SavedConnection, place: PlaceId, link: Option<LinkState>) ->
             ConnState::Busy(Busy::Reconnecting { n })
         }
         Some(LinkState::Failed(FailReason::Login(stop))) => {
-            return (failed(login_fail(entry, stop), None), true);
+            return (failed(login_fail(entry, stop, names), None), true);
         }
         // Details are ssh's own words only (D-SSH2-38).
         Some(LinkState::Failed(FailReason::Connect(ConnectError::Ssh { tail, .. }))) => {
@@ -447,7 +463,7 @@ fn state_of(entry: &SavedConnection, place: PlaceId, link: Option<LinkState>) ->
 }
 
 /// The failure a master restart that needs the user shows.
-fn login_fail(entry: &SavedConnection, stop: LoginStop) -> Fail {
+fn login_fail(entry: &SavedConnection, stop: LoginStop, names: Option<&GHost>) -> Fail {
     match stop {
         LoginStop::AuthFailed => Fail::Rejected(match entry.auth {
             AuthKind::Password => Rejected::Password,
@@ -456,7 +472,7 @@ fn login_fail(entry: &SavedConnection, stop: LoginStop) -> Fail {
         }),
         LoginStop::HostKeyUnknown => Fail::HostKeyUnknown,
         LoginStop::HostKeyChanged => Fail::HostKeyChanged {
-            hint: super::attempt::changed_key_hint(entry, None),
+            hint: super::attempt::changed_key_hint(names),
         },
         LoginStop::HostKeyDnsMismatch => Fail::HostKeyDnsMismatch,
         LoginStop::KeyringLocked => Fail::KeyringLocked,

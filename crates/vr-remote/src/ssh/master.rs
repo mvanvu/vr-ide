@@ -158,7 +158,8 @@ pub struct MasterConfig {
 pub struct SshNames {
     /// `user`: the remote login name.
     pub user: String,
-    /// `hostname`: the host ssh connects to.
+    /// `hostname`: the host ssh connects to, in lower case as ssh's prompts and `known_hosts` have
+    /// it (`ssh -G` prints an IPv6 address as typed).
     pub hostname: String,
     /// `hostkeyalias`: the name ssh looks the host key up under instead of `hostname`;
     /// `None` when ssh prints no alias or `none`.
@@ -276,7 +277,7 @@ impl NamesReader {
                     true
                 }
                 ("hostname", Some(v)) => {
-                    self.hostname = Some(v.to_owned());
+                    self.hostname = Some(v.to_ascii_lowercase());
                     true
                 }
                 ("hostkeyalias", Some(v)) => {
@@ -520,6 +521,21 @@ pub fn host_key_dns_mismatch(own: &[u8]) -> bool {
         .map(|l| l.trim_end_matches('\r'))
         .any(|l| l == SSHFP_UPDATE_LINE || l.starts_with(CHANGED_KEY_LINE))
 }
+
+/// The file that holds the other key of a [`MasterExit::HostKeyChanged`] host, from ssh's own
+/// lines ([`OwnLines`]) before its refusal: `Offending <type> key in <file>:<line>`. `None` when
+/// they do not say it; a file name with bytes ssh escapes or that are not UTF-8 is not restored.
+pub fn changed_key_file(own: &[u8]) -> Option<PathBuf> {
+    let text = String::from_utf8_lossy(own);
+    let before = text.lines().map(|l| l.trim_end_matches('\r'));
+    let before: Vec<&str> = before.take_while(|l| *l != HOST_KEY_FAILED_LINE).collect();
+    before.iter().rev().find_map(|l| {
+        let (_, at) = l.strip_prefix("Offending ")?.split_once(" key in ")?;
+        let (file, _line) = at.rsplit_once(':')?;
+        Some(PathBuf::from(file))
+    })
+}
+
 /// Words with which ssh introduces text the server chose: a disconnect reason, the server's
 /// method list, its algorithm offer. That text may hold newlines, so a line holding one of these
 /// and every line after it may be the server's.
@@ -953,6 +969,42 @@ mod tests {
         assert!(!log.exists(), "the log goes with the failed start");
         let ok = with_fresh_log(&log, || Ok(7));
         assert!(ok.is_ok() && log.exists());
+    }
+
+    /// `ssh -G` prints an IPv6 address as typed, but ssh asks for and stores it in lower case.
+    #[test]
+    fn a_host_name_is_read_in_lower_case_as_ssh_uses_it() {
+        let out = b"user Dev\nhostname 2001:DB8::1\nport 2222\n";
+        let names = parse_master_config(out).names.unwrap();
+        assert_eq!(names.hostname, "2001:db8::1");
+        assert_eq!(names.user, "Dev", "a login name keeps its case");
+    }
+
+    /// The lines OpenSSH 10.2p1 writes for a changed key, with a warning about the address before.
+    #[test]
+    fn the_file_of_a_changed_key_is_the_one_ssh_names_before_its_refusal() {
+        let lines = |file: &str| {
+            format!(
+                "Offending key for IP in /home/user/.ssh/known_hosts:9\r\n\
+                 {CHANGED_KEY_LINE}     @\r\n\
+                 Add correct host key in /home/user/.ssh/known_hosts to get rid of this message.\r\n\
+                 Offending ED25519 key in {file}:12\r\n  remove with:\r\n  \
+                 ssh-keygen -f '{file}' -R '[host.example]:2222'\r\n\
+                 {HOST_KEY_FAILED_LINE}\r\nOffending RSA key in /after:1\r\n"
+            )
+        };
+        for file in [
+            "/home/user/.ssh/known_hosts",
+            "/etc/ssh/ssh_known_hosts",
+            "/srv/my: keys/hosts key in 2",
+        ] {
+            let got = changed_key_file(lines(file).as_bytes());
+            assert_eq!(got.as_deref(), Some(Path::new(file)));
+        }
+        let unnamed = format!("{CHANGED_KEY_LINE}     @\r\n{HOST_KEY_FAILED_LINE}\r\n");
+        for own in [unnamed.as_str(), "Offending ED25519 key in nowhere\r\n", ""] {
+            assert_eq!(changed_key_file(own.as_bytes()), None, "{own:?}");
+        }
     }
 
     #[test]

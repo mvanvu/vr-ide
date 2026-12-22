@@ -103,6 +103,8 @@ struct Rig {
     /// The connection whose lock a master's end looks at.
     lock_of: Mutex<Option<ConnId>>,
     install: tempfile::TempDir,
+    /// The host name ssh reads for the saved host.
+    hostname: Mutex<&'static str>,
     /// A connect starts its helper only while this is free (a helper start that outlasts a stop).
     helper_gate: Mutex<()>,
 }
@@ -163,7 +165,7 @@ impl MasterHandle for FakeMaster {
     fn names(&self) -> Result<GHost, SshNamesError> {
         Ok(GHost {
             user: "dev".into(),
-            hostname: "box.example".into(),
+            hostname: (*self.rig.hostname.lock().unwrap()).into(),
             host_key_alias: None,
             port: 22,
         })
@@ -451,6 +453,7 @@ impl World {
             handles: Mutex::default(),
             lock_of: Mutex::new(Some(A)),
             install: tempfile::tempdir().unwrap(),
+            hostname: Mutex::new("box.example"),
             helper_gate: Mutex::new(()),
         });
         let store = Arc::new(MemoryStore::new(StoreKind::SecretService));
@@ -815,6 +818,24 @@ fn a_connect_right_after_disconnect_waits_for_this_windows_end_then_connects() {
     assert_eq!(pids(&w.masters(A)), vec![102], "one new connect");
     assert_eq!(w.rig.next_pid.load(Ordering::SeqCst), 103);
     assert!(!w.lock_free(A), "the new connection holds the lock");
+}
+
+/// A connect that still waits has contacted nobody: its row names the entry it will use, also
+/// after an edit, not the server of the connection that ended.
+#[test]
+fn a_connect_that_waits_is_named_by_the_entry_it_will_use() {
+    let mut w = World::one(AuthKind::Default);
+    up_with_a_held_restart(&mut w, Duration::from_secs(30));
+    disconnect(&mut w.app, A);
+    registry::connect(&mut w.app, A, Started::User);
+    assert_eq!(w.state(A), Some(ConnState::Busy(Busy::Connecting)));
+    let mut entry = entry_of(7, AuthKind::Default);
+    entry.host = "moved.example".into();
+    w.app.ssh.registry.set_entries(vec![entry]);
+    assert_eq!(registry::list(&w.app)[0].shown().host, "moved.example");
+    registry::stop(&mut w.app, A);
+    w.rig.release_restart.store(true, Ordering::SeqCst);
+    w.until("the end let the lock go", |w| w.lock_free(A));
 }
 
 /// Stop drops a connect that waits for this window's own end: Idle at once, nothing starts
@@ -1292,6 +1313,94 @@ fn a_retry_after_a_login_stop_connects_again_into_the_same_place() {
     assert!(w.lock_free(A));
 }
 
+/// D-FIX5-12: only a missing stored secret is told as one. The first prompt refused gives the
+/// reason, and a refusal of an earlier restart that came up all the same does not count.
+#[test]
+fn only_a_missing_secret_is_reported_as_missing() {
+    use PromptClass::{JumpHost, Other, Password};
+    let cases = [
+        (vec![Password], false, "no saved password"),
+        (vec![Password, Other], false, "no saved password"),
+        (vec![JumpHost, Password], false, "no saved password"),
+        (vec![Other, Password], false, "server asked for input"),
+        (vec![JumpHost], false, "server asked for input"),
+        (vec![Other], true, "server asked for input"),
+    ];
+    for (prompts, refused_before, says) in cases {
+        let mut w = World::one(AuthKind::Password);
+        w.up(A);
+        if refused_before {
+            w.rig.prompts.lock().unwrap().push_back(Password);
+            restart(&w.rig, &Stop::default()).expect("up without the password");
+            w.rig.starts.store(0, Ordering::SeqCst);
+        }
+        w.rig.prompts.lock().unwrap().extend(prompts.clone());
+        let ssh = FailReason::Login(LoginStop::AuthFailed);
+        w.rig.outcomes.lock().unwrap().push_back(Err(ssh));
+        drop_and_agree(&mut w);
+        until_stopped(&mut w);
+        let Some(ConnState::Failed { fail, .. }) = w.state(A) else {
+            panic!("{prompts:?}: {:?}", w.state(A));
+        };
+        let text = crate::commands::ssh_form::fail_text(crate::i18n::Lang::En, &fail);
+        assert_eq!(text, says, "{prompts:?} {refused_before}");
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
+/// Each stop of the same restarter shows its own reason and its own host key command, nothing of
+/// the stop before it.
+#[test]
+fn a_stop_shows_nothing_of_the_stop_before_it() {
+    use PromptClass::{Other, Password};
+    let auth = LoginStop::AuthFailed;
+    let changed = LoginStop::HostKeyChanged;
+    let old = (Some(Password), auth, "old.example");
+    let cases = [
+        (old.clone(), (None, changed, "new.example")),
+        (
+            (None, changed, "old.example"),
+            (None, changed, "new.example"),
+        ),
+        (old, (Some(Other), auth, "new.example")),
+        (
+            (None, changed, "old.example"),
+            (Some(Password), auth, "new.example"),
+        ),
+    ];
+    for (before, now) in cases {
+        let mut w = World::one(AuthKind::Password);
+        w.up(A);
+        let plan = |w: &World, (prompt, stop, host): (Option<PromptClass>, _, _)| {
+            w.rig.prompts.lock().unwrap().extend(prompt);
+            let end = Err(FailReason::Login(stop));
+            w.rig.outcomes.lock().unwrap().push_back(end);
+            *w.rig.hostname.lock().unwrap() = host;
+        };
+        plan(&w, before.clone());
+        restart(&w.rig, &Stop::default()).expect_err("the stop before");
+        w.rig.starts.store(0, Ordering::SeqCst);
+        plan(&w, now.clone());
+        drop_and_agree(&mut w);
+        until_stopped(&mut w);
+        let want = match now {
+            (None, ..) => Fail::HostKeyChanged {
+                hint: "ssh-keygen -R new.example".into(),
+            },
+            (Some(Password), ..) => Fail::NoSecret(SecretKind::Password),
+            _ => Fail::NeedsInput { jump: false },
+        };
+        let shown = match w.state(A) {
+            Some(ConnState::Failed { fail, .. }) => fail,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(shown, want, "{before:?} then {now:?}");
+        disconnect(&mut w.app, A);
+        crate::remote::wait_closed(&mut w.app);
+    }
+}
+
 // ---- the link state pass ----
 
 #[test]
@@ -1368,14 +1477,15 @@ fn link_states_map_to_connection_states() {
         (None, failed(Fail::Offline), false),
     ];
     for (link, want, stops) in cases {
-        assert_eq!(state_of(&e, p, link.clone()), (want, stops), "{link:?}");
+        let got = state_of(&e, p, link.clone(), None);
+        assert_eq!(got, (want, stops), "{link:?}");
     }
     let ssh = FailReason::Connect(ConnectError::Ssh {
         code: Some(255),
         tail: "Connection refused".into(),
     });
     assert_eq!(
-        state_of(&e, p, Some(LinkState::Failed(ssh))),
+        state_of(&e, p, Some(LinkState::Failed(ssh)), None),
         (
             ConnState::Failed {
                 fail: Fail::Offline,

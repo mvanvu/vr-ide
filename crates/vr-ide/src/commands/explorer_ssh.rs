@@ -96,7 +96,9 @@ pub fn plan(state: &ConnState) -> Plan {
                 p(Some(Retry), Retry, Retry, true)
             }
             Fail::Rejected(_) => p(Some(Edit), Edit, Retry, true),
-            Fail::HostKeyUnknown | Fail::Edited => p(Some(Connect), Connect, Connect, true),
+            Fail::HostKeyUnknown | Fail::Edited | Fail::NoSecret(_) => {
+                p(Some(Connect), Connect, Connect, true)
+            }
             Fail::HostKeyChanged { .. }
             | Fail::HostKeyDnsMismatch
             | Fail::SshTooOld { .. }
@@ -215,10 +217,7 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 vec![with(lang, w, &[Retry]), only(w)]
             }
             Fail::SecretMismatch(kind) => {
-                let secret = match kind {
-                    SecretKind::Password => i18n::t(lang, "ssh_conn.row_secret_password"),
-                    SecretKind::Passphrase => i18n::t(lang, "ssh_conn.row_secret_passphrase"),
-                };
+                let secret = row_secret(lang, *kind);
                 let long = i18n::tf(lang, "ssh_conn.row_mismatch", &[("secret", &secret)]);
                 let short = i18n::t(lang, "ssh_conn.row_mismatch_short");
                 vec![
@@ -261,6 +260,16 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                     only(short),
                 ]
             }
+            Fail::NoSecret(kind) => {
+                let secret = row_secret(lang, *kind);
+                let long = i18n::tf(lang, "ssh_conn.row_no_secret", &[("secret", &secret)]);
+                let short = i18n::tf(lang, "ssh_conn.row_no_secret_short", &[("secret", &secret)]);
+                vec![
+                    with(lang, &long, &[Connect]),
+                    with(lang, &short, &[Connect]),
+                    only(&short),
+                ]
+            }
             Fail::Unreachable => vec![
                 with(lang, i18n::t(lang, "ssh_conn.row_unreachable"), &[Retry]),
                 only(i18n::t(lang, "ssh_conn.row_unreachable_short")),
@@ -292,6 +301,13 @@ pub fn status_forms(lang: Lang, state: &ConnState) -> Vec<Vec<Piece>> {
                 i18n::t(lang, "ssh_conn.row_helper_failed"),
             ),
         },
+    }
+}
+
+fn row_secret(lang: Lang, kind: SecretKind) -> &'static str {
+    match kind {
+        SecretKind::Password => i18n::t(lang, "ssh_conn.row_secret_password"),
+        SecretKind::Passphrase => i18n::t(lang, "ssh_conn.row_secret_passphrase"),
     }
 }
 

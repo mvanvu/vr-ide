@@ -346,7 +346,7 @@ pub fn ssh_entries(app: &App) -> Vec<SshEntry> {
         .map(|c| {
             let port = (app.ssh.registry.list().iter())
                 .find(|v| v.entry.id == c.id)
-                .map_or(DEFAULT_PORT, |v| v.entry.port);
+                .map_or(DEFAULT_PORT, |v| v.shown().port);
             let detail = host_text(c.user.as_deref(), &c.host, port);
             SshEntry {
                 id: c.id,
