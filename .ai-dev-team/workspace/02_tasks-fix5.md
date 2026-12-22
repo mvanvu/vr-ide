@@ -154,3 +154,5 @@
 - 05:02 DONE gate CI1 QP1: ✓ (sentinel overwritten by the old code, untouched by the new one; ssh_e2e 16/16, clippy and fmt green) → committed 477e749e → re-check on the diff by its qc
 - 05:02 verdict gate CI1 QP1: ✓ QC_PASS (1/1 read, 0 findings) → done; master ff to 477e749e, team files committed, push (D-FIX5-2), CI again
 - eta: ~05:35
+- 05:21 CI run 51181481521 on 74fea46e green: lint, test (4123 passed, 0 failed, the sshd and bash tests included), remote-guard. BASE-42 of SAVE closed. The six fix5 worktrees and team/fix5-* branches removed (disk 100G free). Kept: docker image vr-ide-ci-test (583 MB) and its scripts in qa-artifacts/FIX5-ci1, to run the sshd tests before a push.
+- 05:21 run finished: every row done; presence: away stays until /iam-back

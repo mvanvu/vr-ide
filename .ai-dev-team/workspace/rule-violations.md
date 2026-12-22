@@ -72,4 +72,5 @@
 | FIX5-SAVE | BASE-32 | reviewer (re-check round 1) | 2 |
 | FIX5-SAVE | BASE-47 | reviewer (re-check round 1) | 2 |
 | FIX5-SC | BASE-32 | qc (prepare run) | ROW |
-| FIX5-SAVE | BASE-42 | developer (self) | CI run |
+| FIX5-SAVE | BASE-42 | developer (self) | closed by CI run 51181481521 (green) |
+| FIX5-CI1 | COST-8, USER-31 | qc (self) | two scratch files outside the repository, removed |
