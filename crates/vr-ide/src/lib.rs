@@ -90,6 +90,7 @@ mod language_snapshot_tests;
 #[cfg(test)]
 mod links_tests;
 #[cfg(test)]
+mod media_tests;
 #[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]
