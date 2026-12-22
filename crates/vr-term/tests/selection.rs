@@ -305,6 +305,20 @@ fn a_release_copies_the_text_shown_last_not_what_the_program_wrote_since() {
 }
 
 #[test]
+fn a_release_after_a_resize_copies_the_text_shown_last() {
+    for (cols, rows) in [(10, 5), (40, 4)] {
+        let script = "printf 'alpha beta'; sleep 20";
+        let (term, wake) = spawn_opts(opts(script, 40, 5));
+        wait_for(&term, &wake, T, |g| has_text(g, "alpha beta"));
+        term.select_start(SelectionKind::Simple, 0, 0);
+        term.select_to(0, 9);
+        assert_eq!(highlighted(&term.snapshot()).as_deref(), Some("alpha beta"));
+        term.resize(cols, rows).unwrap();
+        assert_eq!(term.select_end(0, 9).as_deref(), Some("alpha beta"));
+    }
+}
+
+#[test]
 fn a_held_selection_the_program_drops_after_a_new_height_stays_lost() {
     let (term, wake) = spawn_opts(opts(LIVE, 40, 5));
     wait_for(&term, &wake, T, |g| has_text(g, "spinner 0"));

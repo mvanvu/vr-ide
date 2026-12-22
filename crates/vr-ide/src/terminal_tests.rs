@@ -3237,8 +3237,9 @@ impl Clipboard for BrokenClipboard {
         Err(crate::clipboard::UNAVAILABLE.into())
     }
 
-    fn set_primary(&mut self, text: &str) -> Result<(), String> {
-        self.set(text)
+    fn set_primary(&mut self, _: &str) -> Result<(), String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::clipboard::PRIMARY_UNAVAILABLE.into())
     }
 
     fn get(&mut self) -> Option<String> {
@@ -3257,10 +3258,16 @@ fn every_copy_that_fails_says_so_once() {
     let fifo = bottom_fifo_app(&mut app, d.path());
     let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     app.clipboard = Box::new(BrokenClipboard(tries.clone()));
+    // The errors are the English texts, so only another language shows the mapping.
+    app.settings.language = crate::i18n::Lang::Vi;
     let tried = |n| tries.load(std::sync::atomic::Ordering::SeqCst) == n;
     let failed = app.tf(
         "terminal.copy_failed",
         &[("error", &app.t("app.clipboard_unavailable"))],
+    );
+    let no_primary = app.tf(
+        "terminal.copy_failed",
+        &[("error", &app.t("app.primary_unavailable"))],
     );
     let said = |app: &App| {
         app.notices
@@ -3282,14 +3289,14 @@ fn every_copy_that_fails_says_so_once() {
     app.notices.clear();
 
     let mut n = 2;
-    for target in ["c", "p"] {
+    for (target, notice) in [("c", &failed), ("p", &no_primary)] {
         for _ in 0..2 {
             n += 1;
             emit_blind(&fifo, format!("\x1b]52;{target};aGVsbG8=\x07").as_bytes());
             wake_until(&mut app, "the program's copy", |_| tried(n));
         }
         // Again and again: said once.
-        assert_eq!(said(&app), [failed.as_str()], "{target}");
+        assert_eq!(said(&app), [notice.as_str()], "{target}");
         app.notices.clear();
     }
     term::shutdown(&mut app);

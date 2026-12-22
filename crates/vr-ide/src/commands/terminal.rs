@@ -447,8 +447,9 @@ impl TermTab {
     /// Moves the selection's end to cell (`row`, `col`) of the view ([`Terminal::select_to`]).
     pub fn select_to(&mut self, row: usize, col: usize) {
         if let Some(t) = &self.term {
+            // No snapshot here: the frame takes one, and a second one can wait tens of
+            // milliseconds while the reader reads off a long selection.
             t.select_to(row, col);
-            self.refresh();
         }
     }
 
