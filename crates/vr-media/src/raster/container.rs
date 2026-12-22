@@ -6,6 +6,12 @@ use crate::MediaError;
 
 pub(super) const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+/// JPEG markers: start of a scan, end of the picture.
+const SCAN: u8 = 0xda;
+const END: u8 = 0xd9;
+/// As many as the decoder allows a progressive JPEG; other files need one for each component.
+const MAX_SCANS: usize = 100;
+
 /// The PNG with only the chunks that make its first picture, and its orientation. The others
 /// include a packed colour profile, which the decoder unpacks in full before anyone asks for it.
 pub(super) fn png_picture(bytes: &[u8]) -> Vec<u8> {
@@ -28,9 +34,7 @@ pub(super) fn png_picture(bytes: &[u8]) -> Vec<u8> {
 /// The JPEG with only the segments that make its picture, and its orientation. The decoder goes
 /// through all parts of an extended XMP packet again after every further segment, so its time
 /// grows with the square of their number.
-pub(super) fn jpeg_picture(bytes: &[u8]) -> Vec<u8> {
-    const SCAN: u8 = 0xda;
-    const END: u8 = 0xd9;
+pub(super) fn jpeg_picture(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&bytes[..bytes.len().min(2)]);
     let mut at = 2;
@@ -51,8 +55,15 @@ pub(super) fn jpeg_picture(bytes: &[u8]) -> Vec<u8> {
             break;
         };
         if marker == SCAN {
-            out.push(0xff);
-            out.extend_from_slice(&bytes[at..]);
+            let start = out.len();
+            append_scans(&bytes[at - 1..], &mut out);
+            // The decoder goes over the whole picture again for every scan, however short, and
+            // has a limit only in progressive files. Every pair counts, also one inside a table:
+            // no scan the decoder may find is missed.
+            let pairs = out[start..].windows(2);
+            if pairs.filter(|pair| *pair == [0xff, SCAN]).count() > MAX_SCANS {
+                return Err(MediaError::TooLarge);
+            }
             break;
         }
         if marker == END {
@@ -75,7 +86,38 @@ pub(super) fn jpeg_picture(bytes: &[u8]) -> Vec<u8> {
         }
         at += 1 + segment.len();
     }
-    out
+    Ok(out)
+}
+
+/// Appends the scans and the tables between them, up to the end marker. Comments and application
+/// data are left out here as well.
+fn append_scans(mut rest: &[u8], out: &mut Vec<u8>) {
+    while !rest.is_empty() {
+        let coded = rest.iter().position(|&b| b == 0xff);
+        let (coded, marked) = rest.split_at(coded.unwrap_or(rest.len()));
+        out.extend_from_slice(coded);
+        let fill = marked.iter().take_while(|&&b| b == 0xff).count();
+        let Some((&marker, body)) = marked[fill..].split_first() else {
+            break;
+        };
+        let unneeded = matches!(marker, 0xe0..=0xef | 0xfe);
+        // The others stand alone, and a zero makes the 0xff before it a byte of the coded data.
+        let length = if unneeded || matches!(marker, 0xc4 | SCAN | 0xdb | 0xdd) {
+            let length = body.first_chunk().map_or(0, |&n| u16::from_be_bytes(n));
+            usize::from(length).min(body.len())
+        } else {
+            0
+        };
+        let (segment, after) = body.split_at(length);
+        if !unneeded {
+            out.extend([0xff, marker]);
+            out.extend_from_slice(segment);
+        }
+        if marker == END {
+            break;
+        }
+        rest = after;
+    }
 }
 
 /// The file from the entry on that `IcoDecoder` shows. The choice must be exactly its own: the

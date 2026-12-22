@@ -92,6 +92,8 @@ struct Videos {
     store: Arc<Store>,
     /// Upgraded by a worker while it may have a program running: [`Media::children`].
     children: Weak<()>,
+    /// Turns of their own: covers of slow videos keep no picture waiting.
+    covers: Arc<Gate>,
 }
 
 /// The media tabs of the window and their workers.
@@ -143,6 +145,7 @@ impl Default for Media {
                 cover: Arc::new(|path, cancel| vr_media::video_cover(path, COVER_BOX, cancel)),
                 store: Arc::new(Store::at(Vec::new())),
                 children: Arc::downgrade(&children),
+                covers: Arc::default(),
             },
             children,
             end_wait: END_WAIT,
@@ -162,7 +165,8 @@ impl Default for Media {
     }
 }
 
-/// Lets [`MAX_DECODES`] workers decode at once; a slow read holds no turn.
+/// Lets [`MAX_DECODES`] workers decode at once. A read holds no turn, since one from a hung
+/// folder never ends.
 #[derive(Default)]
 struct Gate {
     busy: Mutex<usize>,
@@ -172,13 +176,21 @@ struct Gate {
 struct Turn<'a>(&'a Gate);
 
 impl Gate {
-    fn enter(&self) -> Turn<'_> {
+    /// Waits for a turn; `None` once nobody wants what it is for.
+    fn enter(&self, signals: &Signals) -> Option<Turn<'_>> {
         let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
-        while *busy >= MAX_DECODES {
-            busy = self.free.wait(busy).unwrap_or_else(|p| p.into_inner());
+        loop {
+            if signals.cancel.load(Ordering::SeqCst) || signals.hidden.load(Ordering::SeqCst) {
+                return None;
+            }
+            if *busy < MAX_DECODES {
+                *busy += 1;
+                return Some(Turn(self));
+            }
+            // The signals wake nobody, so the wait looks at them now and then.
+            let wait = self.free.wait_timeout(busy, Duration::from_millis(20));
+            busy = wait.unwrap_or_else(|p| p.into_inner()).0;
         }
-        *busy += 1;
-        Turn(self)
     }
 }
 
@@ -198,6 +210,9 @@ pub struct Pixels {
     delay: Duration,
 }
 
+type Checker = ((u8, u8, u8), (u8, u8, u8));
+type Placement = (Pixels, (i32, i32), (u32, u32));
+
 /// Where the last frame put its picture: `offset` and `size` in device pixels of the window.
 #[derive(Clone)]
 pub struct Placed {
@@ -206,7 +221,7 @@ pub struct Placed {
     pub offset: (i32, i32),
     pub size: (u32, u32),
     /// The two colours behind transparent pixels.
-    pub checker: Option<((u8, u8, u8), (u8, u8, u8))>,
+    pub checker: Option<Checker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -296,13 +311,24 @@ struct Job {
     before: (u32, u32),
     /// What it reads changed meanwhile: its answer is dropped and the file read again.
     stale: bool,
-    cancel: Arc<AtomicBool>,
+    /// The file was deleted meanwhile: a picture of it is never shown, even if it is back.
+    gone: bool,
+    signals: Arc<Signals>,
+}
+
+/// What the event loop tells a worker.
+#[derive(Default)]
+struct Signals {
+    /// Nobody waits for the answer.
+    cancel: AtomicBool,
+    /// Its tab is not shown: it starts no decode and no cover, but one that runs may finish.
+    hidden: AtomicBool,
 }
 
 /// A closed tab's worker has nobody to answer.
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.signals.cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -324,6 +350,8 @@ pub(crate) struct Tab {
     /// `load` waits until then. Never set by the state of the link: a read can fail before the
     /// place reports the drop, or after it is back.
     retry_at: Option<Instant>,
+    /// The last read of a picture was overtaken by a change of the file.
+    overtaken: bool,
     job: Option<Job>,
     launch: Option<Launch>,
     /// A video's length, when known.
@@ -355,6 +383,7 @@ impl Tab {
             kind,
             load: true,
             retry_at: None,
+            overtaken: false,
             job: None,
             launch: None,
             length: None,
@@ -402,13 +431,17 @@ impl Tab {
         self.launch.is_some()
     }
 
-    /// Reads the file again at the next frame that shows the tab.
+    /// Reads the file again at the next frame that shows the tab. A second read in a row is not
+    /// stopped, or a file that keeps changing would never be shown.
     fn read_again(&mut self) {
         self.load = true;
         self.retry_at = None;
         if let Some(job) = &mut self.job {
             job.stale = true;
-            job.cancel.store(true, Ordering::SeqCst);
+            if self.overtaken && !job.gone {
+                return;
+            }
+            job.signals.cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -587,7 +620,7 @@ pub(crate) fn shutdown(app: &mut App) {
     for tab in app.media.tabs.values_mut() {
         tab.launch = None;
         if let Some(job) = &tab.job {
-            job.cancel.store(true, Ordering::SeqCst);
+            job.signals.cancel.store(true, Ordering::SeqCst);
         }
     }
     // A reload in a terminal keeps this process: a program not reaped now would stay in it.
@@ -708,7 +741,10 @@ pub(crate) fn checked(app: &mut App, i: usize, gone: bool, quiet: bool) {
     app.dirty = true;
     if gone {
         // A read begun before the deletion must not clear the mark: its answer is dropped.
-        if let Some(tab) = tab_mut(app, i).filter(|t| t.job.is_some()) {
+        if let Some(tab) = tab_mut(app, i)
+            && let Some(job) = &mut tab.job
+        {
+            job.gone = true;
             tab.read_again();
         }
         if before != state && !quiet {
@@ -720,7 +756,10 @@ pub(crate) fn checked(app: &mut App, i: usize, gone: bool, quiet: bool) {
         return;
     }
     if let Some(tab) = tab_mut(app, i) {
+        // The pause of a file that keeps changing outlasts its next change.
+        let pause = tab.retry_at.filter(|_| tab.overtaken);
         tab.read_again();
+        tab.retry_at = pause;
         // A video still being written changes all the time: one cover once that stops, not one
         // per change.
         if tab.kind == Kind::Video && !matches!(tab.body, Body::Failed(_)) {
@@ -890,10 +929,10 @@ fn run(
     gate: &Gate,
     decode: &Decode,
     videos: &Videos,
-    cancel: &AtomicBool,
+    signals: &Signals,
 ) -> Out {
     let (bytes, read): (Arc<[u8]>, _) = match work {
-        Work::Video(from) => return run_video(from, videos, cancel),
+        Work::Video(from) => return run_video(from, videos, signals),
         Work::Render(bytes) => (bytes, None),
         Work::Read {
             fs,
@@ -907,7 +946,10 @@ fn run(
             Err(e) => return read_failure(e),
         },
     };
-    let turn = gate.enter();
+    let Some(turn) = gate.enter(signals) else {
+        return Out::Cancelled;
+    };
+    let cancel = &signals.cancel;
     // Before the look at `cancel`, so `shutdown` waits for a program started right after it.
     let _child = (kind == Kind::Svg).then(|| videos.children.upgrade());
     if cancel.load(Ordering::SeqCst) {
@@ -936,7 +978,8 @@ fn run(
 
 /// Looks at a video and makes its cover. A cover that cannot be made is no failure: the player
 /// may still open the file.
-fn run_video(from: Source, videos: &Videos, cancel: &AtomicBool) -> Out {
+fn run_video(from: Source, videos: &Videos, signals: &Signals) -> Out {
+    let cancel = &signals.cancel;
     let (file, seen, size) = match from {
         Source::Local(file) => {
             let opened = vr_core::open_regular(file.as_path());
@@ -973,6 +1016,9 @@ fn run_video(from: Source, videos: &Videos, cancel: &AtomicBool) -> Out {
                 Err(_) => return Out::Failed(Failure::Unsupported),
             }
         }
+    };
+    let Some(_turn) = videos.covers.enter(signals) else {
+        return Out::Cancelled;
     };
     let _child = videos.children.upgrade();
     if cancel.load(Ordering::SeqCst) {
@@ -1012,7 +1058,7 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
     let max = tab.svg_box();
     if let Some(job) = &tab.job {
         if job.render.is_some_and(|asked| asked != max) {
-            job.cancel.store(true, Ordering::SeqCst);
+            job.signals.cancel.store(true, Ordering::SeqCst);
         }
         return;
     }
@@ -1065,7 +1111,7 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
     };
     app.media.next_job += 1;
     let id = app.media.next_job;
-    let cancel = Arc::new(AtomicBool::new(false));
+    let signals = Arc::<Signals>::default();
     let kind = tab.kind;
     let before = std::mem::replace(&mut tab.rendered, max);
     tab.job = Some(Job {
@@ -1073,7 +1119,8 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
         render: matches!(work, Work::Render(_)).then_some(max),
         before,
         stale: false,
-        cancel: cancel.clone(),
+        gone: false,
+        signals: signals.clone(),
     });
     let (tx, gate, decode, videos) = (
         app.media.tx.clone(),
@@ -1085,7 +1132,7 @@ pub(crate) fn ensure(app: &mut App, i: usize, area: (u32, u32)) {
         .name("vr-media".into())
         .spawn(move || {
             let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                run(work, kind, max, &gate, &*decode, &videos, &cancel)
+                run(work, kind, max, &gate, &*decode, &videos, &signals)
             }))
             .unwrap_or(Out::Failed(Failure::Broken));
             let _ = tx.send(Answer {
@@ -1122,7 +1169,18 @@ fn apply(app: &mut App, a: Answer) {
     let reads = job.render.is_none();
     if reads && (job.stale || !same_path) {
         tab.load = true;
-        return;
+        let overtaken = job.stale && tab.kind != Kind::Video;
+        let again = overtaken && std::mem::replace(&mut tab.overtaken, true);
+        if !again || !same_path || job.gone || matches!(a.out, Out::Cancelled) {
+            return;
+        }
+        // The second in a row: the file keeps changing, so this one is shown and the next waits.
+        tab.retry_at = Some(now + RETRY);
+        if !matches!(a.out, Out::Read { .. }) {
+            return;
+        }
+    } else if reads {
+        tab.overtaken = false;
     }
     let mut state = reads.then_some(DiskState::InSync);
     match a.out {
@@ -1248,6 +1306,13 @@ fn give_back(app: &mut App) {
 
 /// Takes the workers' answers and moves a shown animation on (event loop, `App::tick`).
 pub(crate) fn tick(app: &mut App, now: Instant) {
+    let shown = active(app).map(|i| app.docs[i].id());
+    for (id, tab) in &app.media.tabs {
+        if let Some(job) = &tab.job {
+            let hidden = Some(*id) != shown;
+            job.signals.hidden.store(hidden, Ordering::SeqCst);
+        }
+    }
     while let Ok(a) = app.media.rx.try_recv() {
         apply(app, a);
     }
@@ -1449,7 +1514,7 @@ pub(crate) fn cell_px(app: &App) -> (u32, u32) {
 }
 
 /// The picture of media tab `i` and where it goes in its area: offset and size in device pixels.
-pub(crate) fn placement(app: &App, i: usize) -> Option<(Pixels, (i32, i32), (u32, u32))> {
+pub(crate) fn placement(app: &App, i: usize) -> Option<Placement> {
     let tab = tab(app, i)?;
     let shown = tab.picture()?;
     let (offset, size) = geometry(shown.own, tab.area, tab.zoom, tab.pan);
@@ -1701,7 +1766,7 @@ pub(crate) mod testing {
     /// Whether the worker of tab `i` was told to stop; `None` without a worker.
     pub(crate) fn cancelled(app: &App, i: usize) -> Option<bool> {
         let job = tab(app, i)?.job.as_ref()?;
-        Some(job.cancel.load(Ordering::SeqCst))
+        Some(job.signals.cancel.load(Ordering::SeqCst))
     }
 
     pub(crate) fn frame(app: &App, i: usize) -> usize {
@@ -1799,6 +1864,214 @@ pub(crate) mod testing {
         assert_eq!(message(&app, 0), app.t("media.gone"));
     }
 
+    /// Pictures and covers without waiting; the count is of those begun.
+    fn count_work(app: &mut App) -> Arc<Mutex<usize>> {
+        let begun = Arc::<Mutex<usize>>::default();
+        let (pictures, covers) = (begun.clone(), begun.clone());
+        decode_with(app, move |ask| {
+            *pictures.lock().unwrap() += 1;
+            Ok(image((8, 8), (ask.max.0.min(64), ask.max.1.min(64)), 1))
+        });
+        cover_with(app, move |_, _| {
+            *covers.lock().unwrap() += 1;
+            Ok(Cover {
+                frame: image((4, 4), (4, 4), 1).frames.pop(),
+                width: 4,
+                height: 4,
+                duration: None,
+            })
+        });
+        begun
+    }
+
+    /// Both gates with no turn left while `then` runs.
+    fn without_turns(app: &mut App, then: impl FnOnce(&mut App)) {
+        let gates = [app.media.gate.clone(), app.media.videos.covers.clone()];
+        let wanted = Signals::default();
+        let turns: Vec<_> = (gates.iter())
+            .flat_map(|g| [g.enter(&wanted), g.enter(&wanted)])
+            .collect();
+        assert!(turns.iter().all(Option::is_some));
+        then(app);
+        for gate in &gates {
+            assert_eq!(*gate.busy.lock().unwrap(), MAX_DECODES);
+        }
+        drop(turns);
+        for gate in &gates {
+            assert_eq!(*gate.busy.lock().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_turn_is_given_only_for_a_tab_that_is_open_and_shown() {
+        let gate = Gate::default();
+        let wanted = Signals::default();
+        for (cancel, hidden) in [(true, false), (false, true)] {
+            let unwanted = Signals {
+                cancel: cancel.into(),
+                hidden: hidden.into(),
+            };
+            assert!(gate.enter(&unwanted).is_none(), "{cancel} {hidden}");
+        }
+        let turns = [gate.enter(&wanted), gate.enter(&wanted)];
+        assert_eq!(*gate.busy.lock().unwrap(), MAX_DECODES);
+        drop(turns);
+        assert_eq!(*gate.busy.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_tab_hidden_before_its_turn_starts_nothing_and_loads_when_shown_again() {
+        for name in ["a.png", "a.svg", "a.mp4"] {
+            let (_dir, mut app) = app_with(&[name, "b.txt"]);
+            let begun = count_work(&mut app);
+            without_turns(&mut app, |app| {
+                app.set_active(0);
+                ensure(app, 0, (80, 40));
+                app.set_active(1);
+                // Ends only when the worker gives up its place without a turn.
+                settle(app, 0);
+            });
+            assert_eq!(*begun.lock().unwrap(), 0, "{name}");
+            app.set_active(0);
+            ensure(&mut app, 0, (80, 40));
+            settle(&mut app, 0);
+            assert_eq!(*begun.lock().unwrap(), 1, "{name}");
+            assert!(has_picture(&app, 0), "{name}: {}", message(&app, 0));
+        }
+    }
+
+    #[test]
+    fn a_hidden_svg_is_drawn_for_its_new_zoom_only_when_shown_again() {
+        let (_dir, mut app) = app_with(&["a.svg", "b.txt"]);
+        let begun = count_work(&mut app);
+        app.set_active(0);
+        ensure(&mut app, 0, (80, 40));
+        settle(&mut app, 0);
+        tab_mut(&mut app, 0).unwrap().set_zoom(Zoom::At(4.0));
+        without_turns(&mut app, |app| {
+            ensure(app, 0, (80, 40));
+            assert!(working(app, 0));
+            app.set_active(1);
+            settle(app, 0);
+        });
+        assert_eq!(*begun.lock().unwrap(), 1);
+        assert!(has_picture(&app, 0), "the last drawing stays");
+        app.set_active(0);
+        ensure(&mut app, 0, (80, 40));
+        settle(&mut app, 0);
+        assert_eq!(*begun.lock().unwrap(), 2);
+        assert_eq!(placement(&app, 0).unwrap().0.width, 32);
+    }
+
+    #[test]
+    fn a_waiting_worker_of_a_closed_tab_ends_without_a_turn() {
+        for name in ["a.png", "a.svg", "a.mp4"] {
+            let (_dir, mut app) = app_with(&["b.txt", name]);
+            let begun = count_work(&mut app);
+            without_turns(&mut app, |app| {
+                ensure(app, 1, (80, 40));
+                let job = tab(app, 1).unwrap().job.as_ref().unwrap();
+                // The worker's own share goes with the last of what it holds.
+                let worker = Arc::downgrade(&job.signals);
+                app.close_doc(1);
+                let end = Instant::now() + Duration::from_secs(20);
+                while worker.strong_count() > 0 {
+                    assert!(Instant::now() < end, "{name}: the worker still waits");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            assert_eq!(*begun.lock().unwrap(), 0, "{name}");
+        }
+    }
+
+    /// Pictures as wide as their file has bytes. Each decode says that it began, waits for one
+    /// `go` and gives up when it was cancelled by then.
+    fn held_decodes(app: &mut App) -> (Receiver<()>, Sender<()>) {
+        let (tell, began) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (tell, wait) = (Mutex::new(tell), Mutex::new(wait));
+        decode_with(app, move |ask| {
+            let _ = tell.lock().unwrap().send(());
+            let _ = wait.lock().unwrap().recv();
+            if ask.cancel.load(Ordering::SeqCst) {
+                return Err(MediaError::Cancelled);
+            }
+            Ok(image((ask.bytes.len() as u32, 4), (4, 4), 1))
+        });
+        (began, go)
+    }
+
+    /// One read of tab 0 that `meanwhile` happens to while it decodes.
+    fn load_while(
+        app: &mut App,
+        (began, go): &(Receiver<()>, Sender<()>),
+        meanwhile: impl FnOnce(&mut App),
+    ) {
+        ensure(app, 0, (80, 40));
+        began.recv_timeout(Duration::from_secs(20)).unwrap();
+        meanwhile(app);
+        go.send(()).unwrap();
+        settle(app, 0);
+    }
+
+    fn rewrite(app: &mut App, text: &str) {
+        std::fs::write(app.docs[0].path.clone().unwrap(), text).unwrap();
+        recheck(app, 0);
+    }
+
+    fn shown_width(app: &App) -> Option<u32> {
+        Some(tab(app, 0)?.picture()?.own.0)
+    }
+
+    #[test]
+    fn a_picture_that_keeps_changing_is_shown_with_pauses_and_ends_with_its_last_content() {
+        for name in ["a.png", "a.svg"] {
+            let (_dir, mut app) = app_with(&[name]);
+            let held = held_decodes(&mut app);
+            load_while(&mut app, &held, |app| rewrite(app, "22"));
+            assert_eq!(shown_width(&app), None, "{name}: overtaken once");
+            load_while(&mut app, &held, |app| rewrite(app, "333"));
+            assert_eq!(shown_width(&app), Some(2), "{name}: the newest one read");
+            // Far away, so the test does not depend on how fast it runs.
+            let later = Instant::now() + Duration::from_secs(3600);
+            let pause = tab_mut(&mut app, 0).unwrap().retry_at.replace(later);
+            assert!(pause.is_some(), "{name}: the next read does not wait");
+            for text in ["4444", "55555"] {
+                rewrite(&mut app, text);
+                ensure(&mut app, 0, (80, 40));
+                assert_eq!(started(&app), 2, "{name}: a read in the pause");
+            }
+            app.dirty = false;
+            tick(&mut app, later);
+            assert!(app.dirty, "{name}: a frame is drawn for the next read");
+            load_while(&mut app, &held, |_| {});
+            assert_eq!(shown_width(&app), Some(5), "{name}");
+            ensure(&mut app, 0, (80, 40));
+            assert_eq!((started(&app), working(&app, 0)), (3, false), "{name}");
+            // A single change after that is read at once again.
+            rewrite(&mut app, "666666");
+            load_while(&mut app, &held, |_| {});
+            assert_eq!(shown_width(&app), Some(6), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_picture_deleted_while_it_is_read_is_not_shown_although_the_file_is_back() {
+        let (_dir, mut app) = app_with(&["a.png"]);
+        let held = held_decodes(&mut app);
+        load_while(&mut app, &held, |app| rewrite(app, "22"));
+        load_while(&mut app, &held, |app| {
+            std::fs::remove_file(app.docs[0].path.clone().unwrap()).unwrap();
+            recheck(app, 0);
+            assert_eq!(app.docs[0].disk_state, DiskState::DeletedOnDisk);
+            rewrite(app, "4444");
+        });
+        assert_eq!(shown_width(&app), None);
+        load_while(&mut app, &held, |_| {});
+        assert_eq!(shown_width(&app), Some(4));
+        assert_eq!(app.docs[0].disk_state, DiskState::InSync);
+    }
+
     #[test]
     fn hidden_tabs_give_their_pixels_back_and_a_closed_tab_leaves_nothing() {
         let (_dir, mut app) = app_with(&["a.png", "b.gif"]);
@@ -1831,7 +2104,8 @@ pub(crate) mod testing {
             render: None,
             before: (0, 0),
             stale: false,
-            cancel: Arc::default(),
+            gone: false,
+            signals: Arc::default(),
         });
         let job = u64::MAX;
         app.media

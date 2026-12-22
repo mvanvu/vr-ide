@@ -55,7 +55,7 @@ fn decode(bytes: &[u8]) -> Result<Image, MediaError> {
     match format {
         ImageFormat::Png => png("PNG", bytes),
         ImageFormat::Jpeg => {
-            let input = Cursor::new(container::jpeg_picture(bytes));
+            let input = Cursor::new(container::jpeg_picture(bytes)?);
             still("JPEG", JpegDecoder::new(input))
         }
         ImageFormat::Bmp => still("BMP", BmpDecoder::new(input)),

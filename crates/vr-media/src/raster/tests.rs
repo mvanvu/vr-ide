@@ -557,7 +557,7 @@ fn jpeg_orientation_is_applied() {
         &jpeg[2..],
     ]
     .concat();
-    assert_eq!(container::jpeg_picture(&noisy), turned);
+    assert_eq!(container::jpeg_picture(&noisy).unwrap(), turned);
 
     let image = decode_image(&noisy).unwrap();
     assert_eq!((image.width, image.height), (8, 16));
@@ -715,4 +715,82 @@ fn damaged_files_of_every_format_only_answer() {
 fn a_panicking_decoder_means_a_damaged_file() {
     let result = contain(|| -> Result<Image, MediaError> { panic!("decoder bug") });
     assert!(matches!(result, Err(MediaError::Broken)));
+}
+
+/// A JPEG whose three components share one table: `0` is no difference or the end of a block,
+/// `10` and seven bits a first coefficient. `body` is everything from the first scan on.
+fn plain_jpeg(frame: u8, width: u16, body: &[u8]) -> Vec<u8> {
+    let table = |class: u8| {
+        let mut data = [0; 19];
+        data[0] = class;
+        data[1] = 1;
+        data[2] = 1;
+        data[18] = 7;
+        jpeg_segment(0xc4, &data)
+    };
+    let [high, low] = width.to_be_bytes();
+    let size = [8, 0, 8, high, low, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0];
+    [
+        &b"\xff\xd8"[..],
+        &jpeg_segment(0xdb, &[&[0][..], &[8; 64]].concat()),
+        &jpeg_segment(frame, &size),
+        &table(0x00),
+        &table(0x10),
+        body,
+    ]
+    .concat()
+}
+
+/// One scan of one component. The last byte is the end of the frequencies it holds.
+fn scan(component: u8, last: u8, coded: &[u8]) -> Vec<u8> {
+    let head = jpeg_segment(0xda, &[1, component, 0, 0, last, 0]);
+    [&head, coded].concat()
+}
+
+#[test]
+fn a_jpeg_with_very_many_scans_is_refused() {
+    let of = |scans: usize| {
+        let body = [&scan(1, 63, &[0]).repeat(scans)[..], b"\xff\xd9"].concat();
+        decode_image(&plain_jpeg(0xc0, 64, &body))
+    };
+    assert_eq!(of(100).unwrap().width, 64);
+    assert!(matches!(of(101), Err(MediaError::TooLarge)));
+}
+
+#[test]
+fn a_jpeg_with_a_scan_for_each_component_decodes_whatever_its_comments_hold() {
+    let false_scans = [0xff, 0xda].repeat(200);
+    let comment = jpeg_segment(0xfe, &false_scans);
+    let profile = jpeg_segment(0xe2, &false_scans);
+    // The first coefficient of brightness and red is 100, that of blue 0.
+    for (frame, last, bright, blue) in [
+        (0xc0, 63, [0xb2, 0x3f], 0x3f),
+        (0xc2, 0, [0xb2, 0x7f], 0x7f),
+    ] {
+        let scans = [
+            scan(1, last, &bright),
+            scan(2, last, &[blue]),
+            scan(3, last, &bright),
+        ];
+        let [first, second, third] = &scans;
+        let plain = [&scans.concat()[..], b"\xff\xd9"].concat();
+        let padded = [
+            &first[..],
+            &comment,
+            second,
+            &profile,
+            third,
+            &[0xff, 0, 0xda].repeat(200),
+            b"\xff\xd9",
+            // Such as the second picture of a phone's photo.
+            &false_scans,
+        ]
+        .concat();
+        for body in [plain, padded] {
+            let image = decode_image(&plain_jpeg(frame, 8, &body)).unwrap();
+            assert_eq!((image.width, image.height), (8, 8));
+            let shown = pixel(&image.frames[0], 3, 3);
+            assert!(close(shown, [255, 157, 228, 255]), "{frame:x}: {shown:?}");
+        }
+    }
 }
