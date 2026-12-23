@@ -360,6 +360,11 @@ struct Sample {
     cmdlines: Vec<Vec<u8>>,
     /// Of the latest command line.
     env: Env,
+    /// The latest read of `env` found the process past that command line's program: ended, or
+    /// running another one after an `exec`.
+    passed: bool,
+    /// What those reads gave: the environment of one of the two programs, unknown which.
+    crossed: Vec<Vec<u8>>,
     /// Read errors other than `EACCES` while the process was still there: never expected.
     odd: Vec<String>,
     first_scan: u64,
@@ -544,11 +549,19 @@ fn read_env(s: &mut Sample) {
     // moves forward, so a command line still equal to the latest recorded one means the
     // environment was that program's (or reads empty, opened before an exec and read after it).
     let got = read_once(Path::new(&format!("/proc/{pid}/environ")));
-    // Still the same process running the same program: otherwise the answer belongs to
-    // another, and the next scan reads again.
-    let same =
-        common::proc_of(pid) == Some(s.proc) && cmdline_of(pid).ok().as_ref() == s.cmdlines.last();
+    // Still the same process running the same program: otherwise the answer may belong to
+    // another program, and the next scan reads again.
+    let now = common::proc_of(pid);
+    let same = now == Some(s.proc) && cmdline_of(pid).ok().as_ref() == s.cmdlines.last();
+    s.passed = !same;
     if !same {
+        // Kept for the secret checks: the process may be gone before the next scan.
+        if let Ok(b) = got
+            && !b.is_empty()
+            && now.is_none_or(|p| p == s.proc)
+        {
+            s.crossed.push(b);
+        }
         return;
     }
     match got {
@@ -591,6 +604,8 @@ fn record(seen: &Mutex<Vec<Sample>>, f: Found, scan: u64, in_tree: bool) {
                 parent: f.parent,
                 cmdlines: Vec::new(),
                 env: Env::Unread,
+                passed: false,
+                crossed: Vec::new(),
                 odd: Vec::new(),
                 first_scan: scan,
                 last_scan: scan,
@@ -608,6 +623,7 @@ fn record(seen: &Mutex<Vec<Sample>>, f: Found, scan: u64, in_tree: bool) {
         sample.cmdlines.push(f.cmd);
         sample.kind = f.kind;
         sample.env = Env::Unread;
+        sample.passed = false;
     }
     read_env(sample);
 }
@@ -693,7 +709,8 @@ impl Sampler {
 /// - the askpass variables only in the environment of a master and of its askpass child (which
 ///   inherits it); never in another ssh call, the helper or anything on the server;
 /// - every master's environment read (a master is dumpable); the askpass and helper refuse it
-///   with `EACCES` (not dumpable) or were read before they hardened; no other read error;
+///   with `EACCES` (not dumpable) or were read before they hardened; no other read error. Only
+///   a helper's fork that was gone before its read is excused (`passing_fork`);
 /// - no more askpass children than the `questions` vr-ide's askpass server took (each question
 ///   comes from one); every one of the `held` questions the test answered in the window (the
 ///   child waits for the answer, and the test waited for its sample) and at least one of those
@@ -709,6 +726,18 @@ fn sample_problems(samples: &[Sample], questions: usize, held: usize) -> Vec<Str
         .collect();
     // A master's fork before it runs the askpass program carries the master's command line.
     let primary = |s: &Sample| s.kind == Kind::Master && !masters.contains(&s.parent);
+    // A helper's fork on its way to run a terminal's shell, past the helper's program at the
+    // read: its environment there was a copy of the helper's, so the helper's answer covers it.
+    let passing_fork = |s: &Sample| {
+        s.passed
+            && samples.iter().any(|h| {
+                h.kind == Kind::Helper
+                    && h.proc.pid == s.parent
+                    && h.env != Env::Unread
+                    && s.cmdlines.len() == 1
+                    && s.cmdlines.last() == h.cmdlines.last()
+            })
+    };
     for s in samples {
         let shown: Vec<String> = (s.cmdlines.iter())
             .map(|c| String::from_utf8_lossy(c).replace('\0', " "))
@@ -719,7 +748,11 @@ fn sample_problems(samples: &[Sample], questions: usize, held: usize) -> Vec<Str
                 s.kind
             ));
         }
-        if let Env::Read(env) = &s.env {
+        let latest = match &s.env {
+            Env::Read(env) => Some(env),
+            _ => None,
+        };
+        for env in s.crossed.iter().chain(latest) {
             if let Some(c) = canary_in(env) {
                 out.push(format!("{:?} environment holds {c}: {shown:?}", s.kind));
             }
@@ -743,7 +776,12 @@ fn sample_problems(samples: &[Sample], questions: usize, held: usize) -> Vec<Str
                 s.env
             ));
         }
-        if unread && (s.kind == Kind::Helper || (s.kind == Kind::Askpass && seen_twice)) {
+        let excused = match s.kind {
+            Kind::Helper => passing_fork(s),
+            Kind::Askpass => !seen_twice,
+            _ => true,
+        };
+        if unread && !excused {
             out.push(format!("{:?} environment never tried: {shown:?}", s.kind));
         }
     }
@@ -2786,5 +2824,179 @@ mod sampler_bookkeeping {
             torn.len(),
             &torn[..torn.len().min(5)]
         );
+    }
+
+    /// `sleep <secs>` with only `env`, running its own image with its environment set up.
+    struct Kid {
+        child: std::process::Child,
+        proc: common::Proc,
+        cmd: Vec<u8>,
+    }
+
+    impl Kid {
+        fn start(secs: &str, env: &[(&str, &str)]) -> Kid {
+            let sleep = program(&["/bin/sleep", "/usr/bin/sleep"]);
+            let child = std::process::Command::new(sleep)
+                .arg(secs)
+                .env_clear()
+                .envs(env.iter().copied())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            let cmd = format!("{sleep}\0{secs}\0").into_bytes();
+            let environ = format!("/proc/{pid}/environ");
+            let up = common::wait_for(common::T, || {
+                cmdline_of(pid).is_ok_and(|c| c == cmd)
+                    && (env.is_empty()
+                        || read_once(Path::new(&environ)).is_ok_and(|e| !e.is_empty()))
+            });
+            let proc = common::proc_of(pid).unwrap();
+            let kid = Kid { child, proc, cmd };
+            assert!(up, "sleep {secs} runs");
+            kid
+        }
+
+        fn end(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for Kid {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    /// Records `kid` as a helper found with the command line `cmd`, a child of `parent`.
+    fn record_helper(seen: &Mutex<Vec<Sample>>, kid: &Kid, cmd: &[u8], parent: i32) {
+        let f = Found {
+            kind: Kind::Helper,
+            proc: kid.proc,
+            parent,
+            cmd: cmd.to_vec(),
+            at: Instant::now(),
+            scan: None,
+        };
+        record(seen, f, 1, true);
+    }
+
+    /// What [`sample_problems`] says of the helpers in `seen`.
+    fn helper_problems(seen: &Mutex<Vec<Sample>>) -> Vec<String> {
+        (sample_problems(&seen.lock().unwrap(), 0, 0).into_iter())
+            .filter(|l| l.starts_with("Helper "))
+            .collect()
+    }
+
+    const PLAIN: &[(&str, &str)] = &[("PLAIN", "1")];
+
+    /// A fork found with its helper's command line that runs its shell, or has ended, by the
+    /// time its environment is read, and is never found again: its environment was a copy of
+    /// the helper's, which was read.
+    #[test]
+    fn a_helper_s_fork_gone_before_its_environment_is_read_is_no_unread_helper() {
+        let _g = serial();
+        let seen = Mutex::new(Vec::new());
+        let helper = Kid::start("30", PLAIN);
+        let went_on = Kid::start("31", PLAIN);
+        let mut ended = Kid::start("30", PLAIN);
+        ended.end();
+        record_helper(&seen, &helper, &helper.cmd, 1);
+        record_helper(&seen, &went_on, &helper.cmd, helper.proc.pid);
+        record_helper(&seen, &ended, &helper.cmd, helper.proc.pid);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(helper_problems(&seen), Vec::<String>::new());
+    }
+
+    /// Every other helper whose environment was not read is reported.
+    #[test]
+    fn a_helper_never_read_is_reported() {
+        let _g = serial();
+        let never = |seen: &Mutex<Vec<Sample>>| {
+            (helper_problems(seen).iter())
+                .filter(|l| l.starts_with("Helper environment never tried"))
+                .count()
+        };
+        let helper = Kid::start("30", PLAIN);
+        let other = Kid::start("31", PLAIN);
+
+        let seen = Mutex::new(Vec::new());
+        record_helper(&seen, &helper, &helper.cmd, 1);
+        record_helper(&seen, &other, &helper.cmd, 1);
+        assert_eq!(never(&seen), 1, "not the child of a sampled helper");
+
+        let seen = Mutex::new(Vec::new());
+        let fork = Kid::start("32", PLAIN);
+        record_helper(&seen, &helper, &other.cmd, 1);
+        record_helper(&seen, &fork, &other.cmd, helper.proc.pid);
+        assert_eq!(never(&seen), 2, "the parent helper itself was not read");
+
+        let seen = Mutex::new(Vec::new());
+        record_helper(&seen, &helper, &helper.cmd, 1);
+        record_helper(&seen, &other, b"sh\0", helper.proc.pid);
+        record_helper(&seen, &other, &helper.cmd, helper.proc.pid);
+        assert_eq!(never(&seen), 1, "it ran another program before: no fork");
+
+        // An empty environment reads as not read while the program still runs.
+        let seen = Mutex::new(Vec::new());
+        let stays = Kid::start("30", &[]);
+        record_helper(&seen, &helper, &helper.cmd, 1);
+        record_helper(&seen, &stays, &helper.cmd, helper.proc.pid);
+        assert_eq!(
+            never(&seen),
+            1,
+            "a fork that still runs the helper's program"
+        );
+
+        let seen = Mutex::new(Vec::new());
+        record_helper(&seen, &helper, &helper.cmd, 1);
+        record_helper(&seen, &other, b"vr-server\0--other\0", helper.proc.pid);
+        assert_eq!(
+            never(&seen),
+            1,
+            "it ran another command line than its parent"
+        );
+    }
+
+    /// Bytes read from another process that has the sample's pid are not kept for the sample.
+    #[test]
+    fn bytes_of_another_process_with_the_pid_are_not_kept() {
+        let _g = serial();
+        let seen = Mutex::new(Vec::new());
+        let mut kid = Kid::start("30", &[("LEAK", CANARY_PW)]);
+        kid.proc.start += 1;
+        record_helper(&seen, &kid, &kid.cmd, 1);
+        let all = seen.lock().unwrap();
+        assert!(all[0].passed, "its environment was read");
+        assert!(all[0].crossed.is_empty());
+    }
+
+    /// A canary or an askpass variable in a helper's environment is reported, also when the
+    /// process ran its next program by the time the environment was read.
+    #[test]
+    fn a_secret_in_a_helper_s_environment_is_reported() {
+        let _g = serial();
+        let helper = Kid::start("30", PLAIN);
+        for (env, want) in [
+            (("LEAK", CANARY_PW), "Helper environment holds CANARY-PW"),
+            (("LEAK", CANARY_PP), "Helper environment holds CANARY-PP"),
+            (
+                ("VR_IDE_ASKPASS_SOCK", "/x"),
+                "Helper has askpass variables",
+            ),
+            (("SSH_ASKPASS", "/x"), "Helper has askpass variables"),
+        ] {
+            let leaky = Kid::start("31", &[env]);
+            for (what, cmd) in [("read", &leaky.cmd), ("gone on", &helper.cmd)] {
+                let seen = Mutex::new(Vec::new());
+                record_helper(&seen, &helper, &helper.cmd, 1);
+                record_helper(&seen, &leaky, cmd, helper.proc.pid);
+                let got = helper_problems(&seen);
+                assert!(
+                    got.iter().any(|l| l.starts_with(want)),
+                    "{env:?} {what}: {got:?}"
+                );
+            }
+        }
     }
 }
