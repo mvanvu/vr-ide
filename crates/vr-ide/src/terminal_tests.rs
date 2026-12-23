@@ -3548,3 +3548,144 @@ fn urls_are_always_underlined_in_the_link_colour() {
     let docs = &buf[(x, y - 5)];
     assert!(!docs.modifier.contains(Modifier::UNDERLINED));
 }
+
+/// Drags over the printed listing of the panel's first grid rows and releases.
+fn drag_select(app: &mut App) {
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    app.handle_mouse(left(MouseEventKind::Down, x + 2, y));
+    app.handle_mouse(left(MouseEventKind::Drag, x + 3, y + 1));
+    app.handle_mouse(left(MouseEventKind::Up, x + 3, y + 1));
+}
+
+fn copied_app() -> (tempfile::TempDir, App, MemoryClipboard) {
+    let (d, mut app, clip) = term_app();
+    app.settings.language = crate::i18n::Lang::Vi;
+    app.terminal.tabs.push(printed_tab("sh"));
+    app.terminal.visible = true;
+    draw(&mut app, 120, 40);
+    (d, app, clip)
+}
+
+#[test]
+fn a_mouse_selection_says_it_was_copied_without_resizing_the_terminal() {
+    let (_d, mut app, clip) = copied_app();
+    let size = tab(&app).size();
+    let said = |app: &mut App| {
+        frame_text(&draw(app, 120, 40))
+            .matches("Đã copy vào clipboard")
+            .count()
+    };
+
+    // A plain click copies nothing and says nothing.
+    let (x, y) = (app.layout.terminal.x, app.layout.terminal.y + 1);
+    app.handle_mouse(left(MouseEventKind::Down, x + 2, y));
+    app.handle_mouse(left(MouseEventKind::Up, x + 2, y));
+    assert_eq!(said(&mut app), 0);
+
+    let t0 = Instant::now();
+    let copy_at = |app: &mut App, ms: u64| {
+        let now = t0 + Duration::from_millis(ms);
+        app.handle_mouse_at(left(MouseEventKind::Down, x + 2, y + 1), now);
+        app.handle_mouse_at(left(MouseEventKind::Drag, x + 3, y + 1), now);
+        app.handle_mouse_at(left(MouseEventKind::Up, x + 6, y + 1), now);
+    };
+    copy_at(&mut app, 0);
+    assert!(clip.contents().is_some());
+    assert!(app.notices.is_empty(), "no notice row: {:?}", app.notices);
+    assert_eq!(said(&mut app), 1);
+    assert_eq!(tab(&app).size(), size);
+    assert!(tab(&app).selection_text().is_some(), "still highlighted");
+
+    // A second copy restarts the one message.
+    copy_at(&mut app, 1500);
+    app.tick(t0 + Duration::from_millis(3000));
+    assert_eq!(said(&mut app), 1);
+
+    app.dirty = false;
+    app.tick(t0 + Duration::from_millis(3600));
+    assert!(app.dirty, "drawn again without input");
+    assert_eq!(said(&mut app), 0);
+    assert_eq!(tab(&app).size(), size);
+}
+
+#[test]
+fn the_copied_message_shows_in_full_screen() {
+    let (_d, mut app, _) = copied_app();
+    f11(&mut app);
+    draw(&mut app, 120, 40);
+    let size = tab(&app).size();
+    drag_select(&mut app);
+    let screen = draw(&mut app, 120, 40);
+    let status = row_text(&screen, 39);
+    assert!(status.contains("Đã copy vào clipboard"), "{status}");
+    assert!(
+        status.contains(&app.key_hint("terminal.full_screen")),
+        "{status}"
+    );
+    assert_eq!(tab(&app).size(), size);
+    app.tick(Instant::now() + Duration::from_millis(2100));
+    assert!(!frame_text(&draw(&mut app, 120, 40)).contains("Đã copy vào clipboard"));
+}
+
+#[test]
+fn a_failed_copy_shows_no_copied_message() {
+    let (_d, mut app, _) = copied_app();
+    drag_select(&mut app);
+    app.clipboard = Box::new(BrokenClipboard(Default::default()));
+    drag_select(&mut app);
+    assert_eq!(app.notices.len(), 1, "{:?}", app.notices);
+    let screen = frame_text(&draw(&mut app, 120, 40));
+    assert!(!screen.contains("Đã copy vào clipboard"), "{screen}");
+}
+
+#[test]
+fn the_copied_message_is_whole_in_a_narrow_remote_window() {
+    // The first name fills half of a 40 column row, the second is too long to be named there.
+    for server in ["web-prod.lan", "deploy@a-very-long-server-name.example.com"] {
+        copied_message_in_remote_window(server);
+    }
+}
+
+fn copied_message_in_remote_window(server: &str) {
+    use vr_remote::{fs::RemoteFs, testkit};
+    let (_d, mut app, _) = term_app();
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = testkit::remote(install.path());
+    let fs = RemoteFs::new(remote.clone());
+    let place = crate::app_tests::ssh_place(&mut app, server, remote, fs, Vec::new());
+    while !app.terminal.tabs.is_empty() {
+        term::close_tab(&mut app, 0);
+    }
+    let mut shell = printed_tab("sh");
+    shell.set_place(place);
+    app.terminal.tabs.push(shell);
+    app.terminal.visible = true;
+    app.focus = Focus::Terminal;
+
+    for (lang, said) in [
+        (crate::i18n::Lang::Vi, "Đã copy vào clipboard"),
+        (crate::i18n::Lang::En, "Copied to clipboard"),
+    ] {
+        app.settings.language = lang;
+        for full in [false, true] {
+            if full {
+                f11(&mut app);
+            }
+            let before = row_text(&draw(&mut app, 40, 24), 23);
+            assert_eq!(before.contains("SSH"), !full, "{before}");
+            let size = tab(&app).size();
+            drag_select(&mut app);
+            let status = row_text(&draw(&mut app, 40, 24), 23);
+            assert!(
+                status.contains(said),
+                "{server} {lang:?} full={full}: {status}"
+            );
+            assert_eq!(tab(&app).size(), size);
+            app.tick(Instant::now() + Duration::from_millis(2100));
+            assert_eq!(row_text(&draw(&mut app, 40, 24), 23), before);
+            if full {
+                f11(&mut app);
+            }
+        }
+    }
+}

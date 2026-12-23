@@ -665,6 +665,8 @@ pub struct TerminalPanel {
     /// Set by any terminal's `Notify`.
     wake: Arc<AtomicBool>,
     program_copies: ProgramCopies,
+    /// While set, the status row says a mouse selection was copied ([`App::tick`] clears it).
+    pub(crate) copied_until: Option<Instant>,
     /// The terminal whose tab label is being renamed in place, with the text typed so far
     /// (AC-TM6).
     renaming: Option<(TermId, LineInput)>,
@@ -673,6 +675,9 @@ pub struct TerminalPanel {
 /// The shortest time between two texts of programs put on the clipboard: over SSH a long one
 /// takes a while to write, and keys wait for it.
 pub(crate) const COPY_PAUSE: Duration = Duration::from_millis(250);
+
+/// How long the status row says that a mouse selection was copied.
+const COPIED_TTL: Duration = Duration::from_secs(2);
 
 /// What programs copied and is not on the clipboard yet.
 #[derive(Default)]
@@ -717,6 +722,7 @@ impl TerminalPanel {
             quit_confirmed: false,
             wake: Arc::default(),
             program_copies: ProgramCopies::default(),
+            copied_until: None,
             renaming: None,
         }
     }
@@ -3233,9 +3239,9 @@ fn resize_to(app: &mut App, column: u16, row: u16) {
     app.terminal.height_percent = (percent as u16).clamp(HEIGHT_MIN, HEIGHT_MAX);
 }
 
-/// Copies the text a drag selected at its release on `cell`: to the clipboard and to the primary
-/// selection (a middle click pastes it). A click selects nothing and leaves what the user copied
-/// elsewhere on the clipboard (AC-P3); a drag to another cell without a text says so.
+/// Copies a drag's text at its release on `cell` to the clipboard and the primary selection; a click
+/// keeps the clipboard (AC-P3), a drag without text says so. Success is said on the status row,
+/// which full screen has too and which takes no row from the terminal.
 fn copy_drag(app: &mut App, text: Option<String>, cell: (usize, usize)) {
     let Some(text) = text else {
         if app.terminal.last_click.is_some_and(|c| c.cell != cell) {
@@ -3243,9 +3249,12 @@ fn copy_drag(app: &mut App, text: Option<String>, cell: (usize, usize)) {
         }
         return;
     };
+    app.terminal.copied_until = None;
     if copy_text(app, &text) {
+        app.terminal.copied_until = Some(app.now() + COPIED_TTL);
         copy_primary(app, &text);
     }
+    app.dirty = true;
 }
 
 /// Puts `text` on the clipboard, or says why it could not (false).

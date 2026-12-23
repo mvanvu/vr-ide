@@ -1433,6 +1433,10 @@ impl App {
                 }
             }
         }
+        if self.terminal.copied_until.is_some_and(|t| t <= now) {
+            self.terminal.copied_until = None;
+            self.dirty = true;
+        }
         let before = self.notices.len();
         self.notices.retain(|n| n.expires.is_none_or(|t| t > now));
         if self.notices.len() != before {
