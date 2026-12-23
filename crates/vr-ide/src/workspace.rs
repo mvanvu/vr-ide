@@ -521,7 +521,7 @@ impl Workspace {
         }
     }
 
-    /// What the window is called: the root's path (one root), the workspace file's name, or
+    /// The full name of the workspace: the root's path (one root), the workspace file's name, or
     /// the root names; empty without a folder.
     pub fn label(&self) -> String {
         if let Some(stem) = self.file.as_deref().and_then(Path::file_stem) {

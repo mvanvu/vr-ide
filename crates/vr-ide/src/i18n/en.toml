@@ -903,3 +903,14 @@ no_state = "Cannot reload: vr-ide has no state folder; vr-ide keeps running"
 replace_running = "Cannot reload while a project replace writes files"
 newer_installed = "A newer vr-ide was installed ({path}): IDE: Reload (/reload) applies it and keeps your session"
 
+
+[clock]
+mon = "Monday"
+tue = "Tuesday"
+wed = "Wednesday"
+thu = "Thursday"
+fri = "Friday"
+sat = "Saturday"
+sun = "Sunday"
+lunar = "lunar {date}"
+leap = "lunar {date} leap"
