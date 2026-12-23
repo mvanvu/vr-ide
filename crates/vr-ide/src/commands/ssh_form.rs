@@ -20,7 +20,7 @@ use crate::ssh_conn::model::{
     ConnId, Fail, Rejected, SavedConnection, Secret, SecretKind, SecretStore, StoreError,
     StoreKind, StoredSecret, TestOk,
 };
-use crate::ssh_conn::secret_store::binding;
+use crate::ssh_conn::secret_store::{binding, take_back};
 use crate::ssh_conn::store::{self, AuthChoice, Draft, Field, List, Problem, SaveError, Store};
 use crate::ui::dialog::{
     ConfirmDialog, DialogWidget, FormDialog, FormEvent, FormField, FormFocus, FormLine, Outcome,
@@ -600,6 +600,20 @@ pub fn handle_paste(app: &mut App, text: &str) -> bool {
     true
 }
 
+/// A left click at the cell would act on the open form or its discard question.
+pub(crate) fn click_target(app: &App, x: u16, y: u16, now: Instant) -> bool {
+    let Some(form) = app.ssh.form.open.as_ref() else {
+        return false;
+    };
+    if app.ssh.form.saving.is_some() {
+        return false;
+    }
+    match &form.discard {
+        Some(d) => d.click_target(x, y, now),
+        None => form.dialog.click_target(x, y),
+    }
+}
+
 /// A mouse event while the form is open; the form is modal, so a click outside does nothing.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent, now: Instant) -> bool {
     let Some(form) = app.ssh.form.open.as_mut() else {
@@ -842,6 +856,14 @@ pub fn fail_text(lang: Lang, fail: &Fail) -> String {
         Fail::SshTooOld { .. } => i18n::t(lang, "ssh_conn.st_ssh_old"),
         Fail::OtherWindow => i18n::t(lang, "ssh_conn.st_other_window"),
         Fail::NeedsInput { .. } => i18n::t(lang, "ssh_conn.st_needs_input"),
+        Fail::Edited => i18n::t(lang, "ssh_conn.st_edited"),
+        Fail::NoSecret(kind) => {
+            return i18n::tf(
+                lang,
+                "ssh_conn.st_no_secret",
+                &[("secret", &secret_word(lang, *kind))],
+            );
+        }
         Fail::Unreachable => i18n::t(lang, "ssh_conn.st_unreachable"),
         Fail::NoKeyring => i18n::t(lang, "ssh_conn.st_no_keyring"),
         Fail::ServerNotSupported { .. } => i18n::t(lang, "ssh_conn.st_unsupported"),
@@ -942,6 +964,11 @@ fn run_save(job: SaveJob) -> SaveOutcome {
     };
     let put = job.secrets.set(&conn.id, kind, &stored);
     drop(stored);
+    // Another window may remove the entry while the keyring waits for its unlock.
+    if (job.store.load()).is_ok_and(|now| now.get(&conn.id).is_none()) {
+        take_back(&*job.secrets, &job.store, &conn.id, kind);
+        return SaveOutcome::NotWritten(SaveError::Gone);
+    }
     let Err(error) = put else {
         return SaveOutcome::Written { conn };
     };

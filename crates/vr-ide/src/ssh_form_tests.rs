@@ -763,6 +763,8 @@ fn every_failure_has_a_fixed_text() {
         Fail::SshTooOld { version: None },
         Fail::OtherWindow,
         Fail::NeedsInput { jump: false },
+        Fail::Edited,
+        Fail::NoSecret(SecretKind::Password),
         Fail::Unreachable,
         Fail::NoKeyring,
         Fail::ServerNotSupported { detail: None },
@@ -1022,6 +1024,60 @@ fn unsure_set_whose_delete_fails_keeps_the_flag() {
         .unwrap()
         .unwrap();
     assert_eq!(got.expose(), b"pw2");
+}
+
+/// The entry is removed by another window while the keyring takes the typed secret: no secret
+/// stays behind an entry nobody lists; one that cannot be deleted is on the pending list.
+#[test]
+fn a_secret_of_an_entry_removed_during_the_save_is_not_kept() {
+    let cases = [(true, false), (true, true), (false, false), (false, true)];
+    for (edit, stuck) in cases {
+        let what = format!("edit {edit}, delete fails {stuck}");
+        let mut fx = Fx::new(StoreKind::SecretService);
+        if edit {
+            let conn = fx.seed(AuthChoice::Password, Path::new(""));
+            fx.open(Mode::Edit {
+                id: conn.id,
+                connected: false,
+            });
+        } else {
+            fx.open(Mode::Add);
+            fx.set(HOST, "h.example");
+            fx.choose(1);
+        }
+        fx.type_secret(PASSWORD, "new-secret");
+        let (release, gate) = mpsc::channel();
+        *fx.spy.gate.lock().unwrap() = Some(gate);
+        fx.form().dialog.set_focus(FormFocus::Field(NAME));
+        fx.press(KeyCode::Enter);
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        // The worker takes the gate once the entry is written.
+        while fx.spy.gate.lock().unwrap().is_some() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let id = fx.store().load().unwrap().entries[0]
+            .conn
+            .clone()
+            .unwrap()
+            .id;
+        fx.store().remove(id, false).unwrap();
+        if stuck {
+            fx.spy.inner.fail(MemOp::Delete, Some(StoreError::Locked));
+        }
+        release.send(()).unwrap();
+        ssh_form::finish_save(&mut fx.app);
+        assert_eq!(
+            fx.spy.inner.holds(&id, SecretKind::Password),
+            stuck,
+            "{what}"
+        );
+        let pending = fx.store().load().unwrap().pending_delete;
+        assert_eq!(pending, if stuck { vec![id] } else { vec![] }, "{what}");
+        assert!(ssh_form::is_open(&fx.app), "{what}");
+        let gone = "Not saved: this connection was removed in another window.";
+        assert_eq!(fx.result(), [(gone.to_string(), Tone::Error)], "{what}");
+    }
 }
 
 /// SEC-S2-9: the flag is written with the entry, before the secret: a store file that cannot

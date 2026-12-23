@@ -2,13 +2,13 @@
 source: crates/vr-ide/src/terminal_right_tests.rs
 expression: t.backend()
 ---
-" /home/user/DEV/shop                                                                                                    "
-"                                                                         >_ sh x  >_ htop [0] x  +          ctrl+` hide "
-" vr-ide v0.0.0-test                                                     $ ls --color                                    "
-" /home/user/DEV/shop                                                    docs  src  README.md  run.sh                    "
-"                                                                        $ echo 'xin chào 世界'                          " Hidden by multi-width symbols: [(90, " "), (92, " ")]
-" START                                                                  xin chào 世界                                   " Hidden by multi-width symbols: [(82, " "), (84, " ")]
-" ctrl+p  Go to file                ctrl+o  Open file                    $                                               "
+" /home/user/DEV/shop                                                     >_ sh x  >_ htop [0] x  +          ctrl+` hide "
+"                                                                        $ ls --color                                    "
+" vr-ide v0.0.0-test                                                     docs  src  README.md  run.sh                    "
+" /home/user/DEV/shop                                                    $ echo 'xin chào 世界'                          " Hidden by multi-width symbols: [(90, " "), (92, " ")]
+"                                                                        xin chào 世界                                   " Hidden by multi-width symbols: [(82, " "), (84, " ")]
+" START                                                                  $                                               "
+" ctrl+p  Go to file                ctrl+o  Open file                                                                    "
 " f1      Command palette           ctrl+`  Terminal                                                                     "
 " ctrl+e  Explorer                  ctrl+q  Quit                                                                         "
 "                                                                                                                        "

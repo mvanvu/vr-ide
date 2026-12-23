@@ -140,6 +140,10 @@ pub enum RemoteEvent {
     StateChanged(LinkState),
     Reconnected,
     FilesChanged(Vec<PathBuf>),
+    /// Files whose save lost its answer with the link and was sent again, each with the sha256 of
+    /// the bytes it has now; `None`: no answer about the file, which may have that save or not.
+    /// Before `Reconnected`.
+    SavesResent(Vec<(PathBuf, Option<[u8; 32]>)>),
     PtysLost(usize),
 }
 

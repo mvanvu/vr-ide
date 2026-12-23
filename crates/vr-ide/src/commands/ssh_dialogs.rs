@@ -286,8 +286,10 @@ pub fn open_waiting(app: &mut App, now: Instant) {
 }
 
 /// Called by `App::open_dialog` before another dialog takes the screen: an open SSH dialog goes
-/// to the front of the waiting queue with its answer path and timeout, so it is never lost.
+/// to the front of the waiting queue with its answer path and timeout, so it is never lost. An
+/// open question about a dropped connection is asked again later.
 pub fn hold(app: &mut App) {
+    crate::remote::lifecycle::hold_question(app);
     if open_ask(app).is_none() {
         return;
     }
@@ -457,7 +459,7 @@ pub fn keygen_command(host: &str, port: u16) -> Option<String> {
     if !(crate::ssh::host_name_ok(host) || crate::ssh::v6_ok(host)) {
         return None;
     }
-    Some(if port == 22 && !host.contains(':') {
+    Some(if port == 22 {
         format!("ssh-keygen -R {host}")
     } else {
         format!("ssh-keygen -R '[{host}]:{port}'")
@@ -465,12 +467,9 @@ pub fn keygen_command(host: &str, port: u16) -> Option<String> {
 }
 
 /// The hint the attempt built (from `ssh -G`), kept only when it is exactly a command
-/// [`keygen_command`] makes; anything else gives the saved host and port's command.
-fn checked_hint(conn: &SavedConnection, hint: &str) -> String {
-    let fallback = || keygen_command(&conn.host, conn.port).unwrap_or_default();
-    let Some(arg) = hint.strip_prefix("ssh-keygen -R ") else {
-        return fallback();
-    };
+/// [`keygen_command`] makes; never one for the saved host, which may name another key.
+fn checked_hint(hint: &str) -> Option<String> {
+    let arg = hint.strip_prefix("ssh-keygen -R ")?;
     let parsed = match arg
         .strip_prefix("'[")
         .and_then(|r| r.strip_suffix('\''))
@@ -479,10 +478,9 @@ fn checked_hint(conn: &SavedConnection, hint: &str) -> String {
         Some((host, port)) => port.parse::<u16>().ok().map(|p| (host, p)),
         None => Some((arg, 22)),
     };
-    match parsed.and_then(|(h, p)| keygen_command(h, p)) {
-        Some(cmd) if cmd == hint => cmd,
-        _ => fallback(),
-    }
+    parsed
+        .and_then(|(h, p)| keygen_command(h, p))
+        .filter(|cmd| cmd == hint)
 }
 
 /// `OpenSSH_[0-9.]+p?[0-9]*` from `ssh -V`.
@@ -512,10 +510,10 @@ fn secret_word(lang: Lang, kind: SecretKind) -> &'static str {
     }
 }
 
-/// The word of the secret a mismatch names (empty for any other failure).
-fn mismatch_word(lang: Lang, fail: &Fail) -> String {
+/// The word of the secret `fail` names (empty for a failure that names none).
+fn failed_secret(lang: Lang, fail: &Fail) -> String {
     match fail {
-        Fail::SecretMismatch(kind) => secret_word(lang, *kind).to_string(),
+        Fail::SecretMismatch(kind) | Fail::NoSecret(kind) => secret_word(lang, *kind).to_string(),
         _ => String::new(),
     }
 }
@@ -529,10 +527,9 @@ pub(crate) fn target(conn: &SavedConnection) -> String {
     }
 }
 
-/// S5: the Details dialog of `fail`. A changed host key gets the fixed warning, the
-/// `ssh-keygen -R` hint (text only, never run) and [Copy Command] [Close]; no accept, replace or
-/// continue exists (SEC-S2-18). Other classes get `name: reason`, a fixed body and [Close].
-/// `details`: ssh's output of the attempt, shown as one sanitized `ssh said:` line.
+/// S5: the Details dialog of `fail`, with ssh's own `details` as one sanitized line. A changed
+/// host key can never be accepted here (SEC-S2-18); its `ssh-keygen -R` command is text only,
+/// and is left out when it may name another key than the refused one.
 pub fn show_details(app: &mut App, conn: &SavedConnection, fail: &Fail, details: Option<&str>) {
     show_details_with(app, conn, fail, details, None);
 }
@@ -552,13 +549,16 @@ pub fn show_details_with(
     let host = sanitize(&conn.host);
     let (title, body, command) = match fail {
         Fail::HostKeyChanged { hint } => {
-            let cmd = checked_hint(conn, hint);
-            let body = format!(
-                "{}\n\n{}\n  {cmd}",
-                app.tf("ssh_conn.hkc_body", &[("host", &host)]),
-                app.t("ssh_conn.hkc_fix"),
-            );
-            (app.t("ssh_conn.hkc_title").to_string(), body, Some(cmd))
+            let cmd = checked_hint(hint);
+            let body = match &cmd {
+                Some(cmd) => format!(
+                    "{}\n\n{}\n  {cmd}",
+                    app.tf("ssh_conn.hkc_body", &[("host", &host)]),
+                    app.t("ssh_conn.hkc_fix"),
+                ),
+                None => app.tf("ssh_conn.hkc_body_plain", &[("host", &host)]),
+            };
+            (app.t("ssh_conn.hkc_title").to_string(), body, cmd)
         }
         other => {
             // An automatic attempt that met a new key asked nothing, so nothing was refused.
@@ -575,7 +575,7 @@ pub fn show_details_with(
                 ("max", &vr_remote::supervisor::MAX_TRIES),
                 ("host", &host),
                 ("target", &target(conn)),
-                ("secret", &mismatch_word(lang, other)),
+                ("secret", &failed_secret(lang, other)),
             ];
             let body = match other {
                 Fail::NoKeyring => app.t("ssh_conn.store_none").to_string(),
@@ -592,6 +592,8 @@ pub fn show_details_with(
                     "ssh_conn.input_body",
                     &[("host", &host), ("target", &target(conn))],
                 ),
+                Fail::Edited => app.t("ssh_conn.edited_body").to_string(),
+                Fail::NoSecret(_) => app.tf("ssh_conn.no_secret_body", &h),
                 Fail::Offline => app.tf("ssh_conn.b_offline", &h),
                 Fail::Unreachable => app.tf("ssh_conn.b_unreachable", &h),
                 Fail::Rejected(Rejected::Password) => app.tf("ssh_conn.b_password", &h),

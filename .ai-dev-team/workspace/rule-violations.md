@@ -57,3 +57,20 @@
 | FIX-sec | BASE-9 | reviewer | 1 |
 | FIX-sec | AC-8 | reviewer | 1 |
 | FIX-ssh | AC-11 | reviewer | 1 |
+| FIX5-SC | AC-5 | reviewer | 1 |
+| FIX5-CP | AC-2 | reviewer | 1 |
+| FIX5-SAVE | COST-8 | developer (self) | - |
+| FIX5-SAVE | BASE-54 | developer (self) | - |
+| FIX5-SAVE | BASE-46 | reviewer | 1 |
+| FIX5-SAVE | BASE-47 | reviewer | 1 |
+| FIX5-FLAKE | BASE-19 | developer (self) | - |
+| FIX5-FLAKE | COST-31 | developer (self) | - |
+| FIX5-FLAKE | COST-8 | developer (self) | - |
+| FIX5-CP | BASE-46 | reviewer | batch QC |
+| FIX5-SAVE | BASE-51 | developer (self) | - |
+| FIX5-SAVE | BASE-23 | reviewer (re-check round 1) | 2 |
+| FIX5-SAVE | BASE-32 | reviewer (re-check round 1) | 2 |
+| FIX5-SAVE | BASE-47 | reviewer (re-check round 1) | 2 |
+| FIX5-SC | BASE-32 | qc (prepare run) | ROW |
+| FIX5-SAVE | BASE-42 | developer (self) | closed by CI run 51181481521 (green) |
+| FIX5-CI1 | COST-8, USER-31 | qc (self) | two scratch files outside the repository, removed |

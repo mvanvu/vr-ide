@@ -467,7 +467,7 @@ fn title_shows_project_root() {
 fn legacy_terminal_notice_lists_only_unreachable_user_keys() {
     let dir = tempfile::tempdir().unwrap();
     // The window is the key reference (USER-5): a legacy terminal cannot send the default
-    // ctrl+shift+f, ctrl+shift+r, ctrl+shift+s, ctrl+shift+g and ctrl+shift+a, and the notice
+    // ctrl+shift+f, ctrl+shift+r, ctrl+shift+s and ctrl+shift+g, and the notice
     // points at the palette (D24, D44).
     let (mut app, _) = test_app(dir.path());
     app.report_startup(Vec::new(), false);
@@ -479,11 +479,10 @@ fn legacy_terminal_notice_lists_only_unreachable_user_keys() {
         "ctrl+shift+r",
         "ctrl+shift+s",
         "ctrl+shift+g",
-        "ctrl+shift+a",
     ] {
         assert!(detail.contains(k), "{k}: {detail}");
     }
-    assert_eq!(detail.matches(", ").count(), 4, "only those five: {detail}");
+    assert_eq!(detail.matches(", ").count(), 3, "only those four: {detail}");
     // A user key that needs the kitty protocol is listed, with the palette as the way out.
     let app = legacy_notice_app(dir.path());
     let all = format!(
@@ -689,12 +688,11 @@ fn default_keymap_obeys_user_5() {
         "ctrl+alt+tab",
         "ctrl+alt+escape",
     ];
-    const WINDOW_ONLY: [&str; 5] = [
+    const WINDOW_ONLY: [&str; 4] = [
         "ctrl+shift+f",
         "ctrl+shift+r",
         "ctrl+shift+s",
         "ctrl+shift+g",
-        "ctrl+shift+a",
     ];
     let check_first = |k: &KeyChord, what: &str| {
         let s = k.to_string();

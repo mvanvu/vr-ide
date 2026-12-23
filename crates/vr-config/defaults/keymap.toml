@@ -30,8 +30,7 @@
 # no key the desktop takes before the app sees it (super chords, alt+tab, alt+f4,
 # ctrl+alt+arrows, ...; see docs/keymap.md). ctrl+shift+letter is fine there.
 # In --tui a terminal without the kitty protocol cannot send ctrl+shift+f, ctrl+shift+r,
-# ctrl+shift+s, ctrl+shift+g or ctrl+shift+a: run those commands from the command palette
-# (f1) instead.
+# ctrl+shift+s or ctrl+shift+g: run those commands from the command palette (f1) instead.
 # Commands without a key run from the command palette (f1): project search over every folder
 # (also ctrl+f twice) and its result stepping, replace one / all, new folder, reload from disk,
 # indent, focus cycle, and others.
@@ -81,9 +80,6 @@
 # The active terminal tab takes the whole window (one status row: its title, "f11 exit"); f11
 # again gives the layout of before back. Any tab; with no terminal tab, a notice.
 "f11" = "terminal.full_screen"
-# The agent command (setting agent.command, default claude) in its own terminal tab in the active
-# workspace folder; with that folder's agent tab already running, it takes the focus instead.
-"ctrl+shift+a" = "terminal.agent"
 # Blame annotations: author and date of each line left of the line numbers, every editor tab (FR-27).
 "shift+f2" = "editor.toggle_blame"
 # The editor gets the keys; the panels stay shown.
@@ -156,8 +152,6 @@
 # first while a program other than the shell runs). Neither reaches the program.
 "ctrl+n" = "terminal.new"
 "ctrl+w" = "terminal.close"
-# Opens or focuses the agent tab like the global key.
-"ctrl+shift+a" = "terminal.agent"
 # Scroll to the previous / next command (VS Code's keys): with bash or zsh each command's
 # prompt gets a mark left of the grid; neither key reaches the program.
 "ctrl+up" = "terminal.scroll_to_prev_command"

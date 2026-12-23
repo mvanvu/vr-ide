@@ -1,5 +1,5 @@
-//! Picture and video tabs of a server whose link was down (AC-11): after the supervisor's own
-//! reconnect and after a new connect of the place. The places here have no watcher while a file
+//! Picture and video tabs of a server whose link was down (AC-11): after a reconnect the user
+//! agreed to and after a new connect of the place. The places here have no watcher while a file
 //! changes, so only the way back can tell the tab.
 
 use std::fs;
@@ -13,8 +13,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_core::DiskState;
 use vr_media::MediaError;
 use vr_remote::error::ConnectError;
-use vr_remote::fs::RemoteFs;
-use vr_remote::remote::Remote;
+use vr_remote::fs::{CALL_DEADLINE, RemoteFs};
+use vr_remote::remote::{LinkState, Remote};
 use vr_remote::supervisor::{Attempt, Clock, Connector, Stop, Supervisor};
 use vr_remote::testkit::{self, ServerHandle};
 
@@ -38,14 +38,14 @@ const MP4: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0";
 const MP4_NEW: &[u8] = b"\0\0\0\x20ftypmp42\0\0\x02\0";
 
 /// The connections made so far; the last one is the live one.
-type Links = Arc<Mutex<Vec<(Remote, ServerHandle)>>>;
+pub(crate) type Links = Arc<Mutex<Vec<(Remote, ServerHandle)>>>;
 
 /// Starts a fresh helper of the same install for each `go`.
 struct Helpers {
     install: PathBuf,
     prefix: PathBuf,
     go: Receiver<()>,
-    links: Links,
+    pub(crate) links: Links,
 }
 
 impl Connector for Helpers {
@@ -78,7 +78,7 @@ impl Clock for NoWait {
 
 /// Holds the workers of place jobs at each file they ask the server for, and lists those files.
 #[derive(Default)]
-struct Gate {
+pub(crate) struct Gate {
     state: Mutex<Held>,
     moved: Condvar,
 }
@@ -90,14 +90,23 @@ struct Held {
     from: Option<usize>,
     /// The one asker that waits although the gate is open.
     only: Option<usize>,
+    /// Where the supervisor waits as it restores the place after a reconnect.
+    restore_at: Option<PathBuf>,
 }
 
 impl Gate {
     fn ask(&self, path: &Path) {
-        if std::thread::current().name() != Some("vr-place-job") {
-            return;
-        }
         let mut s = self.state.lock().unwrap();
+        match std::thread::current().name() {
+            Some("vr-place-job") => {}
+            Some("vr-remote-supervisor") => {
+                while s.restore_at.as_deref() == Some(path) {
+                    s = self.moved.wait(s).unwrap();
+                }
+                return;
+            }
+            _ => return,
+        }
         let me = s.asked.len();
         s.asked.push(path.to_path_buf());
         while s.only == Some(me) || s.from.is_some_and(|from| me >= from) {
@@ -106,19 +115,31 @@ impl Gate {
     }
 
     /// Whoever asks from now on waits.
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut s = self.state.lock().unwrap();
         s.from = Some(s.asked.len());
     }
 
-    fn open(&self) {
+    /// The next reconnect looks at the open file `path` only once the gate opens, and does what
+    /// follows that look only then. `path` must be the one file it looks at.
+    pub(crate) fn hold_restore(&self, path: PathBuf) {
+        self.state.lock().unwrap().restore_at = Some(path);
+    }
+
+    pub(crate) fn open(&self) {
         self.open_but(None);
+    }
+
+    /// Lets the place jobs go on; the supervisor stays where it is held.
+    pub(crate) fn open_jobs(&self) {
+        self.state.lock().unwrap().from = None;
+        self.moved.notify_all();
     }
 
     /// Lets every asker go on but number `only`.
     fn open_but(&self, only: Option<usize>) {
         let mut s = self.state.lock().unwrap();
-        (s.from, s.only) = (None, only);
+        (s.from, s.only, s.restore_at) = (None, only, None);
         self.moved.notify_all();
     }
 
@@ -127,9 +148,9 @@ impl Gate {
     }
 }
 
-/// A server file system whose place jobs wait at `gate`.
-fn gated(remote: &Remote, gate: &Arc<Gate>) -> RemoteFs {
-    let rfs = RemoteFs::new(remote.clone());
+/// A server file system whose place jobs wait at `gate`, with the base deadline `base`.
+fn gated(remote: &Remote, gate: &Arc<Gate>, base: Duration) -> RemoteFs {
+    let rfs = RemoteFs::with_deadline(remote.clone(), base);
     let gate = gate.clone();
     rfs.set_locate_hook(move |path| gate.ask(path));
     rfs
@@ -137,29 +158,34 @@ fn gated(remote: &Remote, gate: &Arc<Gate>) -> RemoteFs {
 
 /// How the link comes back.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Way {
-    /// The supervisor of the place reconnects.
-    Alone,
+pub(crate) enum Way {
+    /// The user agrees to the reconnect of the place.
+    Agree,
     /// The user connects the place again.
     Connect,
 }
 
-struct Fx {
-    app: App,
-    place: PlaceId,
+pub(crate) struct Fx {
+    pub(crate) app: App,
+    pub(crate) place: PlaceId,
     /// The folder as the app names it, and where the server keeps it.
-    dir: PathBuf,
-    disk: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) disk: PathBuf,
     base: PathBuf,
-    links: Links,
+    pub(crate) links: Links,
     go: Sender<()>,
     decoded: Arc<Mutex<Vec<Vec<u8>>>>,
-    gate: Arc<Gate>,
+    pub(crate) gate: Arc<Gate>,
     _dirs: [tempfile::TempDir; 2],
 }
 
 /// A window with a supervised SSH place that serves `files`.
-fn server(files: &[(&str, &[u8])]) -> Fx {
+pub(crate) fn server(files: &[(&str, &[u8])]) -> Fx {
+    server_with(files, CALL_DEADLINE)
+}
+
+/// [`server`] whose requests get no answer after `deadline` (and a little more per size).
+pub(crate) fn server_with(files: &[(&str, &[u8])], deadline: Duration) -> Fx {
     let (tmp, install) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let base = tmp.path().canonicalize().unwrap();
     let (dir, prefix) = (base.join("w"), base.join("srv"));
@@ -185,7 +211,7 @@ fn server(files: &[(&str, &[u8])]) -> Fx {
 
     let (remote, handle) = testkit::remote_at(install.path(), &prefix);
     let gate = Arc::default();
-    let rfs = gated(&remote, &gate);
+    let rfs = gated(&remote, &gate, deadline);
     assert_eq!(rfs.open_root(&dir).unwrap(), dir);
     let links = Links::default();
     links.lock().unwrap().push((remote.clone(), handle));
@@ -224,7 +250,7 @@ fn server(files: &[(&str, &[u8])]) -> Fx {
 
 impl Fx {
     /// Opens `name` and draws it; the index of its tab.
-    fn open(&mut self, name: &str) -> usize {
+    pub(crate) fn open(&mut self, name: &str) -> usize {
         let path = self.dir.join(name);
         place_jobs::open_at(&mut self.app, self.place, path, false);
         quiet(&mut self.app);
@@ -232,22 +258,22 @@ impl Fx {
         self.app.active
     }
 
-    fn write(&self, name: &str, body: &[u8]) {
+    pub(crate) fn write(&self, name: &str, body: &[u8]) {
         fs::write(self.disk.join(name), body).unwrap();
     }
 
-    fn delete(&self, name: &str) {
+    pub(crate) fn delete(&self, name: &str) {
         fs::remove_file(self.disk.join(name)).unwrap();
     }
 
     /// The place's watcher tells of a change of `name`.
-    fn event(&mut self, name: &str) {
+    pub(crate) fn event(&mut self, name: &str) {
         let ev = vr_core::FsEvent::Modified(self.dir.join(name));
         self.app.apply_place_event(self.place, ev);
         quiet(&mut self.app);
     }
 
-    fn drop_link(&mut self) {
+    pub(crate) fn drop_link(&mut self) {
         self.links.lock().unwrap().last().unwrap().1.kill();
         let end = Instant::now() + PATIENCE;
         while place_jobs::connected(&self.app, self.place) {
@@ -256,12 +282,12 @@ impl Fx {
         }
     }
 
-    /// Lets the supervisor's launch through and waits until the link is up and restored; the
-    /// window has not taken the events yet.
-    fn relaunch(&mut self) {
+    /// The user agrees to the reconnect: the supervisor's launch goes through, and the link is
+    /// up and restored; the window has not taken the events yet.
+    pub(crate) fn relaunch(&mut self) {
         let live = self.app.places.ssh(self.place).unwrap().live().unwrap();
         let events = live.remote.events();
-        self.go.send(()).unwrap();
+        self.launch();
         let end = Instant::now() + PATIENCE;
         loop {
             let left = end.saturating_duration_since(Instant::now());
@@ -272,8 +298,28 @@ impl Fx {
         }
     }
 
+    /// The user agrees to the reconnect, and the supervisor's launch goes through.
+    fn launch(&mut self) {
+        let live = self.app.places.ssh(self.place).unwrap().live().unwrap();
+        assert_eq!(live.remote.state(), LinkState::Stalled);
+        crate::remote::lifecycle::retry_place(&mut self.app, self.place);
+        self.go.send(()).unwrap();
+    }
+
+    /// The user agrees to the reconnect; the link is up, and the supervisor waits where the gate
+    /// holds it ([`Gate::hold_restore`]).
+    pub(crate) fn up(&mut self) {
+        self.app.notices.clear();
+        self.launch();
+        let end = Instant::now() + PATIENCE;
+        while !place_jobs::connected(&self.app, self.place) {
+            assert!(Instant::now() < end, "the link never came up");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Runs the window until it said that the link is back and every answer is in.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         let said = self.app.tf("rlife.reconnected", &[("target", &TARGET)]);
         let end = Instant::now() + PATIENCE;
         while !self.app.notices.iter().any(|n| n.text == said) {
@@ -289,7 +335,7 @@ impl Fx {
         self.drop_link();
         meanwhile(self);
         self.app.notices.clear();
-        if way == Way::Alone {
+        if way == Way::Agree {
             self.relaunch();
             return self.settle();
         }
@@ -304,7 +350,7 @@ impl Fx {
         self.app.places.ssh_mut(self.place).unwrap().state = state;
         let (install, prefix) = (self._dirs[1].path(), self.base.join("srv"));
         let (remote, handle) = testkit::remote_at(install, &prefix);
-        let server = gated(&remote, &self.gate);
+        let server = gated(&remote, &self.gate, CALL_DEADLINE);
         for dir in &folders {
             server.open_root(dir).unwrap();
         }
@@ -325,11 +371,11 @@ impl Fx {
     }
 
     /// The link comes back while every place job is held; the window has taken it.
-    fn back_held(&mut self, way: Way) {
+    pub(crate) fn back_held(&mut self, way: Way) {
         self.app.notices.clear();
         self.gate.close();
         match way {
-            Way::Alone => {
+            Way::Agree => {
                 self.relaunch();
                 self.app.tick(Instant::now());
             }
@@ -353,7 +399,7 @@ impl Fx {
     }
 
     /// The names in the notices about files that changed while the link was down.
-    fn told(&self) -> Vec<String> {
+    pub(crate) fn told(&self) -> Vec<String> {
         let whole = self.app.tf("rfile.changed_list", &[("list", &"|")]);
         let (before, after) = whole.split_once('|').unwrap();
         self.app
@@ -368,7 +414,7 @@ impl Fx {
         media::info(&self.app, i)
     }
 
-    fn state(&self, i: usize) -> DiskState {
+    pub(crate) fn state(&self, i: usize) -> DiskState {
         self.app.docs[i].disk_state
     }
 
@@ -384,7 +430,7 @@ fn made_from(n: usize) -> String {
 
 #[test]
 fn pictures_changed_or_deleted_while_the_link_was_down_are_put_right_after_it() {
-    for way in [Way::Alone, Way::Connect] {
+    for way in [Way::Agree, Way::Connect] {
         let names = ["hidden.png", "gone.png", "same.png", "shown.png"];
         let files = names.map(|n| (n, &b"old"[..]));
         let mut fx = server(&files);
@@ -415,7 +461,7 @@ fn pictures_changed_or_deleted_while_the_link_was_down_are_put_right_after_it() 
         assert_eq!(fx.decodes(), before, "{way:?}: nothing new to decode");
         assert_eq!(fx.state(gone), DiskState::DeletedOnDisk, "{way:?}");
         let told = match way {
-            Way::Alone => vec!["gone.png, hidden.png, shown.png".to_string()],
+            Way::Agree => vec!["gone.png, hidden.png, shown.png".to_string()],
             Way::Connect => Vec::new(),
         };
         assert_eq!(fx.told(), told, "{way:?}: {}", notices(&fx.app));
@@ -437,7 +483,7 @@ fn pictures_changed_or_deleted_while_the_link_was_down_are_put_right_after_it() 
 /// The server never follows such a link to tell a version, so no list of changes names it.
 #[test]
 fn a_picture_behind_a_link_out_of_the_folder_is_read_again_after_the_link_was_down() {
-    for way in [Way::Alone, Way::Connect] {
+    for way in [Way::Agree, Way::Connect] {
         let mut fx = server(&[]);
         let out = fx.disk.with_file_name("out.png");
         fs::write(&out, b"old").unwrap();
@@ -455,7 +501,7 @@ fn a_picture_behind_a_link_out_of_the_folder_is_read_again_after_the_link_was_do
 
 #[test]
 fn a_video_changed_while_the_link_was_down_plays_and_covers_its_new_content() {
-    for way in [Way::Alone, Way::Connect] {
+    for way in [Way::Agree, Way::Connect] {
         let mut fx = server(&[("a.mp4", MP4), ("b.txt", b"b\n")]);
         let covered = Arc::new(Mutex::new(Vec::new()));
         let log = covered.clone();
@@ -512,21 +558,21 @@ fn an_svg_that_was_text_before_is_named_only_when_it_changed_while_the_link_was_
     fx.write("a.svg", b"<svg>1</svg>\n");
     fx.event("a.svg");
     show(&mut fx.app);
-    fx.away(Way::Alone, |_| {});
+    fx.away(Way::Agree, |_| {});
     assert_eq!(fx.told(), Vec::<String>::new(), "read by the tab");
     fx.open("b.txt");
     fx.write("a.svg", b"<svg>22</svg>\n");
     fx.event("a.svg");
-    fx.away(Way::Alone, |_| {});
+    fx.away(Way::Agree, |_| {});
     assert_eq!(fx.told(), Vec::<String>::new(), "heard of while hidden");
-    fx.away(Way::Alone, |fx| fx.write("a.svg", b"<svg>333</svg>\n"));
+    fx.away(Way::Agree, |fx| fx.write("a.svg", b"<svg>333</svg>\n"));
     assert_eq!(fx.told(), ["a.svg"]);
-    fx.away(Way::Alone, |_| {});
+    fx.away(Way::Agree, |_| {});
     assert_eq!(fx.told(), Vec::<String>::new(), "named once");
-    fx.away(Way::Alone, |fx| fx.delete("a.svg"));
+    fx.away(Way::Agree, |fx| fx.delete("a.svg"));
     assert_eq!(fx.told(), ["a.svg"]);
     assert_eq!(fx.state(0), DiskState::DeletedOnDisk);
-    fx.away(Way::Alone, |_| {});
+    fx.away(Way::Agree, |_| {});
     assert_eq!(fx.told(), Vec::<String>::new(), "gone is named once too");
     // Never an editable document (SEC-MP-14).
     let doc = &fx.app.docs[0];
@@ -549,7 +595,7 @@ fn an_svg_whose_switch_to_the_picture_was_refused_is_still_told_and_saved_as_tex
     fx.links.lock().unwrap()[0].1.heal();
     quiet(&mut fx.app);
     assert!(!media::is(&fx.app, 0) && fx.app.docs[0].is_modified());
-    fx.away(Way::Alone, |_| {});
+    fx.away(Way::Agree, |_| {});
     assert_eq!(fx.told(), ["a.svg"]);
     assert_eq!(fx.state(0), DiskState::ChangedOnDisk);
     fx.app
@@ -645,7 +691,7 @@ fn thirty_pictures_are_asked_for_in_one_job_that_starts_no_read_of_a_hidden_one(
 fn thirty_changed_deleted_or_returned_pictures_never_start_more_than_one_job() {
     let names: Vec<String> = (0..30).map(|n| format!("{n}.png")).collect();
     let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"old"[..])).collect();
-    for way in [Way::Alone, Way::Connect] {
+    for way in [Way::Agree, Way::Connect] {
         let mut fx = server(&files);
         for n in &names {
             fx.open(n);
@@ -680,7 +726,7 @@ fn thirty_changed_deleted_or_returned_pictures_never_start_more_than_one_job() {
             }
             let told: Vec<usize> = fx.told().iter().map(|l| l.split(", ").count()).collect();
             match way {
-                Way::Alone => assert_eq!(told, [30], "{at}: {}", notices(&fx.app)),
+                Way::Agree => assert_eq!(told, [30], "{at}: {}", notices(&fx.app)),
                 Way::Connect => assert!(told.is_empty(), "{at}: {}", notices(&fx.app)),
             }
         }
@@ -707,7 +753,7 @@ fn the_reconnect_asks_for_no_picture_and_the_look_for_no_closed_one() {
 /// The server never follows such a link for a look, so only the tab's own read can tell.
 #[test]
 fn a_picture_behind_a_link_out_is_marked_and_put_right_when_its_file_goes_and_comes_back() {
-    for way in [Way::Alone, Way::Connect] {
+    for way in [Way::Agree, Way::Connect] {
         for hidden in [false, true] {
             let at = format!("{way:?}, hidden: {hidden}");
             let mut fx = server(&[("b.png", b"other")]);
@@ -787,7 +833,7 @@ fn a_picture_of_a_folder_that_is_not_open_any_more_stays_as_it_is() {
 
 #[test]
 fn a_declined_link_is_asked_about_only_when_the_file_is_opened_again() {
-    for way in [Way::Alone, Way::Connect] {
+    for way in [Way::Agree, Way::Connect] {
         let mut fx = server(&[]);
         fs::write(fx.disk.with_file_name("out.png"), b"old").unwrap();
         symlink("../out.png", fx.disk.join("a.png")).unwrap();
@@ -815,7 +861,7 @@ fn a_change_the_shown_tab_read_before_the_look_is_still_named() {
     let i = fx.open("a.png");
     fx.drop_link();
     fx.write("a.png", b"newer");
-    fx.back_held(Way::Alone);
+    fx.back_held(Way::Agree);
     show(&mut fx.app);
     assert!(fx.info(i).starts_with(&made_from(5)), "{}", fx.info(i));
     assert_eq!(fx.told(), Vec::<String>::new(), "the look is held");
@@ -826,7 +872,7 @@ fn a_change_the_shown_tab_read_before_the_look_is_still_named() {
 
 #[test]
 fn a_file_that_is_back_before_the_mark_is_confirmed_gets_no_mark() {
-    for way in [Way::Alone, Way::Connect] {
+    for way in [Way::Agree, Way::Connect] {
         let mut fx = server(&[("a.png", b"old")]);
         let i = fx.open("a.png");
         fx.drop_link();

@@ -323,6 +323,7 @@ fn handle_event(app: &mut App, event: Event) {
         Event::FocusLost => {
             app.terminal.end_drag();
             app.media.drag = None;
+            app.mouse_held = None;
             app.clear_divider_hover();
         }
         _ => {}
@@ -356,7 +357,6 @@ where
     if app.dirty {
         draw_frame(terminal, app, &recovery::GLOBAL, ui::render)?;
         set_cursor_shape(frontend, &mut state.cursor, cursor_style(app));
-        set_pointer(frontend, &mut state.pointer, app.pointer());
         let ime = terminal
             .backend()
             .drawn_cursor()
@@ -368,6 +368,8 @@ where
         // A workspace switch, or roots added or removed, redraw: the title follows them.
         set_title(frontend, &mut state.title, app);
     }
+    // Also without a redraw: a pointer motion alone can change the shape.
+    set_pointer(frontend, &mut state.pointer, app.pointer());
     Ok(StepOutcome {
         quit: app.quit,
         next_wake: poll_interval(app)

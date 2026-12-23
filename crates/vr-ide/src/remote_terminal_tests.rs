@@ -536,6 +536,8 @@ fn remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_resta
         }),
         Box::new(NoWait),
     );
+    // The user's yes to the reconnect.
+    sup.retry();
     wait_until("reconnected", || s.remote.state() == LinkState::Connected);
     key(&mut app, KeyCode::Enter);
     assert!(tab(&app).running(), "{}", notices(&app));
@@ -648,7 +650,7 @@ fn remote_terminal_paste_over_the_cap_is_refused_and_the_program_lives() {
 // ---- SEC-R21: server output stays inside the tab --------------------------------------------
 
 #[test]
-fn remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title() {
+fn remote_terminal_output_copies_to_the_clipboard_but_never_reads_it_or_sets_the_window_title() {
     use crate::clipboard::Clipboard;
     let (_d, root) = project();
     let (mut app, mut s) = remote_app(&root);
@@ -658,11 +660,26 @@ fn remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title() {
         "printf '\\033]52;c;aGVsbG8=\\007\\033]0;[SSH: bank]\\033x\\007'; echo osc-$((8*8))",
     );
     wait_text(&app, "osc-64");
-    assert_eq!(s.clip.get(), None, "OSC 52 never sets the clipboard");
+    let deadline = Instant::now() + WAIT;
+    while s.clip.get().as_deref() != Some("hello") {
+        assert!(Instant::now() < deadline, "the copy never arrived");
+        if app.terminal.take_wake() {
+            term::refresh(&mut app);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     app.terminal.tabs[0].refresh();
     let title = tab(&app).title();
     assert!(!title.contains('\u{1b}'), "{title:?}");
     assert!(!app.title().contains("bank"), "{}", app.title());
+
+    // A read sends nothing back: the shell's next input is the line typed after it.
+    line(
+        &mut app,
+        "printf '\\033]52;c;?\\007'; read got; echo \"got-[$got]\"",
+    );
+    line(&mut app, "typed");
+    wait_text(&app, "got-[typed]");
 }
 
 // ---- S5: terminals per place (AC-S1, SEC-S6) -------------------------------------------------
@@ -1250,26 +1267,4 @@ fn remote_terminal_reload_never_records_a_server_tab_command() {
         crate::reload::Foreground::Idle
     ));
     term::shutdown(&mut app);
-}
-
-/// The agent command in an SSH workspace runs in the server shell in the place's folder; a second
-/// press focuses that tab.
-#[test]
-fn remote_terminal_agent_runs_on_the_server_and_a_second_press_focuses_it() {
-    let (_d, root) = project();
-    let (mut app, _s) = remote_app(&root);
-    app.settings.agent.command = "echo AG:$PWD:$((6*7))".to_string();
-    app.run_command("terminal.agent", CmdArgs::None);
-    let t = tab(&app);
-    assert!(t.is_remote(), "the agent runs on the server");
-    assert_eq!(t.cwd.as_deref(), Some(root.as_path()));
-    assert_eq!(t.title(), "echo");
-    wait_text(&app, &format!("AG:{}:42", root.display()));
-    let place = app.places.last;
-    let dir = term::server_root(&app, place).map(crate::workspace::Root::at);
-    assert!(term::add_place_tab(&mut app, place, dir));
-    assert_eq!(app.terminal.tabs.len(), 2);
-    app.run_command("terminal.agent", CmdArgs::None);
-    assert_eq!(app.terminal.tabs.len(), 2, "no second agent tab");
-    assert_eq!(app.terminal.active, 0);
 }

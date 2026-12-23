@@ -2237,7 +2237,7 @@ fn section_header_validated_target_only() {
 }
 
 #[test]
-fn disconnected_connection_row_lists_names_only_and_takes_no_file_command() {
+fn disconnected_connection_row_lists_no_folders_and_takes_no_file_command() {
     let (_d, mut app) = project();
     let id = app.places.test_add("bob@devbox");
     let p = PathBuf::from("/nonexistent-s3/home/bob/p");
@@ -2249,8 +2249,7 @@ fn disconnected_connection_row_lists_names_only_and_takes_no_file_command() {
     }
     explorer::sync_places(&mut app);
     show_ssh(&mut app);
-    // AC-S5: disconnected: the connection row and its state line, the folders by name only,
-    // the missing one marked; nothing read.
+    // Disconnected: the connection row and its state line alone; nothing read.
     let tail: Vec<String> = placed_rows(&app)
         .into_iter()
         .skip_while(|r| !r.contains("SSH"))
@@ -2259,19 +2258,13 @@ fn disconnected_connection_row_lists_names_only_and_takes_no_file_command() {
         tail,
         [
             "L SSH: bob@devbox".to_string(),
-            "L   SSH: bob@devbox".to_string(),
-            format!("S{} p", id.0),
-            format!("S{} gone", id.0)
+            "L   SSH: bob@devbox".to_string()
         ]
     );
     let sec = app.explorer.section(id).unwrap();
     assert!(!sec.live && sec.tree.children.is_empty() && !sec.tree.is_loaded());
-    assert!(row_of(&app, id, &gone).missing);
-    // Opening a folder of a disconnected place reads nothing.
+    assert!(sec.tree.roots.iter().any(|r| r.path == gone && r.missing));
     app.focus = Focus::Explorer;
-    cursor_to(&mut app, id, &p);
-    app.handle_key(key(KeyCode::Enter));
-    assert!(app.explorer.section(id).unwrap().tree.children.is_empty());
     // The connection row and its state line take no file command: one notice each names the
     // connection, nothing is read.
     for row in [
@@ -3765,13 +3758,11 @@ mod ssh_snapshots {
             });
             for (lang, w, s) in &screens {
                 let rows = panel(s, *w);
-                // An offline row draws no server tree, neither under it nor as a section.
-                if name == "s1e_offline" {
-                    assert!(
-                        !rows.iter().any(|r| r.contains("server-only.txt")),
-                        "{lang:?} {w}: {rows:?}"
-                    );
-                }
+                // A down or reconnecting row draws no server tree, under it or as a section.
+                assert!(
+                    !rows.iter().any(|r| r.contains("server-only.txt")),
+                    "{lang:?} {w}: {rows:?}"
+                );
                 if name == "s1e_reconnecting" && *lang == Lang::En {
                     let want = if *w == 80 {
                         "  retry 2/3"
@@ -3928,6 +3919,9 @@ mod ssh_snapshots {
             ),
             ("host_key_check_failed", failed(Fail::HostKeyCheckFailed)),
             ("host_key_dns_mismatch", failed(Fail::HostKeyDnsMismatch)),
+            ("edited", failed(Fail::Edited)),
+            ("no_secret_password", failed(Fail::NoSecret(Password))),
+            ("no_secret_passphrase", failed(Fail::NoSecret(Passphrase))),
         ];
         // Four connections per screen keep the 80x24 panel readable.
         for chunk in states.chunks(4) {
@@ -4059,4 +4053,260 @@ mod ssh_snapshots {
         });
         let _ = (SshAction::Connect, SecretKind::Password);
     }
+}
+
+// ---- a place that is down shows only its connection's row ------------------------------------
+
+/// The SSH view with one connection, on `place`, in `state`.
+fn show_one(app: &mut App, place: PlaceId, state: crate::ssh_conn::model::ConnState) {
+    use crate::commands::explorer_ssh::{SshConn, SshView};
+    app.explorer.set_ssh(Some(SshView {
+        store_refused: None,
+        conns: vec![SshConn {
+            id: crate::ssh_conn::model::ConnId([7; 16]),
+            name: "web".into(),
+            user: None,
+            host: "example.com".into(),
+            state,
+            place: Some(place),
+        }],
+    }));
+}
+
+fn offline() -> crate::ssh_conn::model::ConnState {
+    crate::ssh_conn::model::ConnState::Failed {
+        fail: crate::ssh_conn::model::Fail::Offline,
+        details: None,
+    }
+}
+
+fn take_link(app: &mut App, place: PlaceId) -> SshState {
+    let live = std::mem::replace(
+        &mut app.places.ssh_mut(place).unwrap().state,
+        SshState::Disconnected { gave_up: false },
+    );
+    explorer::sync_places(app);
+    live
+}
+
+fn give_link(app: &mut App, place: PlaceId, live: SshState) {
+    app.places.ssh_mut(place).unwrap().state = live;
+    explorer::sync_places(app);
+}
+
+/// The rows from the SSH header on.
+fn ssh_tail(app: &App) -> Vec<String> {
+    let at = (app.explorer.rows.iter())
+        .position(|r| r.ssh == Some(SshRowKind::Header))
+        .expect("the SSH header");
+    placed_rows(app).split_off(at)
+}
+
+fn connection_row(app: &App) -> usize {
+    (app.explorer.rows.iter())
+        .position(|r| matches!(r.ssh, Some(SshRowKind::Connection(_))))
+        .expect("the connection row")
+}
+
+/// Adds the server folder `logs` as a second root of the SSH place.
+fn second_root(t: &mut TwoPlaces) -> PathBuf {
+    let logs = t.local.parent().unwrap().join("logs");
+    let on_server = t.server.parent().unwrap().join("logs");
+    fs::create_dir_all(&on_server).unwrap();
+    let remote = (t.app.places.ssh(t.ssh).unwrap().live().unwrap())
+        .remote
+        .clone();
+    vr_remote::fs::RemoteFs::new(remote)
+        .open_root(&logs)
+        .unwrap();
+    let ws = &mut t.app.places.ssh_mut(t.ssh).unwrap().ws;
+    ws.add_checked(logs.clone()).unwrap();
+    explorer::sync_places(&mut t.app);
+    logs
+}
+
+#[test]
+fn a_down_connection_shows_only_its_row() {
+    use crate::ssh_conn::model::{Busy, ConnState};
+    let mut t = two_places("bob@devbox", "devbox");
+    let logs = second_root(&mut t);
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    let up = ConnState::Connected { place: ssh };
+    show_one(app, ssh, up.clone());
+    app.focus = Focus::Explorer;
+    for dir in [w.join("src"), logs.clone()] {
+        if !app.explorer.is_expanded(row_of(app, ssh, &dir)) {
+            cursor_to(app, ssh, &dir);
+            app.handle_key(key(KeyCode::Enter));
+        }
+    }
+    let before = ssh_tail(app);
+    assert!(before.iter().any(|r| r.ends_with("b.rs")), "{before:?}");
+    assert!(before.iter().any(|r| r.ends_with("logs")), "{before:?}");
+
+    let live = take_link(app, ssh);
+    for (state, lines) in [
+        (up.clone(), 2),
+        (offline(), 3),
+        (ConnState::Busy(Busy::Reconnecting { n: 2 }), 3),
+        (ConnState::Idle, 2),
+    ] {
+        show_one(app, ssh, state.clone());
+        let rows = ssh_tail(app);
+        assert_eq!(rows.len(), lines, "{state:?}: {rows:?}");
+        assert!(
+            app.explorer.rows.iter().all(|r| r.place != ssh),
+            "{state:?}: {:?}",
+            placed_rows(app)
+        );
+    }
+    give_link(app, ssh, live);
+    show_one(app, ssh, up);
+    assert_eq!(ssh_tail(app), before);
+}
+
+#[test]
+fn a_reconnecting_connection_lists_no_tree() {
+    use crate::ssh_conn::model::{Busy, ConnState};
+    let mut t = two_places("bob@devbox", "devbox");
+    show_one(
+        &mut t.app,
+        t.ssh,
+        ConnState::Busy(Busy::Reconnecting { n: 1 }),
+    );
+    assert_eq!(ssh_tail(&t.app).len(), 3, "{:?}", ssh_tail(&t.app));
+}
+
+#[test]
+fn a_down_connection_hides_its_folders_and_no_other_places() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh) = (&mut t.app, t.ssh);
+    let other = app.places.test_add("alice@build-01");
+    app.places
+        .ssh_mut(other)
+        .unwrap()
+        .ws
+        .add_checked(PathBuf::from("/nonexistent/srv/other"))
+        .unwrap();
+    explorer::sync_places(app);
+    use crate::commands::explorer_ssh::{SshConn, SshView};
+    use crate::ssh_conn::model::{ConnId, ConnState};
+    let conn = |n: u8, name: &str, place, state| SshConn {
+        id: ConnId([n; 16]),
+        name: name.into(),
+        user: None,
+        host: "example.com".into(),
+        state,
+        place: Some(place),
+    };
+    let local = |app: &App| -> Vec<PathBuf> {
+        let own = app.explorer.place;
+        (app.explorer.rows.iter())
+            .filter(|r| r.place == own && !r.header && r.ssh.is_none())
+            .map(|r| r.path.clone())
+            .collect()
+    };
+    let local_before = local(app);
+    app.explorer.set_ssh(Some(SshView {
+        store_refused: None,
+        conns: vec![
+            conn(1, "web", other, offline()),
+            conn(2, "db", ssh, ConnState::Connected { place: ssh }),
+        ],
+    }));
+    let rows = placed_rows(app);
+    assert!(
+        app.explorer.rows.iter().all(|r| r.place != other),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.ends_with("server-only.txt")),
+        "{rows:?}"
+    );
+    assert_eq!(local(app), local_before);
+}
+
+#[test]
+fn the_cursor_on_a_dropped_folder_moves_to_its_connection_row() {
+    use crate::ssh_conn::model::ConnState;
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    let up = ConnState::Connected { place: ssh };
+    show_one(app, ssh, up.clone());
+    app.focus = Focus::Explorer;
+    cursor_to(app, ssh, &w.join("server-only.txt"));
+    app.handle_key(key(KeyCode::Enter));
+    let tabs = tab_paths(app);
+    app.focus = Focus::Explorer;
+    cursor_to(app, ssh, &w.join("src"));
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(app.explorer.sel_place, Some(ssh));
+
+    let live = take_link(app, ssh);
+    show_one(app, ssh, offline());
+    assert_eq!(
+        app.explorer.cursor,
+        connection_row(app),
+        "{:?}",
+        placed_rows(app)
+    );
+    assert!(app.explorer.selected.is_empty() && app.explorer.sel_place.is_none());
+    assert_eq!(tab_paths(app), tabs, "the file tab of the place stays");
+    // Keys and the pointer stop at the last drawn row.
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    assert_eq!(app.explorer.cursor, app.explorer.rows.len() - 1);
+    draw(app, 80, 24);
+    let end = app.explorer.rows.len();
+    let at = app.explorer.cursor;
+    click_row_at(app, end);
+    assert_eq!(app.explorer.cursor, at);
+    assert!(app.explorer.take_ssh_requests().is_empty());
+
+    app.explorer.cursor = connection_row(app);
+    give_link(app, ssh, live);
+    show_one(app, ssh, up);
+    assert_eq!(
+        app.explorer.cursor,
+        connection_row(app),
+        "{:?}",
+        placed_rows(app)
+    );
+    assert!(app.explorer.is_expanded(row_of(app, ssh, &w.join("src"))));
+}
+
+#[test]
+fn a_down_place_without_a_saved_connection_keeps_its_root_rows() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh) = (&mut t.app, t.ssh);
+    app.explorer
+        .set_ssh(Some(crate::commands::explorer_ssh::SshView {
+            store_refused: None,
+            conns: Vec::new(),
+        }));
+    let _live = take_link(app, ssh);
+    let rows: Vec<String> = (placed_rows(app).into_iter())
+        .filter(|r| r.starts_with('S'))
+        .collect();
+    assert_eq!(rows, [format!("S{} w", ssh.0)]);
+}
+
+/// The view can name the drop before the section's link is seen down (one tick apart).
+#[test]
+fn the_cursor_moves_to_the_connection_row_when_only_the_view_knows_of_the_drop() {
+    use crate::ssh_conn::model::ConnState;
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    show_one(app, ssh, ConnState::Connected { place: ssh });
+    cursor_to(app, ssh, &w.join("src"));
+    show_one(app, ssh, offline());
+    assert!(app.explorer.section(ssh).unwrap().live);
+    assert_eq!(
+        app.explorer.cursor,
+        connection_row(app),
+        "{:?}",
+        placed_rows(app)
+    );
 }

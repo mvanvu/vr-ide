@@ -14,10 +14,12 @@ use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyCode;
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{Terminal, backend::TestBackend};
 use vr_core::motion;
 use vr_remote::error::ConnectError;
@@ -39,7 +41,7 @@ use crate::remote::connect::Link;
 use crate::remote::lifecycle::{self, Leave, Tone};
 use crate::remote_connect_tests::{World, connect_to, run_until, world};
 use crate::slash_tests::key;
-use crate::ui::dialog::{DialogWidget, Outcome};
+use crate::ui::dialog::{ConfirmDialog, DialogWidget, Outcome};
 
 const TARGET: &str = "bob@h";
 /// What the test helper says its host is: never shown (SEC-R21).
@@ -425,8 +427,15 @@ fn lagging_tab(app: &mut App, id: PlaceId) {
     );
 }
 
-/// Puts a reconnect supervisor that never gets the link back on place `id`, kills its helper
-/// and waits for the give-up: the place is kept, its link is down.
+/// The question about the drop of place `id` comes and the user chooses Reconnect.
+fn agree(app: &mut App, id: PlaceId) {
+    settle(app, "the question", |a| asked(a) == Some(id));
+    assert_eq!(link_state(app, id), Some(LinkState::Stalled));
+    answer(app, 0);
+}
+
+/// Puts a reconnect supervisor that never gets the link back on place `id`, kills its helper,
+/// agrees to the reconnect and waits for the give-up: the place is kept, its link is down.
 fn drop_link_for_good(app: &mut App, id: PlaceId, handle: &ServerHandle) {
     {
         let SshState::Live(live) = &mut app.places.ssh_mut(id).unwrap().state else {
@@ -437,6 +446,7 @@ fn drop_link_for_good(app: &mut App, id: PlaceId, handle: &ServerHandle) {
         live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
     }
     handle.kill();
+    agree(app, id);
     settle(app, "the give-up", |a| {
         matches!(link_state(a, id), Some(LinkState::Failed(_)))
     });
@@ -492,6 +502,7 @@ fn remote_lifecycle_a_given_up_place_shows_disconnected_and_retries() {
         live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
     }
     fx.handle.kill();
+    agree(&mut app, fx.place);
     let reason = app.tf(
         "rlife.why_gave_up",
         &[("n", &vr_remote::supervisor::MAX_TRIES)],
@@ -524,6 +535,14 @@ fn remote_lifecycle_busy_counts_place_jobs() {
     app.run_command("file.open", CmdArgs::Path(fx.local.join("a.txt")));
     assert!(crate::place_jobs::pending(&app) > 0);
     assert!(crate::remote::busy(&app), "a server call is out");
+    let dialog = ConfirmDialog::new("t", "m", &["OK"]);
+    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::QuitTerminals);
+    assert!(
+        !crate::remote::busy(&app),
+        "the answer waits for the dialog"
+    );
+    app.dialog = None;
+    assert!(crate::remote::busy(&app));
     fx.handle.heal();
     settle(&mut app, "the open", |a| crate::place_jobs::pending(a) == 0);
     assert!(!crate::remote::busy(&app));
@@ -911,6 +930,7 @@ fn drop_shows_only_in_own_tabs() {
     supervise(&mut w.app, a, Hold { first: false });
     w.app.notices.clear();
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     let lost = w.app.tf("rlife.lost", &[("target", &"bob@h")]);
     run_until(&mut w.app, "bob@h's drop", |app| {
         link_state(app, a) == Some(LinkState::Reconnecting { n: 1 }) && notices(app).contains(&lost)
@@ -935,11 +955,9 @@ fn drop_shows_only_in_own_tabs() {
         "SSH: bob@h — disconnected, reconnecting (1/3)"
     );
     assert_eq!(seg.tone, Tone::Warning);
-    for id in [a, b] {
-        assert!(
-            w.app.explorer.section(id).is_some_and(|s| s.live),
-            "a drop is not a close"
-        );
+    for (id, live) in [(a, false), (b, true)] {
+        let section = w.app.explorer.section(id).expect("a drop is not a close");
+        assert_eq!(section.live, live, "offline until the link is back");
     }
 }
 
@@ -955,6 +973,7 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     let old = remote_of(&w.app, a);
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     run_until(&mut w.app, "bob@h's second try waiting", |app| {
         link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
     });
@@ -1015,6 +1034,7 @@ fn a_failed_place_is_filled_by_the_next_connect_of_its_target() {
             for h in w.fake.handles.lock().unwrap().iter() {
                 h.kill();
             }
+            agree(&mut w.app, id);
         },
         LinkState::Failed(FailReason::GaveUp),
     );
@@ -1259,6 +1279,7 @@ fn a_hung_master_and_supervisor_do_not_hold_the_close() {
         }
     }));
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     wait_until("the supervisor to hang on the master", || {
         entered.load(Ordering::Relaxed)
     });
@@ -1318,6 +1339,7 @@ fn closing_a_place_ends_a_handover_to_its_target() {
     let a = connect_place(&mut w, "bob@h");
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
+    agree(&mut w.app, a);
     run_until(&mut w.app, "bob@h's second try waiting", |app| {
         link_state(app, a) == Some(LinkState::Reconnecting { n: 2 })
     });
@@ -1364,4 +1386,413 @@ fn retry_on_a_closed_link_starts_nothing() {
         vec![PathBuf::from("/home/bob/proj")],
         "the place keeps its folder"
     );
+}
+
+// ---- the question after a drop (AC-5) ---------------------------------------------------------
+
+/// Its launches fail with an error worth retrying; every use is counted.
+struct Counted(Arc<AtomicUsize>);
+
+impl Connector for Counted {
+    fn master_alive(&mut self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    fn launch(&mut self, _: bool, _: &Stop) -> Attempt {
+        Attempt {
+            result: Err(ConnectError::HashMismatch),
+            installed: false,
+        }
+    }
+}
+
+/// Gives place `id` a supervisor whose tries are counted by the answer.
+fn count_tries(app: &mut App, id: PlaceId) -> Arc<AtomicUsize> {
+    let SshState::Live(live) = &mut app.places.ssh_mut(id).expect("the place").state else {
+        panic!("a live place");
+    };
+    let tries = Arc::new(AtomicUsize::new(0));
+    let fs = RemoteFs::new(live.remote.clone());
+    let sup = Supervisor::start(fs, Box::new(Counted(tries.clone())), Box::new(NoWait));
+    live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+    tries
+}
+
+/// The place the open question offers to reconnect.
+fn asked(app: &App) -> Option<PlaceId> {
+    match app.dialog.as_ref().map(|d| &d.action) {
+        Some(DialogAction::Reconnect(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Window passes long enough for a wrong reconnect or a second question to show.
+fn passes(app: &mut App) {
+    for _ in 0..30 {
+        app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One place whose link just dropped, its question open, and the count of its tries.
+fn dropped_and_asked() -> (TiedApp, Fixture, Arc<AtomicUsize>) {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    let tries = count_tries(&mut app, fx.place);
+    fx.handle.kill();
+    settle(&mut app, "the question", |a| asked(a) == Some(fx.place));
+    (app, fx, tries)
+}
+
+#[test]
+fn a_drop_shows_as_disconnected_and_esc_starts_nothing() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    let (_, message, buttons, selected) = confirm(&app);
+    assert!(message.contains(TARGET), "{message}");
+    assert_eq!(buttons, ["Reconnect", "Not now"]);
+    assert_eq!(selected, 1);
+    let lost = app.tf("rlife.lost", &[("target", &TARGET)]);
+    assert!(notices(&app).contains(&lost), "{}", notices(&app));
+    assert!(!app.explorer.section(fx.place).unwrap().live);
+    let seg = lifecycle::segment_for(&app, TARGET, &LinkState::Stalled);
+    assert_eq!(seg.tiers[0], format!("SSH: {TARGET} — disconnected"));
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    app.handle_key_at(esc, Instant::now() + Duration::from_secs(1));
+    passes(&mut app);
+    assert!(app.dialog.is_none());
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+    assert_eq!(link_state(&app, fx.place), Some(LinkState::Stalled));
+
+    // Retry on its header needs no second question, also after the tries ran out.
+    lifecycle::retry_place(&mut app, fx.place);
+    settle(&mut app, "the give-up", |a| {
+        assert_eq!(asked(a), None);
+        link_state(a, fx.place) == Some(LinkState::Failed(FailReason::GaveUp))
+    });
+    passes(&mut app);
+    assert!(app.dialog.is_none());
+    assert_eq!(tries.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_link_that_dropped_before_the_window_listened_is_asked_about() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    fx.handle.kill();
+    wait_until("the drop", || {
+        link_state(&app, fx.place) == Some(LinkState::Stalled)
+    });
+    let tries = count_tries(&mut app, fx.place);
+    settle(&mut app, "the question", |a| asked(a) == Some(fx.place));
+    let lost = app.tf("rlife.lost", &[("target", &TARGET)]);
+    assert!(notices(&app).contains(&lost), "{}", notices(&app));
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
+/// A drop and the reconnect after it reach a busy window in one pass: it says the link is back.
+#[test]
+fn a_drop_seen_together_with_its_reconnect_leaves_nothing_to_ask() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    count_tries(&mut app, fx.place);
+    let stalled = RemoteEvent::StateChanged(LinkState::Stalled);
+    lifecycle::apply(&mut app, fx.place, stalled);
+    lifecycle::apply(&mut app, fx.place, RemoteEvent::Reconnected);
+    passes(&mut app);
+    let back = app.tf("rlife.reconnected", &[("target", &TARGET)]);
+    let lost = app.tf("rlife.lost", &[("target", &TARGET)]);
+    let said = notices(&app);
+    assert!(said.contains(&back) && !said.contains(&lost), "{said}");
+    assert!(app.dialog.is_none());
+}
+
+/// A link that drops again while its reconnect ends is asked about again: the end of that
+/// reconnect does not hide the new drop.
+#[test]
+fn a_drop_during_the_reconnect_is_asked_about_again() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    answer(&mut app, 1);
+    let stalled = RemoteEvent::StateChanged(LinkState::Stalled);
+    lifecycle::apply(&mut app, fx.place, stalled);
+    lifecycle::apply(&mut app, fx.place, RemoteEvent::Reconnected);
+    settle(&mut app, "the second question", |a| {
+        asked(a) == Some(fx.place)
+    });
+    let back = app.tf("rlife.reconnected", &[("target", &TARGET)]);
+    assert!(!notices(&app).contains(&back), "{}", notices(&app));
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn two_dropped_places_are_asked_about_one_after_the_other() {
+    let mut w = Tied(world(true));
+    let a = connect_place(&mut w, "bob@h");
+    let b = connect_place(&mut w, "alice@h");
+    let of_a = count_tries(&mut w.app, a);
+    let of_b = count_tries(&mut w.app, b);
+    for h in w.fake.handles.lock().unwrap().iter() {
+        h.kill();
+    }
+    run_until(&mut w.app, "both drops and a question", |app| {
+        [a, b].map(|p| link_state(app, p)) == [Some(LinkState::Stalled), Some(LinkState::Stalled)]
+            && asked(app).is_some()
+    });
+    let first = asked(&w.app).unwrap();
+    let (other, of_first, of_other) = if first == a {
+        (b, of_a, of_b)
+    } else {
+        (a, of_b, of_a)
+    };
+    answer(&mut w.app, 0);
+    run_until(&mut w.app, "the question of the other place", |app| {
+        link_state(app, first) == Some(LinkState::Failed(FailReason::GaveUp))
+            && asked(app) == Some(other)
+    });
+    assert_eq!(of_first.load(Ordering::SeqCst), 3);
+    answer(&mut w.app, 1);
+    passes(&mut w.app);
+    assert!(w.app.dialog.is_none());
+    assert_eq!(
+        of_other.load(Ordering::SeqCst),
+        0,
+        "only the place agreed to"
+    );
+    assert_eq!(link_state(&w.app, other), Some(LinkState::Stalled));
+}
+
+#[test]
+fn the_question_waits_for_an_open_dialog_and_palette() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    count_tries(&mut app, fx.place);
+    app.run_command("nav.goto_line", CmdArgs::None);
+    key(&mut app, KeyCode::Char('7'));
+    let prompt = format!("{:?}", app.dialog.as_ref().expect("the prompt").widget);
+    fx.handle.kill();
+    settle(&mut app, "the drop", |a| {
+        !a.explorer.section(fx.place).unwrap().live
+    });
+    app.tick(Instant::now() + Duration::from_secs(5));
+    let now = format!("{:?}", app.dialog.as_ref().expect("the prompt").widget);
+    assert_eq!(now, prompt, "the prompt and its text stay");
+    app.dialog = None;
+    crate::commands::palette::open(&mut app);
+    app.tick(Instant::now() + Duration::from_secs(10));
+    assert!(app.dialog.is_none(), "not over the palette");
+    crate::commands::palette::close(&mut app);
+    settle(&mut app, "the question", |a| asked(a) == Some(fx.place));
+}
+
+/// Keys typed for the text when the link drops never answer: the question waits for a pause, and
+/// its guard ignores what still comes.
+#[test]
+fn keys_typed_for_the_text_never_answer_the_question() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    let tries = count_tries(&mut app, fx.place);
+    fx.handle.kill();
+    wait_until("the drop", || {
+        link_state(&app, fx.place) == Some(LinkState::Stalled)
+    });
+    let t0 = Instant::now();
+    let after = |ms| t0 + Duration::from_millis(ms);
+    let press = |app: &mut App, code, at| {
+        app.handle_key_at(KeyEvent::new(code, KeyModifiers::NONE), at);
+    };
+    press(&mut app, KeyCode::Char('x'), t0);
+    crate::remote::tick(&mut app, t0);
+    press(&mut app, KeyCode::Char('y'), after(900));
+    crate::remote::tick(&mut app, after(900));
+    crate::remote::tick(&mut app, after(1800));
+    assert!(app.dialog.is_none(), "the user is still typing");
+    assert!(crate::remote::busy(&app), "the loop looks again soon");
+    crate::remote::tick(&mut app, after(1900));
+    assert_eq!(asked(&app), Some(fx.place));
+    // The guard runs from the moment the question opened, at t0 or later.
+    for code in [
+        KeyCode::Char('z'),
+        KeyCode::Enter,
+        KeyCode::Left,
+        KeyCode::Enter,
+    ] {
+        press(&mut app, code, after(100));
+    }
+    assert_eq!(asked(&app), Some(fx.place), "nothing was answered");
+    assert_eq!(confirm(&app).3, 1);
+    // Past the guard Enter takes the default: Not now.
+    press(
+        &mut app,
+        KeyCode::Enter,
+        Instant::now() + Duration::from_secs(2),
+    );
+    assert!(app.dialog.is_none());
+    passes(&mut app);
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
+/// The question never opens while a mouse button is held: the release belongs to the drag, which
+/// copies with it. It opens once the button was up for the pause; a release that never reached
+/// the window counts with the next motion without a button or with the loss of the focus.
+#[test]
+fn the_question_waits_for_the_end_of_a_mouse_drag() {
+    let left = MouseButton::Left;
+    for end in ["release", "motion", "off the window", "focus lost"] {
+        let (app, fx) = window(&[("a.txt", "some text\n")]);
+        let mut app = TiedApp(app);
+        open(&mut app, &fx.local.join("a.txt"));
+        status_row(&mut app, 100);
+        count_tries(&mut app, fx.place);
+        fx.handle.kill();
+        wait_until("the drop", || {
+            link_state(&app, fx.place) == Some(LinkState::Stalled)
+        });
+        let area = app.layout.editor;
+        let t0 = Instant::now();
+        let after = |ms| t0 + Duration::from_millis(ms);
+        let mouse = |app: &mut App, kind, (column, row), at| {
+            let modifiers = KeyModifiers::NONE;
+            let ev = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            };
+            app.handle_mouse_at(ev, at);
+        };
+        let at = (area.x + 8, area.y);
+        mouse(&mut app, MouseEventKind::Down(left), at, t0);
+        crate::remote::tick(&mut app, t0);
+        let to = (at.0 + 3, at.1);
+        mouse(&mut app, MouseEventKind::Drag(left), to, after(500));
+        crate::remote::tick(&mut app, after(500));
+        crate::remote::tick(&mut app, after(5000));
+        assert!(app.dialog.is_none(), "{end}: the button is held");
+        assert!(!crate::remote::busy(&app), "{end}: no fast polling");
+        assert!(app.dragging);
+        let off = crate::divider::OFF_WINDOW;
+        match end {
+            "release" => {
+                mouse(&mut app, MouseEventKind::Up(left), to, after(5000));
+                assert!(!app.dragging, "the drag got its release");
+            }
+            "motion" => mouse(&mut app, MouseEventKind::Moved, at, after(5000)),
+            "off the window" => {
+                mouse(&mut app, MouseEventKind::Moved, (off, off), after(5000));
+            }
+            _ => {
+                crate::event_loop::step(
+                    &mut Terminal::new(TestBackend::new(100, 24)).unwrap(),
+                    &mut crate::frontend::tests::FakeFrontend::default(),
+                    &mut Default::default(),
+                    &mut app,
+                    [Event::FocusLost],
+                    after(5000),
+                )
+                .unwrap();
+            }
+        }
+        crate::remote::tick(&mut app, after(5900));
+        assert!(app.dialog.is_none(), "{end}: right after the release");
+        crate::remote::tick(&mut app, after(6100));
+        assert_eq!(asked(&app), Some(fx.place), "{end}");
+    }
+}
+
+#[test]
+fn the_question_goes_away_with_its_place_and_with_the_window() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    crate::window_frontend::request_quit(&mut app);
+    assert_eq!(asked(&app), None);
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+
+    let (mut app, fx2, tries2) = dropped_and_asked();
+    lifecycle::disconnect_place(&mut app, fx2.place);
+    assert!(app.dialog.is_none());
+
+    // An answer that comes after its place went away, or after its link ended, starts nothing.
+    lifecycle::answer_reconnect(&mut app, fx2.place);
+    let (mut app, fx3, tries3) = dropped_and_asked();
+    remote_of(&app, fx3.place).shutdown(true);
+    answer(&mut app, 0);
+    passes(&mut app);
+    assert!(app.dialog.is_none());
+    for t in [tries, tries2, tries3] {
+        assert_eq!(t.load(Ordering::SeqCst), 0);
+    }
+    drop(fx);
+}
+
+#[test]
+fn a_question_that_another_dialog_replaced_is_asked_again() {
+    let (mut app, fx, tries) = dropped_and_asked();
+    let other = ConfirmDialog::new("t", "m", &["OK"]);
+    app.open_dialog(DialogWidget::Confirm(other), DialogAction::QuitTerminals);
+    assert_eq!(asked(&app), None);
+    app.dialog = None;
+    settle(&mut app, "the question again", |a| {
+        asked(a) == Some(fx.place)
+    });
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+}
+
+/// The real drop: the link is stalled while the question is open, then given up, with the place
+/// kept live in the window; its folders draw no row of their own either time.
+#[test]
+fn a_dropped_link_leaves_only_the_connection_row() {
+    use crate::commands::explorer_ssh::{SshConn, SshRowKind, SshView};
+    use crate::ssh_conn::model::{ConnId, ConnState, Fail};
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    let place = fx.place;
+    crate::commands::explorer::ensure_loaded(&mut app);
+    let show = |app: &mut App, state| {
+        app.explorer.set_ssh(Some(SshView {
+            store_refused: None,
+            conns: vec![SshConn {
+                id: ConnId([1; 16]),
+                name: "web".into(),
+                user: None,
+                host: "example.com".into(),
+                state,
+                place: Some(place),
+            }],
+        }));
+    };
+    let folder_rows = |app: &App| {
+        (app.explorer.rows.iter())
+            .filter(|r| r.place == place && !r.header)
+            .count()
+    };
+    let has_row = |app: &App| {
+        (app.explorer.rows.iter()).any(|r| r.ssh == Some(SshRowKind::Connection(ConnId([1; 16]))))
+    };
+    show(&mut app, ConnState::Connected { place });
+    assert!(folder_rows(&app) > 0, "listed while up");
+    {
+        let SshState::Live(live) = &mut app.places.ssh_mut(place).unwrap().state else {
+            panic!("live");
+        };
+        let fs = RemoteFs::new(live.remote.clone());
+        let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+        live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+    }
+    fx.handle.kill();
+    settle(&mut app, "the question", |a| asked(a) == Some(place));
+    crate::commands::explorer::sync_places(&mut app);
+    assert_eq!(folder_rows(&app), 0, "while the question is open");
+    assert!(has_row(&app));
+    answer(&mut app, 0);
+    settle(&mut app, "the give-up", |a| {
+        matches!(link_state(a, place), Some(LinkState::Failed(_)))
+    });
+    crate::commands::explorer::sync_places(&mut app);
+    let offline = ConnState::Failed {
+        fail: Fail::Offline,
+        details: None,
+    };
+    show(&mut app, offline);
+    assert_eq!(folder_rows(&app), 0, "offline");
+    assert!(has_row(&app));
 }

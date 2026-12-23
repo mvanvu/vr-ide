@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ssh_dialogs_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ web-prod: connection edited ─────────────────────────────────┐        "
+"        │ This saved connection was edited, and vr-ide did not sign in │        "
+"        │ with the old details. Choose Connect to use the new details. │        "
+"        │ If they name another host, user or port, any open tabs of    │        "
+"        │ the old server close and their unsaved text is kept in the   │        "
+"        │ recovery folder.                                             │        "
+"        │                                                              │        "
+"        │ ssh said: ssh: connect failed                                │        "
+"        │                                                              │        "
+"        │ [Close]                                                      │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

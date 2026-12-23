@@ -24,7 +24,7 @@ mod fs_conformance {
         ClientMsg, DirEntry, EntryKind, Event, Expect, FileStat, FsWire, Request, Response,
         RpcError, ServerMsg, Stamp, Token, WatchItem, WatchMode,
     };
-    use vr_remote::fs::{FsFailure, RemoteFs, doc_failure, failure};
+    use vr_remote::fs::{FsFailure, RemoteFs, Resent, doc_failure, failure};
     use vr_remote::remote::Remote;
     use vr_remote::session::SessionOptions;
     use vr_remote::testkit;
@@ -1424,12 +1424,20 @@ mod fs_conformance {
             other => panic!("{other:?}"),
         };
         match kind {
-            io::ErrorKind::NotConnected => assert_eq!(
-                place.remote().state(),
-                vr_remote::remote::LinkState::Failed(vr_remote::remote::FailReason::Protocol(
-                    vr_remote::error::Violation::OverDataLimit { stream: id }
-                ))
-            ),
+            io::ErrorKind::NotConnected => {
+                // The session fails its calls before it tells the place of its end.
+                let until = Instant::now() + T;
+                while place.remote().state() == vr_remote::remote::LinkState::Connected {
+                    assert!(Instant::now() < until, "the place was not told");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(
+                    place.remote().state(),
+                    vr_remote::remote::LinkState::Failed(vr_remote::remote::FailReason::Protocol(
+                        vr_remote::error::Violation::OverDataLimit { stream: id }
+                    ))
+                );
+            }
             io::ErrorKind::OutOfMemory => {}
             _ => panic!("{r:?}"),
         }
@@ -1551,6 +1559,67 @@ mod fs_conformance {
         assert_eq!(place.lost_saves(), 0);
     }
 
+    /// A lost save of `/w/a.txt` sent again and answered with `answer` (`None`: never), then the
+    /// file looked at: it has the lost save, or the text before it. What was told, and how many
+    /// saves are kept.
+    #[allow(clippy::type_complexity)]
+    fn resend_that_fails(
+        answer: Option<RpcError>,
+        landed: bool,
+    ) -> (Vec<(PathBuf, Result<Resent, DocError>)>, usize, [u8; 32]) {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, before) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (_doc, first, body) = lose_a_save(&place, &mut f, doc);
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.resend_lost_saves());
+        let (id, again, _) = f.write_past_cancels();
+        assert_eq!(again, first);
+        if let Some(e) = answer {
+            f.res(id, Err(e));
+        }
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+        let saved = token_of(&body, 9);
+        let now = if landed { saved } else { before };
+        f.res(id, Ok(Response::Token(now)));
+        (t.join().unwrap(), place.lost_saves(), saved.sha256)
+    }
+
+    fn disk_full() -> RpcError {
+        RpcError::Io {
+            kind: 0,
+            msg: "no space left".into(),
+        }
+    }
+
+    #[test]
+    fn lost_save_that_landed_is_told_although_sending_it_again_fails() {
+        for answer in [Some(disk_full()), Some(RpcError::Denied), None] {
+            let (r, kept, sha256) = resend_that_fails(answer.clone(), true);
+            assert!(
+                matches!(&r[..], [(_, Ok(Resent::Own(s)))] if *s == sha256),
+                "{answer:?}: {r:?}"
+            );
+            assert_eq!(kept, 0, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn lost_save_that_cannot_be_sent_again_stays_known() {
+        for answer in [Some(disk_full()), Some(RpcError::Denied), None] {
+            let (r, kept, _) = resend_that_fails(answer.clone(), false);
+            assert!(
+                matches!(
+                    &r[..],
+                    [(_, Err(DocError::Io(_) | DocError::PermissionDenied(_)))]
+                ),
+                "{answer:?}: {r:?}"
+            );
+            assert_eq!(kept, 1, "{answer:?}");
+        }
+    }
+
     #[test]
     fn lost_saves_keep_one_per_path_and_a_newer_save_drops_it() {
         let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
@@ -1578,6 +1647,185 @@ mod fs_conformance {
         );
         saver.join().unwrap().unwrap();
         assert_eq!(place.lost_saves(), 0);
+    }
+
+    /// Two saves of `/w/a.txt` lost one after the other, then the resend refused: the helper has
+    /// other bytes than the kept save expects. The resend's thread, after the `Hash` it then
+    /// asks, whose stream comes with it.
+    #[allow(clippy::type_complexity)]
+    fn refuse_the_second_lost_save(
+        place: &RemoteFs,
+        f: &mut Fake,
+    ) -> (
+        u32,
+        Vec<u8>,
+        thread::JoinHandle<Vec<(PathBuf, Result<Resent, DocError>)>>,
+    ) {
+        let (mut doc, _) = open_fake_doc(place, f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (mut doc, _, first) = lose_a_save(place, f, doc);
+        type_at_end(&mut doc, "three\n");
+        let (_, _, second) = lose_a_save(place, f, doc);
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.resend_lost_saves());
+        let (id, _, body) = f.write_past_cancels();
+        assert_eq!(body, second, "the newest");
+        f.res(id, Err(RpcError::Conflict { current: None }));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+        (id, first, t)
+    }
+
+    #[test]
+    fn lost_save_replaces_an_older_lost_one_that_landed() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (id, first, t) = refuse_the_second_lost_save(&place, &mut f);
+        let landed = token_of(&first, 7);
+        f.res(id, Ok(Response::Token(landed)));
+        let (id, req, body) = f.write_past_cancels();
+        assert!(
+            matches!(&req, Request::Write { expect: Expect::Token(t), .. } if *t == landed),
+            "{req:?}"
+        );
+        assert_eq!(body, b"one\ntwo\nthree\n");
+        f.res(
+            id,
+            Ok(Response::Written {
+                token: token_of(&body, 9),
+            }),
+        );
+        let r = t.join().unwrap();
+        let sha256 = token_of(&body, 9).sha256;
+        assert!(
+            matches!(&r[..], [(_, Ok(Resent::Own(s)))] if *s == sha256),
+            "{r:?}"
+        );
+        assert_eq!(place.lost_saves(), 0);
+    }
+
+    #[test]
+    fn lost_save_is_not_sent_over_bytes_no_lost_save_had() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (id, first, t) = refuse_the_second_lost_save(&place, &mut f);
+        // As long as the older lost save.
+        let theirs = first.to_ascii_uppercase();
+        f.res(id, Ok(Response::Token(token_of(&theirs, 7))));
+        let r = t.join().unwrap();
+        assert!(
+            matches!(&r[..], [(_, Err(DocError::ChangedOnDisk))]),
+            "{r:?}"
+        );
+        assert_eq!(place.lost_saves(), 0);
+    }
+
+    /// A reloaded tab does not hold the lost save's edits: its bytes on the helper are a change
+    /// like any other.
+    #[test]
+    fn lost_save_is_not_taken_for_own_once_the_file_was_reloaded() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, _) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (mut doc, _, lost) = lose_a_save(&place, &mut f, doc);
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.reload_doc(&mut doc).map(|()| doc));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Read { .. }), "{req:?}");
+        assert_eq!(place.lost_saves(), 1, "kept until the file was read");
+        f.data(id, b"one\n");
+        let token = token_of(b"one\n", 1);
+        let outside = false;
+        f.res(id, Ok(Response::ReadDone { token, outside }));
+        let mut doc = t.join().unwrap().unwrap();
+        assert_eq!(place.lost_saves(), 0);
+        type_at_end(&mut doc, "other\n");
+        let pl = place.clone();
+        let saver = thread::spawn(move || pl.save_doc(&mut doc, SaveHow::Checked).map(|_| ()));
+        let (id, _, _) = f.write_past_cancels();
+        f.res(id, Err(RpcError::Conflict { current: None }));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+        f.res(id, Ok(Response::Token(token_of(&lost, 7))));
+        let r = saver.join().unwrap();
+        assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
+    }
+
+    /// The opening sends the lost save again, and then cannot read the file: nobody was told of
+    /// that text yet, so the save stays known.
+    #[test]
+    fn lost_save_stays_when_the_file_cannot_be_read_after_it() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, _) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (mut doc, first, lost) = lose_a_save(&place, &mut f, doc);
+        let (pl, path) = (place.clone(), PathBuf::from("/w/a.txt"));
+        let t = thread::spawn(move || pl.open_doc(&path, 1 << 20, false).map(|_| ()));
+        let (id, again, _) = f.write_past_cancels();
+        assert_eq!(again, first);
+        let token = token_of(&lost, 7);
+        f.res(id, Ok(Response::Written { token }));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Read { .. }), "{req:?}");
+        f.res(id, Err(RpcError::Busy("too many reads".into())));
+        assert!(t.join().unwrap().is_err());
+        assert_eq!(place.lost_saves(), 1);
+        doc.buffer.undo();
+        assert!(!doc.is_modified());
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.check_doc(&mut doc));
+        let (id, req) = f.req_past_cancels();
+        assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+        f.res(id, Ok(Response::Token(token)));
+        assert_eq!(t.join().unwrap(), vr_core::DiskState::ChangedOnDisk);
+    }
+
+    /// The opening fails at the deadline, and the next one is not held up by it.
+    #[test]
+    fn lost_save_sent_by_an_opening_that_gets_no_answer_does_not_hold_the_file() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, _) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (_, first, _) = lose_a_save(&place, &mut f, doc);
+        for _ in 0..2 {
+            let (pl, path) = (place.clone(), PathBuf::from("/w/a.txt"));
+            let t = thread::spawn(move || pl.open_doc(&path, 1 << 20, false).map(|_| ()));
+            let (_, again, _) = f.write_past_cancels();
+            assert_eq!(again, first);
+            let r = t.join().unwrap();
+            assert!(
+                matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+                "{r:?}"
+            );
+            assert_eq!(place.lost_saves(), 1);
+        }
+    }
+
+    /// The server's version is the lost save when it is hashed, and another one when the save is
+    /// sent over it.
+    #[test]
+    fn lost_save_replaced_by_someone_else_after_the_hash_asks() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, _) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (mut doc, _, lost) = lose_a_save(&place, &mut f, doc);
+        type_at_end(&mut doc, "three\n");
+        let pl = place.clone();
+        let saver = thread::spawn(move || pl.save_doc(&mut doc, SaveHow::Checked).map(|_| ()));
+        let theirs = lost.to_ascii_uppercase();
+        let mut expected = Vec::new();
+        for now in [token_of(&lost, 7), token_of(&theirs, 8)] {
+            let (id, req, _) = f.write_past_cancels();
+            let Request::Write { expect, .. } = req else {
+                panic!("expected Write, got {req:?}")
+            };
+            expected.push(expect);
+            f.res(id, Err(RpcError::Conflict { current: None }));
+            let (id, req) = f.req_past_cancels();
+            assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+            f.res(id, Ok(Response::Token(now)));
+        }
+        assert_eq!(expected[1], Expect::Token(token_of(&lost, 7)));
+        let r = saver.join().unwrap();
+        assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
     }
 
     #[test]

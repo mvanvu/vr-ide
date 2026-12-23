@@ -17,15 +17,16 @@ The **project root** is the folder the explorer shows. Search and Go to File wor
 
 ### Welcome screen
 
-With no file open you see your project, the keys to start with, your recent workspaces, recent files and a resource monitor. A terminal in the bottom panel does not hide it.
+With no file open and the Explorer and Changes hidden, a welcome screen shows your project, the keys to start with, your recent workspaces and files and a resource monitor.
+It stays with the terminal panel, but hides when the find box is open next to it.
 
 ## Starting without a folder
 
 `vr-ide --session` with no saved session starts with no folder.
 
-- Click `+ Add workspace` (welcome screen or explorer) to pick a folder.
+- Click `+ Add workspace` (Explorer or welcome screen) to pick a folder.
 - Terminals start in your home folder.
-- Search, replace, New File and New Folder ask you to add a folder first (`+ Add workspace` on the welcome screen).
+- Search, replace, New File and New Folder ask you to add a folder first (`+ Add workspace` in the Explorer).
 
 ### Folder picker
 
@@ -62,7 +63,7 @@ The welcome screen lists your saved SSH hosts under the recent workspaces, one p
 
 ### Moving with the keyboard
 
-With no file open, `up` and `down` move through the workspace and host lines and `enter` opens the selected one. A list longer than the screen scrolls as you move.
+On the welcome screen, `up` and `down` move through the workspace and host lines and `enter` opens the selected one. A list longer than the screen scrolls as you move.
 
 ### Recent workspaces
 
@@ -159,9 +160,8 @@ If an open file changes on disk:
 
 ``ctrl+` `` opens a terminal panel running your `$SHELL` in the project root. Press it again to hide the panel; shells keep running.
 
-- A focused terminal gets every key. vr-ide keeps only ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (size), `F11` (full screen), `ctrl+n` (new terminal), `ctrl+w` (close), `ctrl+shift+a` (agent tab) and `ctrl+up` / `ctrl+down` (previous / next command).
+- A focused terminal gets every key. vr-ide keeps only ``ctrl+` ``, `F1`, `ctrl+f7` (panel position), `ctrl+f8` / `ctrl+f9` (size), `F11` (full screen), `ctrl+n` (new terminal), `ctrl+w` (close) and `ctrl+up` / `ctrl+down` (previous / next command).
 - `+` after the tabs opens a terminal; `x` closes one. `f8` / `shift+f8` switch tabs. Drag a tab to reorder.
-- `ctrl+shift+a` opens your coding agent (setting `agent.command`, default `claude`) in its own tab in the project folder. Press it again to come back to that tab. In an SSH workspace the agent runs on the server. The tab is named after the command's first word. If the command is not found, the tab shows your shell's own message.
 - `/term right` / `/term bottom` move the panel. `terminal_position = "right"` keeps it.
 - `F11` gives the terminal the whole window; press it again to restore.
 - In bash and zsh, a mark left of each prompt shows how the command ended: blue dot for success, red `×` for an error, a ring while it runs. Point at a mark to see when it ran, how long it took and its exit code.
@@ -172,6 +172,8 @@ If an open file changes on disk:
 - Double click selects a word, triple click a line. The selection stays put while output scrolls.
 - `ctrl+shift+c` copies, `ctrl+shift+v` pastes.
 - In programs that use the mouse, a drag goes to the program. Hold `shift` to select instead.
+- A program can copy to your clipboard with OSC 52, also over SSH. It can never read it. A text over 1 MiB is refused.
+- A copy that fails shows a notice.
 - In a plain terminal, ``ctrl+` `` arrives as `ctrl+space`. Set `terminal_pass_nul = true` if a program needs `ctrl+space`.
 
 ### Links in terminal tabs

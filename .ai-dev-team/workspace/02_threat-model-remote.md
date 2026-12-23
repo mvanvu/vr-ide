@@ -5,7 +5,7 @@ Task R-TM. Inputs: `00_research.md` (option 2 "phased", chosen in D16), `00_rese
 (`../workspace_20261127-2224/02_threat-model.md`, `../workspace_20261128-0608/02_threat-model.md`), the FR-25
 `/ssh` model (`../workspace_20261127-1402/02_threat-model_SSH.md`, SEC-S1..S18), README "SSH sessions".
 Code read only to anchor existing seams: `crates/vr-git/src/cmd.rs` (env_clear + forced config list),
-`crates/vr-term/src/terminal.rs` (`Osc52::Disabled`), `crates/vr-ide/src/recovery.rs` (`entry_name`, `clean`),
+`crates/vr-term/src/terminal.rs` (`Osc52::OnlyCopy`), `crates/vr-ide/src/recovery.rs` (`entry_name`, `clean`),
 `crates/vr-ide/src/ui/safe_text.rs` (`sanitize`). No plan exists yet; components are named after the brief.
 
 Setting: a local editor (window or TUI) drives a helper `vr-server` on a Linux host over the stdio of the
@@ -16,7 +16,8 @@ user's system `ssh`. No listener on either side, no public flow.
   world-readable files, see `ps` argv of every process.
 - **RA2 a compromised or hostile server** (or its root): controls every byte the helper sends. **The server is
   untrusted to the client**: it may read and corrupt the user's remote files (out of scope), but must never
-  gain local code execution, local file read/write, local clipboard, local credentials or a fake vr-ide UI.
+  gain local code execution, local file read/write, a read of the local clipboard, local credentials or a fake
+  vr-ide UI. It can replace the clipboard's content (accepted risk, D-FIX5-1).
 - **RA3 untrusted workspace content on the server** (cloned repo, agent output): symlinks out of the root
   (`evil -> ~/.ssh`), FIFOs, `/proc` links, huge files, control/BIDI file names, git config/hooks, a `git`
   or `claude` in the repo.
@@ -76,7 +77,7 @@ helper crosses into the client as untrusted input.
 | RT-13 | RF9 | Endless reconnect/reinstall loops; auto-reconnect or session restore re-runs a line with `ProxyCommand`/`LocalCommand` without the user. | D/E | M | M | medium | R17 |
 | RT-14 | RF7 | Agent/terminal spawned through a shell string, a relative PATH entry (`./claude` in repo), or with local env (`CLAUDE_CONFIG_DIR`, API keys, `SSH_AUTH_SOCK` path) sent over the wire; local claude/codex tokens copied. | E/I | M | H | high | R18, R19 |
 | RT-15 | RF7/RF9 | Orphan shells and agents keep running and spending tokens after drop/close; descendants escape the process group with `setsid`; zombie helper when EOF never arrives. | D | H | M | medium | R20 |
-| RT-16 | RF7 | Remote PTY output abuses the client: OSC 52 clipboard write/read, OSC 9/777 notifications, title spoofing `[SSH: other]`, drawing vr-ide's last row. | S/I | M | M | medium | R21 |
+| RT-16 | RF7 | Remote PTY output abuses the client: OSC 52 clipboard read (refused) or an oversized write (bounded), OSC 9/777 notifications, title spoofing `[SSH: other]`, drawing vr-ide's last row. Accepted risk (D-FIX5-1): a server can replace the clipboard's content with OSC 52. | S/I | M | M | medium | R21 |
 | RT-17 | RF8 | Generic "run git with argv" RPC → `-c core.sshCommand=`, `--upload-pack`, hooks, `core.fsmonitor` from a hostile repo → code exec on the server as the user; search walks out of root through dir symlinks; unbounded results/CPU. | E/D | M | H | high | R22, R23 |
 | RT-18 | RF1 | ControlMaster socket in a world-readable/`/tmp` dir, path > sun_path, socket left alive after crash, vr-ide's `-o ControlPath` silently overriding the user's own, forwarding options added (`-A`, `-L/-R/-D`), hidden auth prompts on background channels, host-key checks weakened. | E/I | M | H | high | R24, R25 |
 | RT-19 | all | Logs/notices/crash dumps on either side hold file content, search queries, env, ssh argv, pre-sentinel rc output with secrets. | I | M | M | medium | R26 |
@@ -162,7 +163,8 @@ without it. Non-blockers must be covered before phase-1 sign-off.
 - **SEC-R7 (server cannot command the client) — blocker.** The protocol has no server→client request type: the
   server only answers client requests and pushes events on channels the client opened (pty-N, agent-N, watch).
   No event or response makes the client run a local program, open a local path, open a URL, write the
-  clipboard, change settings, or install/upgrade anything. Hello fields (versions, arch, install id) must match
+  clipboard (one exception: an OSC 52 write in terminal output, SEC-R21, D-FIX5-1), change settings, or
+  install/upgrade anything. Hello fields (versions, arch, install id) must match
   exact expected values (exact version and protocol number, D10/A8): mismatch → reinstall once, then Failed.
   Verify: protocol enum review test (exhaustive match listing allowed server→client variants); fuzzed event
   streams against the client with a local-fs spy → zero local fs writes and zero spawns.
@@ -264,11 +266,14 @@ without it. Non-blockers must be covered before phase-1 sign-off.
   → after 60 s + 10 s (fake clock seam where possible) no process of that session remains; close-window test →
   quit-guard text lists "2 remote terminals, 1 agent".
 - **SEC-R21 (remote output stays inside the session) — non-blocker.** Remote PTY and agent tabs keep the
-  existing emulator rules: OSC 52 disabled (read and write), notifications through SEC-14, titles sanitized and
+  existing emulator rules: OSC 52 writes allowed, at most 1 MiB a text; OSC 52 reads refused everywhere, with no
+  reply to the program (D-FIX5-1; accepted risk: a server can replace the clipboard's content); notifications
+  through SEC-14, titles sanitized and
   capped and never used for the `[SSH: host]` title or the status row, which vr-ide draws from the validated
   destination (SEC-2/SEC-S12) and the hello's place; the last row stays vr-ide's.
-  Verify: remote fake prints OSC 52 set/query, OSC 0 `[SSH: bank]`, OSC 9 with ESC → clipboard spy untouched,
-  title/status snapshot shows the real host.
+  Verify: remote fake prints OSC 52 set/query, OSC 0 `[SSH: bank]`, OSC 9 with ESC → clipboard spy holds the text
+  that was set, the query gets no reply, a text over 1 MiB leaves the spy unchanged, title/status snapshot shows
+  the real host.
 
 ### Search / git through the helper
 - **SEC-R22 (typed git operations with the existing hardening) — blocker.** The helper exposes typed read-only

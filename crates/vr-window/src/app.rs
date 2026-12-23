@@ -66,13 +66,14 @@ pub struct Step {
     pub next_wake: Duration,
 }
 
-/// The mouse pointer over the window: the text I-beam it rests on, or over a divider the cursor
-/// VS Code's sash uses (`sash.css`): `ew-resize` / `ns-resize` (`col-resize` / `row-resize` on
+/// The mouse pointer over the window: the text I-beam it rests on, the hand over what a click
+/// acts on, or over a divider the cursor VS Code's sash uses (`sash.css`): `ew-resize` / `ns-resize` (`col-resize` / `row-resize` on
 /// macOS) and, when the divider cannot move further one way, the arrow of the other way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Pointer {
     #[default]
     Text,
+    Hand,
     EwResize,
     NsResize,
     EResize,
@@ -89,6 +90,7 @@ impl Pointer {
     pub fn icon(self) -> CursorIcon {
         match self {
             Self::Text => CursorIcon::Text,
+            Self::Hand => CursorIcon::Pointer,
             Self::EwResize => CursorIcon::EwResize,
             Self::NsResize => CursorIcon::NsResize,
             Self::EResize => CursorIcon::EResize,

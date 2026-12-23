@@ -7,6 +7,8 @@ Inputs: 01_spec-ssh2.md (AC-1..14), 02_threat-model-ssh2.md (SEC-S2-1..30), revi
 Skills: ai-dev-team:ui-ux-design (design-gate.md, authentic-design.md, ease-of-use.md).
 platforms: vr-ide's own native window and `--tui` (ratatui cells; same layout in both).
 
+> **Amended 2026-12-23 (FIX5).** Where the text below differs, this holds: after a drop nothing reconnects by itself, vr-ide asks "Reconnect" / "Not now" (D-FIX5-4, replaces F8); a place that is down or reconnecting shows only its row, not the remembered folder rows (D-FIX5-5, replaces S1-e); "Reconnect" goes to the server that dropped, an edit counts from the next Connect (D-FIX5-6, D-FIX5-12).
+
 ## Rules applied
 
 - USER-5 (rewritten, user 2026-11-28 12:04, full text): "vr-ide's own window is the reference for keys. One key per
@@ -163,6 +165,8 @@ Status line text: long · mid · short; the first that fits is drawn (existing `
 | ssh too old | `!` (error) | `ssh older than 8.4 · Details` · `ssh too old` | Details / Details… | Connect | 13 |
 | connecting in another window | `!` (error) | `connecting in another window · Retry` · `in another window · Retry` · `other window` | Retry / Retry | Retry | 19 |
 | server asked for input (OTP, unknown prompt, jump-host password) | `!` (error) | `server asked for input · Details` · `needs a terminal · Details` · `needs a terminal` | Details / Details… | Connect | 16 |
+| connection edited after the connect, reconnect stopped (D-FIX5-12) | `!` (error) | `connection edited · Connect` · `edited · Connect` | Connect | Connect | 16 |
+| reconnect stopped, stored secret missing (D-FIX5-12) | `!` (error) | `no saved password · Connect` or `no saved passphrase · Connect` · `needs password` or `needs passphrase` | Connect | Connect | 16 |
 | unreachable / refused / timed out / not found | `!` (error) | `cannot reach host · Retry` · `unreachable` | Retry / Retry | Retry | 20 |
 | no keyring / server not supported / helper failed | `!` (error) | `<reason> · Details` · `<reason>` | Details / Details… | Retry | 20 |
 
@@ -573,6 +577,8 @@ validates first (S3-c), is a user-started attempt (S4 drawn over the form), and 
   its `hostkeyalias` when set, else its `hostname`, and its `port`; each is validated with the same `Target` rules
   as the form (a value that fails → the saved host and port are used). Port 22 → `ssh-keygen -R host.example`;
   other ports → `ssh-keygen -R '[db.host.example]:2222'`. Text only; vr-ide never runs `ssh-keygen`.
+  Amended 2026-12-23 (D-FIX5-13, 15): the name is the one ssh itself uses (HostKeyAlias, HostName, port; IPv6 on port 22 without
+  brackets), never the saved host as a guess. No known name, or a key kept in another file: `hkc_body_plain`, no command, only [Close].
 - No accept, replace or continue button anywhere (SEC-S2-18). The menu's item 1 reads `Connect` (a new attempt
   after the user fixed known_hosts); it is the same blocking check again.
 - `ssh said:` line (SEC-S2-20): `theme.dim`, label `ssh said:` + the last ≤ 512 bytes of ssh's stderr for that
@@ -887,6 +893,7 @@ explorer-kind tests) for dark, light and synthwave.
 | hk_unparsed | `host key check failed (see Details)` | `kiểm tra khóa máy chủ thất bại (xem Chi tiết)` |
 | hkc_title | `Host Key Changed` | `Khóa máy chủ đã đổi` |
 | hkc_body | `The host key of {host} is not the one saved in ~/.ssh/known_hosts. The server may have been reinstalled, or someone may be intercepting the connection. vr-ide does not connect.` | `Khóa của máy chủ {host} khác khóa đã lưu trong ~/.ssh/known_hosts. Máy chủ có thể vừa được cài lại, hoặc có người đang chặn kết nối. vr-ide không kết nối.` |
+| hkc_body_plain | `The host key of {host} is not the one saved for it. The server may have been reinstalled, or someone may be intercepting the connection. vr-ide does not connect.` | as in `vi_dialogs.toml` |
 | hkc_fix | `If you know why it changed, remove the old key in a terminal, then connect again:` | `Nếu bạn biết vì sao khóa đổi, hãy xóa khóa cũ trong cửa sổ dòng lệnh rồi kết nối lại:` |
 | hkc_copy | `Copy Command` | `Chép lệnh` |
 | hkc_notice | `{name}: the host key of {host} changed; not connected (Details in its explorer menu)` | `{name}: khóa của {host} đã đổi; chưa kết nối (xem Chi tiết trong menu của nó ở thanh khám phá)` |

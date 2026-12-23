@@ -26,6 +26,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use remote_file::{FsFailure, doc_failure};
+use sha2::{Digest, Sha256};
 use vr_core::place::{At, PlaceId};
 use vr_core::{Change, DiskState, DocError, Document, Transaction};
 use vr_fs::{PlaceFs, PlaceSave, Seen};
@@ -321,12 +322,12 @@ where
 }
 
 /// Applies the answers of jobs that came in and starts the queued jobs whose turn it is (event
-/// loop, through `App::tick`; never waits for a worker). Held while a dialog, the palette or the
-/// folder picker is open. A job waits for every earlier job that shares one of its files.
+/// loop, through `App::tick`; never waits for a worker). They wait while [`held`]; a job also
+/// waits for every earlier job that shares one of its files.
 pub fn drain(app: &mut App) {
     let mut at = 0;
     while at < app.place_jobs.list.len() {
-        let busy = app.dialog.is_some() || app.palette.is_some() || app.folder_picker.is_some();
+        let held = held(app);
         let jobs = &mut app.place_jobs.list;
         let (earlier, rest) = jobs.split_at_mut(at);
         let job = &mut rest[0];
@@ -339,7 +340,7 @@ pub fn drain(app: &mut App) {
             }
         };
         match ready {
-            Ok(true) if !busy => {
+            Ok(true) if !held => {
                 let job = app.place_jobs.list.remove(at);
                 forget_notice(app, &job.notice);
                 let len = app.place_jobs.list.len();
@@ -370,6 +371,11 @@ pub fn drain(app: &mut App) {
             }
         }
     }
+}
+
+/// An open dialog, palette or folder picker holds the answers of place jobs back.
+pub fn held(app: &App) -> bool {
+    app.dialog.is_some() || app.palette.is_some() || app.folder_picker.is_some()
 }
 
 /// Place jobs whose answer has not been applied yet (queued ones included).
@@ -493,9 +499,18 @@ fn place_of(app: &App, i: usize) -> PlaceId {
     crate::commands::file::doc_place(app, i)
 }
 
-/// `fresh` (just read from the server) in place of document `doc`'s text, as one undo step;
-/// the document is then saved at that text.
-fn apply_fresh(doc: &mut Document, fresh: Document) {
+/// Unanswered texts a tab remembers ([`crate::app::View`]); one more forgets the oldest.
+const MAX_UNANSWERED: usize = 16;
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// `fresh` (just read from the server) in place of document `i`'s text, as one undo step; the
+/// document is then saved at that text.
+fn apply_fresh(app: &mut App, i: usize, fresh: Document) {
+    app.views[i].unanswered.clear();
+    let doc = &mut app.docs[i];
     let text = fresh.buffer.text().to_string();
     if doc.buffer.text() != text.as_str() {
         let sel = doc.buffer.selection().clone();
@@ -511,6 +526,41 @@ fn apply_fresh(doc: &mut Document, fresh: Document) {
     doc.highlight = fresh.highlight;
     let rev = doc.buffer.revision();
     doc.mark_saved_at(rev);
+    app.syntax.reset(i);
+}
+
+/// The server has the bytes `sha` in the file of tab `i`. When the tab sent them and got no
+/// answer, the text it sent then is the saved one now; the revision of that text. A "changed"
+/// mark stays: it may stand for a version read since that the tab does not hold.
+fn saved_late(app: &mut App, i: usize, sha: [u8; 32]) -> Option<u64> {
+    let sent = &app.views[i].unanswered;
+    let rev = sent.iter().rfind(|(s, _)| *s == sha)?.1;
+    let doc = &mut app.docs[i];
+    let marked = doc.disk_state == DiskState::ChangedOnDisk;
+    doc.mark_saved_at(rev);
+    if marked {
+        doc.set_disk_state(DiskState::ChangedOnDisk);
+    }
+    app.dirty = true;
+    Some(rev)
+}
+
+/// The server may have a text of tab `i` that it was sent, or the one before: until an answer
+/// tells, the tab is modified at every text, also when it is undone to its last saved one. The
+/// next save that works, read that is taken or [`saved_late`] ends that.
+fn saved_nowhere(app: &mut App, i: usize) {
+    let doc = &mut app.docs[i];
+    let state = doc.disk_state;
+    // No text has this revision.
+    doc.mark_saved_at(u64::MAX);
+    doc.set_disk_state(state);
+    app.dirty = true;
+}
+
+/// [`saved_late`] for the file as `fresh` was just read from it.
+fn read_own_save(app: &mut App, i: usize, fresh: &Document) -> bool {
+    let bytes = fresh.to_bytes();
+    bytes.is_ok_and(|b| saved_late(app, i, sha256(&b)).is_some())
 }
 
 // ---- open -----------------------------------------------------------------------------------------
@@ -963,6 +1013,8 @@ enum How {
 /// version now (for the question).
 struct Wrote {
     result: Result<(), DocError>,
+    /// The sha256 of the bytes to write.
+    sha: [u8; 32],
     seen: Option<Result<Seen, DocError>>,
 }
 
@@ -1070,9 +1122,11 @@ fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::
         keys,
         what,
         move || {
+            let sha = sha256(&bytes);
             let Some(fs) = fs else {
                 let wrote = Wrote {
                     result: Err(place_gone()),
+                    sha,
                     seen: None,
                 };
                 return (wrote, how, target);
@@ -1100,7 +1154,7 @@ fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::
             });
             let seen = matches!(result, Err(DocError::ChangedOnDisk))
                 .then(|| fs.seen(&At::new(place, target.clone())));
-            (Wrote { result, seen }, how, target)
+            (Wrote { result, sha, seen }, how, target)
         },
         move |app, (wrote, how, target), when| {
             finish_save(app, &doc_ref, rev, &target, how, wrote, after, when)
@@ -1125,6 +1179,20 @@ fn finish_save(
         // The tab closed meanwhile; the write itself is done (or reported nowhere to keep).
         return SaveOutcome::Failed;
     };
+    let unanswered = &mut app.views[i].unanswered;
+    match &wrote.result {
+        Ok(()) => unanswered.clear(),
+        Err(DocError::Io(e)) if app.docs[i].path.as_deref() == Some(target) => {
+            unanswered.push((wrote.sha, rev));
+            let over = unanswered.len().saturating_sub(MAX_UNANSWERED);
+            unanswered.drain(..over);
+            // The link may stay up, and then no reconnect tells what became of the save.
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                saved_nowhere(app, i);
+            }
+        }
+        Err(_) => {}
+    }
     match wrote.result {
         Ok(()) => {
             let old = app.docs[i].path.clone();
@@ -1549,10 +1617,16 @@ pub fn save_as_confirmed(app: &mut App, i: usize, target: PathBuf) {
 
 // ---- reload and the disk check ---------------------------------------------------------------------
 
-/// Reloads document `i` from the server (its unsaved edits were kept in recovery by the
-/// caller). Text typed while the read runs is kept in recovery too before it is replaced: the
-/// bytes read are always taken, as the read made them the version the tab's saves expect.
+/// The user's reload of document `i` from the server; the caller kept its unsaved edits. A save
+/// that waits for its answer is given up. Text typed during the read is kept in recovery and
+/// replaced too: the read made its bytes the version the tab's saves expect.
 pub fn reload_remote(app: &mut App, i: usize) {
+    reload(app, i, true);
+}
+
+/// [`reload_remote`]; `asked`: by the user. A reload nobody asked for lets a save that waits
+/// finish first, and gives way to text typed since.
+fn reload(app: &mut App, i: usize, asked: bool) {
     // Never the text route below: it would load an SVG's text and make the tab editable.
     if crate::media::is(app, i) {
         return crate::media::reload(app, i);
@@ -1564,26 +1638,38 @@ pub fn reload_remote(app: &mut App, i: usize) {
     let place = place_of(app, i);
     let what = app.tf("rfile.job_reload", &[("name", &shown(app, &path))]);
     let keys = vec![At::new(place, path.clone())];
+    let rev = app.docs[i].buffer.revision();
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
             if let Some(i) = doc_ref.find(app)
                 && app.docs[i].path.as_deref() == Some(path.as_path())
+                && (asked || app.docs[i].buffer.revision() == rev)
             {
-                reload_remote(app, i);
+                reload(app, i, asked);
             }
         });
         return;
     }
-    let rev = app.docs[i].buffer.revision();
     let fs = fs_of(app, place);
     let max = app.settings.max_highlight_bytes;
     let at = At::new(place, path.clone());
+    let p = path.clone();
     run_on(
         app,
         place,
         keys,
         what,
-        move || fs.ok_or_else(place_gone)?.open_doc(&at, max, false),
+        move || {
+            let fs = fs.ok_or_else(place_gone)?;
+            if !asked {
+                return fs.open_doc(&at, max, false);
+            }
+            let mut fresh = Document::from_bytes(&p, Vec::new(), max)?;
+            fs.reload_doc(&at, &mut fresh)?;
+            // The place judges by the limit the file was opened with.
+            fresh.highlight &= fresh.buffer.text().len_bytes() as u64 <= max;
+            Ok(fresh)
+        },
         move |app, r, _| {
             let Some(i) = doc_ref.find(app) else {
                 return;
@@ -1593,16 +1679,22 @@ pub fn reload_remote(app: &mut App, i: usize) {
             }
             match r {
                 Ok(fresh) => {
-                    if app.docs[i].buffer.revision() != rev
-                        && let Err(e) = app.keep_discarded(&[i])
-                    {
+                    let typed = app.docs[i].buffer.revision() != rev;
+                    if typed && !asked {
+                        if !read_own_save(app, i, &fresh) {
+                            app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
+                        }
+                        return;
+                    }
+                    if typed && let Err(e) = app.keep_discarded(&[i]) {
                         // Not replaced: the tab no longer holds the version the read set.
                         app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
                         return app.error(e);
                     }
-                    apply_fresh(&mut app.docs[i], fresh);
-                    app.syntax.reset(i);
-                    app.cursor_moved();
+                    apply_fresh(app, i, fresh);
+                    if asked {
+                        app.cursor_moved();
+                    }
                 }
                 Err(e) => {
                     if matches!(&e, DocError::Io(io) if io.kind() == std::io::ErrorKind::NotFound) {
@@ -1660,9 +1752,12 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
         move || {
             let fs = fs?;
             let at = At::new(place, p.clone());
-            // Only the path and the state are read from it (a server document, which only a
-            // server place takes).
+            // Only the path, the state and "is it modified" are read from it (a server document,
+            // which only a server place takes).
             let mut shadow = Document::from_bytes(&p, Vec::new(), 0).ok()?;
+            if modified {
+                shadow.buffer.insert_text(" ");
+            }
             shadow.set_disk_state(before);
             let state = fs.check_doc(&at, &mut shadow).ok()?;
             // An unmodified tab takes the new version at once. A modified one is never read
@@ -1684,8 +1779,7 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
             let taken_back = fresh.is_some();
             match fresh {
                 Some(Ok(fresh)) if app.docs[i].buffer.revision() == rev => {
-                    apply_fresh(&mut app.docs[i], fresh);
-                    app.syntax.reset(i);
+                    apply_fresh(app, i, fresh);
                     app.dirty = true;
                     return;
                 }
@@ -1695,7 +1789,9 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
                     app.error(app.tf("rfile.reload_failed", &[("name", &name), ("error", &error)]));
                     return;
                 }
-                // Typed into while the read ran: never applied (below, it is marked changed).
+                // Typed into while the read ran: never applied (below, it is marked changed,
+                // unless the text read is the tab's own save).
+                Some(Ok(fresh)) if read_own_save(app, i, &fresh) => return,
                 _ => {}
             }
             let now = app.docs[i].disk_state;
@@ -1710,7 +1806,7 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
             }
             if state == DiskState::ChangedOnDisk && !app.docs[i].is_modified() {
                 // Unmodified again: take the server's bytes (and the version they are).
-                return reload_remote(app, i);
+                return reload(app, i, false);
             }
             if state == DiskState::ChangedOnDisk && now != state && app.dialog.is_none() {
                 // The remote question, about the server version now (never the local one).
@@ -1860,6 +1956,59 @@ pub(crate) fn recheck_media_tabs(app: &mut App, place: PlaceId) {
             }
         },
     );
+}
+
+/// Lost saves of `place` were sent again. A file with a sha256 has those bytes: they are the saved
+/// text of the tab that sent them, and an unmodified tab at an older one takes them (one notice).
+/// One without may have the save or not: its tab is saved nowhere, and any tab on it is checked.
+pub fn saves_resent(app: &mut App, place: PlaceId, saves: Vec<(PathBuf, Option<[u8; 32]>)>) {
+    let mut behind = Vec::new();
+    for (path, sha) in saves {
+        let Some(i) = find(app, place, &path) else {
+            continue;
+        };
+        let keys = vec![At::new(place, path.clone())];
+        // The save's own answer may still wait: the tab does not know of a lost save before it.
+        if blocked(app, &keys) {
+            let what = app.tf("rfile.job_check", &[("name", &shown(app, &path))]);
+            defer(app, what, keys, move |app| {
+                saves_resent(app, place, vec![(path, sha)])
+            });
+            continue;
+        }
+        let Some(sha) = sha else {
+            if !app.views[i].unanswered.is_empty() {
+                saved_nowhere(app, i);
+            }
+            recheck_at(app, place, &path, true);
+            continue;
+        };
+        let gone = app.docs[i].disk_state == DiskState::DeletedOnDisk;
+        let clean = !app.docs[i].is_modified();
+        let rev = saved_late(app, i, sha);
+        if gone {
+            // Deleted since, or before a save that made the file again: only a look tells.
+            app.docs[i].set_disk_state(DiskState::DeletedOnDisk);
+            recheck_at(app, place, &path, true);
+            continue;
+        }
+        if let Some(rev) = rev
+            && clean
+            && app.docs[i].buffer.revision() != rev
+        {
+            behind.push(path);
+        }
+    }
+    if behind.is_empty() {
+        return;
+    }
+    let list: Vec<String> = behind.iter().map(|p| shown(app, p)).collect();
+    app.info(app.tf("rfile.changed_list", &[("list", &list.join(", "))]));
+    for p in behind {
+        if let Some(i) = find(app, place, &p) {
+            reload(app, i, false);
+        }
+    }
 }
 
 /// Files the server of SSH place `place` changed while its link was down (AC-R14): one notice names

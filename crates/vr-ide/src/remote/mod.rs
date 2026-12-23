@@ -33,6 +33,9 @@ pub struct RemoteUi {
     pub handover: Option<Handover>,
     /// A quit or a place close whose Save all still waits for server saves (R29).
     pub leaving: Option<lifecycle::Leave>,
+    /// The input count of the window and when it last changed, for the question after a drop
+    /// ([`lifecycle::tick`]).
+    pub(crate) input_seen: (u64, Option<Instant>),
     /// The ends of closed places still running on their workers ([`end_place_then`]): the
     /// window's close waits for them, so no `ssh -O exit` is cut off by the exit.
     closing: Vec<Receiver<()>>,
@@ -53,6 +56,7 @@ impl Default for RemoteUi {
             backend: Arc::new(SshBackend),
             handover: None,
             leaving: None,
+            input_seen: (0, None),
             closing: Vec::new(),
             window_closing: Arc::new(AtomicBool::new(false)),
             helper_dirs: Vec::new(),
@@ -71,21 +75,23 @@ impl std::fmt::Debug for RemoteUi {
 
 /// One pass of the remote side, from `App::tick`: the ends of closed places, link events, helper
 /// removals and a started helper's folders opening ([`poll_handover`]).
-pub fn tick(app: &mut App, _now: Instant) {
+pub fn tick(app: &mut App, now: Instant) {
     // Ended closes are let go, so the list holds only the ones still running.
     app.remote_ui
         .closing
         .retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    lifecycle::tick(app);
+    lifecycle::tick(app, now);
     forget::tick(app);
     poll_handover(app);
 }
 
 /// Whether the remote side waits for something the loop should look at soon (a started
-/// helper's folders opening, or a server file call whose answer is still to be applied); the
-/// event loop then polls at the terminal rate.
+/// helper's folders opening, a server file call whose answer no dialog holds back, or a question
+/// about a drop still to be asked); the event loop then polls at the terminal rate.
 pub fn busy(app: &App) -> bool {
-    app.remote_ui.handover.is_some() || crate::place_jobs::pending(app) > 0
+    app.remote_ui.handover.is_some()
+        || (crate::place_jobs::pending(app) > 0 && !crate::place_jobs::held(app))
+        || lifecycle::question_due(app)
 }
 
 /// The connection of SSH place `place`, while it has one.
@@ -296,7 +302,7 @@ fn end_handover(app: &mut App) {
 /// link and its reconnect supervisor, and a server tab of the place. No question is asked: the
 /// local workspace and its tabs are untouched. `refill`: the place already on this target takes it
 /// instead ([`App::refill_ssh`]), with `missing` as its folders the server does not have; a
-/// link it still holds (dropped, or back by itself meanwhile) is ended first.
+/// link it still holds (dropped, or up again meanwhile) is ended first.
 fn add_place(
     app: &mut App,
     refill: Option<crate::places::PlaceId>,
@@ -572,7 +578,7 @@ fn drop_later(held: impl Send + 'static) {
 }
 
 /// SSH place `id` is about to take a new connection to its target: the link it still holds
-/// (dropped, needing a login, or back by itself) ends, with its watches (released on the
+/// (dropped, needing a login, or up again) ends, with its watches (released on the
 /// worker, started again on the new link) and its terminal tabs (a server PTY is never
 /// reattached after a drop, D32; the new connection opens the place's tab again), so one place
 /// never has two connections. `owned`: the masters, link and lock of the saved connection the place

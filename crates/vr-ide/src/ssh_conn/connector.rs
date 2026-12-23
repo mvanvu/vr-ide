@@ -17,9 +17,9 @@ use vr_remote::ssh::install::ConnectOptions;
 use vr_remote::ssh::master::{Master, MasterSpec};
 use vr_remote::supervisor::{Connector, RestartFn, SshConnector, Stop};
 
-use super::askpass::{Decision, Grants, PromptClass, Refusal};
-use super::attempt::{self, Backend, MasterHandle, Question, Questions};
-use super::model::{AuthKind, SavedConnection, Secret, SecretKind, SecretStore, StoreError};
+use super::askpass::{Decision, GHost, Grants, PromptClass, Refusal};
+use super::attempt::{self, Backend, MasterHandle, OwnLinesNow, Question, Questions};
+use super::model::{SavedConnection, Secret, SecretKind, SecretStore, StoreError};
 use super::secret_store::{self, GrantError};
 use crate::remote::connect::Link;
 
@@ -95,6 +95,29 @@ pub struct HeldCopy {
 /// prompt).
 pub type SharedHeld = Arc<Mutex<Option<HeldCopy>>>;
 
+/// Why a restart that stopped with [`LoginStop::NeedsInput`] sent nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Unanswered {
+    /// The server or a jump host asked for something vr-ide never answers.
+    #[default]
+    Other,
+    NoSecret,
+    /// The prompt is not the one of the connection's own sign-in.
+    WrongKind,
+}
+
+/// What [`LoginStop`] cannot say of the last refused restart; written whole at each one, before
+/// the stop shows, so nothing of an earlier stop is left in it.
+#[derive(Debug, Clone, Default)]
+pub struct LastStop {
+    pub why: Unanswered,
+    /// ssh's names for the host, unless its refused key is one `ssh-keygen -R` does not remove
+    /// ([`attempt::in_plain_known_hosts`]).
+    pub names: Option<GHost>,
+}
+
+pub type SharedStop = Arc<Mutex<LastStop>>;
+
 /// The IDE side of one live connection's master restarts, run on its supervisor's thread.
 pub struct Restarter {
     pub link: Link,
@@ -107,6 +130,7 @@ pub struct Restarter {
     /// The state folder of the saved-connection store: a binding mismatch is checked against the
     /// entry saved there now before a secret is deleted (SEC-S2-9).
     pub state_dir: Option<std::path::PathBuf>,
+    pub last: SharedStop,
     /// Restarts so far; each one's questions carry its number.
     pub n: u64,
 }
@@ -116,13 +140,17 @@ pub struct Restarter {
 struct Answers {
     /// The first stop decided wins, except a jump host's, which a later prompt of the master
     /// itself replaces ([`answer`]).
-    verdict: Mutex<Option<LoginStop>>,
+    verdict: Mutex<Option<(LoginStop, Unanswered)>>,
     granted: AtomicBool,
 }
 
 impl Answers {
     fn set(&self, stop: LoginStop) {
-        lock(&self.verdict).get_or_insert(stop);
+        lock(&self.verdict).get_or_insert((stop, Unanswered::Other));
+    }
+
+    fn set_unanswered(&self, why: Unanswered) {
+        lock(&self.verdict).get_or_insert((LoginStop::NeedsInput { jump: false }, why));
     }
 }
 
@@ -154,8 +182,12 @@ impl Restarter {
         let done = Arc::new(AtomicBool::new(false));
         self.answer_on_thread(n, &questions, &answers, &done);
         let entry = &self.entry;
+        let mut target: Option<(GHost, OwnLinesNow)> = None;
         let mut spawned = |m: &dyn MasterHandle| match m.names() {
-            Ok(names) => lock(&questions).register(m.pid(), n, entry, &names),
+            Ok(names) => {
+                lock(&questions).register(m.pid(), n, entry, &names);
+                target = Some((names, m.own_lines_now()));
+            }
             // Without ssh's names no prompt can be matched: nothing is admitted.
             Err(_) => answers.set(LoginStop::Other),
         };
@@ -177,13 +209,23 @@ impl Restarter {
                 Ok(())
             }
             Err(e @ FailReason::Connect(ConnectError::Cancelled)) => Err(e),
-            // ssh's own SSHFP line before its refusal is the reason; the answers only refused
-            // the host key question, as every restart does.
-            Err(e @ FailReason::Login(LoginStop::HostKeyDnsMismatch)) => Err(e),
-            Err(e) => match lock(&answers.verdict).take() {
-                Some(stop) => Err(FailReason::Login(stop)),
-                None => Err(e),
-            },
+            Err(e) => {
+                // ssh's own SSHFP line before its refusal is the reason; the answers only refused
+                // the host key question, as every restart does.
+                let decided = match e {
+                    FailReason::Login(LoginStop::HostKeyDnsMismatch) => None,
+                    _ => lock(&answers.verdict).take(),
+                };
+                let (e, why) = match decided {
+                    Some((stop, why)) => (FailReason::Login(stop), why),
+                    None => (e, Unanswered::Other),
+                };
+                let names = target
+                    .filter(|(_, own)| attempt::in_plain_known_hosts(&own()))
+                    .map(|(names, _)| names);
+                *lock(&self.last) = LastStop { why, names };
+                Err(e)
+            }
         }
     }
 
@@ -249,7 +291,7 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
     // prompt is then not why the restart ends, and the master's own failure is the one shown.
     if q.class != PromptClass::JumpHost {
         let mut verdict = lock(&ctx.answers.verdict);
-        if *verdict == Some(LoginStop::NeedsInput { jump: true }) {
+        if matches!(*verdict, Some((LoginStop::NeedsInput { jump: true }, _))) {
             *verdict = None;
         }
     }
@@ -265,7 +307,7 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
         // A jump host's prompt: only the saved host's own prompts are answered (SEC-S2-19).
         Refusal::JumpHost => ctx.answers.set(LoginStop::NeedsInput { jump: true }),
         Refusal::DefaultAuth | Refusal::WrongSecret if !granted => {
-            ctx.answers.set(LoginStop::NeedsInput { jump: false });
+            ctx.answers.set_unanswered(Unanswered::WrongKind);
         }
         Refusal::DefaultAuth | Refusal::WrongSecret | Refusal::SecondSecret => {}
         Refusal::HostKeyNotUserStarted | Refusal::HostKeyAfterSecret | Refusal::SecondHostKey => {
@@ -280,13 +322,8 @@ fn answer(ctx: &AnswerCtx<'_>, grants: &mut Grants, q: Question) {
 /// secret bound to a newer saved entry is neither given nor deleted); without one the restart
 /// needs the user.
 fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
-    let expected = match ctx.entry.auth {
-        AuthKind::Default => None,
-        AuthKind::Password => Some(SecretKind::Password),
-        AuthKind::Key { .. } => Some(SecretKind::Passphrase),
-    };
-    if expected != Some(kind) {
-        ctx.answers.set(LoginStop::NeedsInput { jump: false });
+    if super::registry::expected_kind(&ctx.entry.auth) != Some(kind) {
+        ctx.answers.set_unanswered(Unanswered::WrongKind);
         let _ = q.reply.refuse();
         return;
     }
@@ -312,7 +349,7 @@ fn give_secret(ctx: &AnswerCtx<'_>, kind: SecretKind, q: Question) {
             | GrantError::Newer { .. }
             | GrantError::Store(StoreError::Absent),
         ) => {
-            ctx.answers.set(LoginStop::NeedsInput { jump: false });
+            ctx.answers.set_unanswered(Unanswered::NoSecret);
             let _ = q.reply.refuse();
         }
         Err(GrantError::Store(_)) => {

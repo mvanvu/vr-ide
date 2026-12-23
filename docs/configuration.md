@@ -16,7 +16,6 @@ Common settings:
 - `explorer_icons`: the icon before a file name: `"auto"` (a symbol per file type in the window, a coloured dot with `--tui`), `"glyphs"` (symbols everywhere; the terminal font needs Nerd Font symbols) or `"dots"`.
 - `scrollback`, `terminal_height_percent`, `terminal_position`, `terminal_width_percent`: the terminal panel.
 - `terminal_pass_nul`: send `ctrl+space` to terminal programs (off).
-- `[agent]` `command`: what `ctrl+shift+a` runs in the terminal, with arguments if you like (`claude`).
 - `git_inline_blame`: blame on the cursor line (off).
 - `prefer_newest_install`: run the most recently installed vr-ide (on).
 - `max_highlight_bytes`: largest file that gets colours (10 MiB).

@@ -37,6 +37,7 @@ use super::model::{
     AuthKind, ConnId, SavedConnection, Secret, SecretKind, SecretStore, StoreError, StoreKind,
     StoredSecret,
 };
+use super::store::Store;
 
 /// The `service` attribute of every Secret Service item.
 pub const SERVICE: &str = "vr-ide";
@@ -205,6 +206,16 @@ fn grant_unless(
         kind,
         delete_error: store.delete(&entry.id, kind).err(),
     })
+}
+
+/// For a secret stored while another window removed its entry from `file`; returns whether the
+/// secret is gone. One that cannot be deleted joins the pending deletions, so it is tried again.
+pub fn take_back(store: &dyn SecretStore, file: &Store, id: &ConnId, kind: SecretKind) -> bool {
+    let gone = store.delete(id, kind).is_ok();
+    if !gone {
+        let _ = file.remove(*id, true);
+    }
+    gone
 }
 
 /// Deletes both secrets of each id of the `pending_delete` list and returns the ids still to

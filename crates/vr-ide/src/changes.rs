@@ -1845,10 +1845,20 @@ fn name_swapped_file(app: &mut App) {
     app.info(app.tf("changes.swapped", &[("path", &path)]));
 }
 
+/// The listed line drawn on screen row `row`; the first row is the panel title.
+fn line_at(app: &App, row: u16) -> Option<usize> {
+    let dy = row.checked_sub(app.changes.area.y + 1)?;
+    Some(app.changes.top + usize::from(dy)).filter(|&i| i < app.changes.lines.len())
+}
+
+/// A left click on the row would move the cursor there (and open a file's diff).
+pub(crate) fn click_target(app: &App, row: u16) -> bool {
+    line_at(app, row).is_some()
+}
+
 /// A click on a file row selects it and opens its diff; the wheel scrolls.
 pub fn handle_mouse(app: &mut App, ev: &crossterm::event::MouseEvent) {
     use crossterm::event::{MouseButton, MouseEventKind};
-    let area = app.changes.area;
     let count = app.changes.lines.len();
     match ev.kind {
         MouseEventKind::ScrollUp => app.changes.top = app.changes.top.saturating_sub(3),
@@ -1857,12 +1867,7 @@ pub fn handle_mouse(app: &mut App, ev: &crossterm::event::MouseEvent) {
         }
         MouseEventKind::Down(MouseButton::Left) => {
             app.focus = Focus::Changes;
-            // Row 0 is the panel title.
-            let Some(dy) = ev.row.checked_sub(area.y + 1) else {
-                return;
-            };
-            let i = app.changes.top + usize::from(dy);
-            if i < count {
+            if let Some(i) = line_at(app, ev.row) {
                 app.changes.cursor = i;
                 if matches!(app.changes.lines[i], Line::File(_)) {
                     open(app);

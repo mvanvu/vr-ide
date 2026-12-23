@@ -228,7 +228,7 @@ pub enum Busy {
         percent: u8,
     },
     StartingHelper,
-    /// Automatic reconnect, try `n` of 3.
+    /// A reconnect after a drop, once the user agreed: try `n` of 3.
     Reconnecting {
         n: u8,
     },
@@ -266,6 +266,11 @@ pub enum Fail {
     NeedsInput {
         jump: bool,
     },
+    /// The saved entry was edited since the connect, so its reconnect, or the connect while it
+    /// still ran, had no sign-in to give; the server the edit names was not asked.
+    Edited,
+    /// A reconnect found no stored secret for the server's password or passphrase prompt.
+    NoSecret(SecretKind),
     Unreachable,
     NoKeyring,
     /// `detail`: vr-ide's own text of the error (one sanitized line, at most 512 bytes), the

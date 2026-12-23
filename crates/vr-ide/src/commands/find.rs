@@ -892,6 +892,25 @@ pub fn paste(app: &mut App, text: &str) {
     app.dirty = true;
 }
 
+/// The match of the drawn File-scope list under the cell.
+fn row_at(app: &App, column: u16, row: u16) -> Option<usize> {
+    let list = app.find.list_area;
+    if !list.contains((column, row).into()) {
+        return None;
+    }
+    let i = app.find.top + usize::from(row - list.y);
+    (i < app.find.matches.len()).then_some(i)
+}
+
+/// A left click at the cell of the box would pick a result.
+pub(crate) fn click_target(app: &App, column: u16, row: u16) -> bool {
+    if app.find.scope == Scope::Project {
+        super::search::row_at(app, column, row).is_some()
+    } else {
+        row_at(app, column, row).is_some()
+    }
+}
+
 /// Clicks on the box: a field row gives it the keys there, a list row selects that result
 /// (File scope: the editor shows the match; Project scope: the result opens, the box keeps
 /// the keys), the wheel moves the selection.
@@ -900,17 +919,12 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
         super::search::handle_mouse(app, ev);
         return;
     }
-    let list = app.find.list_area;
-    let in_list = ev.column >= list.x
-        && ev.column < list.x + list.width
-        && ev.row >= list.y
-        && ev.row < list.y + list.height;
+    let in_list = app.find.list_area.contains((ev.column, ev.row).into());
     match ev.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             app.focus = Focus::FindBar;
             if in_list {
-                let i = app.find.top + usize::from(ev.row - list.y);
-                if i < app.find.matches.len() {
+                if let Some(i) = row_at(app, ev.column, ev.row) {
                     select(app, i);
                 }
             } else {

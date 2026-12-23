@@ -118,7 +118,7 @@ pub const WHEEL_LINES: usize = 3;
 /// What a feature that needs a project folder says while the workspace has none (AC-3): the
 /// English text of the catalog entry `app.no_folder` (`i18n_tests` checks they agree).
 #[cfg(test)]
-pub const NO_FOLDER: &str = "add a workspace folder first (+ Add workspace on the welcome screen)";
+pub const NO_FOLDER: &str = "add a workspace folder first (+ Add workspace in the Explorer)";
 
 /// Which welcome tip this launch shows: the start time in seconds (a fixed one in tests, so
 /// screens do not change between runs).
@@ -132,7 +132,7 @@ fn launch_seed() -> usize {
 }
 
 /// Per-tab scroll state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     /// First visible line.
     pub top: usize,
@@ -151,6 +151,9 @@ pub struct View {
     /// The user's last "Open as Picture" on this tab ([`crate::place_jobs::open_as_picture`]);
     /// 0 once the text was asked for later. An answer of an older choice changes nothing.
     pub picture_ask: u64,
+    /// The sha256 and the revision of the texts sent to the tab's server file that got no answer
+    /// since the last one that did: any of them may be, or still come to be, on the server.
+    pub(crate) unanswered: Vec<([u8; 32], u64)>,
 }
 
 impl Default for View {
@@ -163,6 +166,7 @@ impl Default for View {
             media: false,
             place: vr_core::place::PlaceId::LOCAL,
             picture_ask: 0,
+            unanswered: Vec::new(),
         }
     }
 }
@@ -228,6 +232,11 @@ pub struct App {
     pub popups: Vec<ratatui::layout::Rect>,
     /// Mouse drag in the editor extends the selection.
     pub(crate) dragging: bool,
+    /// The mouse button held now, as far as its events tell. A release may never reach the window:
+    /// a motion without a button and the loss of the focus end it too.
+    pub(crate) mouse_held: Option<MouseButton>,
+    /// Where the mouse pointer is over the window; `None` outside it or before it moved.
+    pub(crate) pointer_at: Option<crate::divider::PointerAt>,
     /// The divider under the pointer while no button is held ([`crate::divider`]).
     pub(crate) divider_hover: Option<crate::divider::Divider>,
     /// When the hover began, and whether it rested long enough to light up.
@@ -347,6 +356,16 @@ pub struct App {
     pub ssh: crate::ssh_conn::Ssh,
 }
 
+#[derive(PartialEq)]
+struct HoverKey {
+    menu: Option<usize>,
+    link: Option<String>,
+    marks: Vec<Option<usize>>,
+    divider: Option<crate::divider::Divider>,
+    focus: Focus,
+    notices: usize,
+}
+
 /// What the welcome screen shows of one root besides its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootInfo {
@@ -428,6 +447,7 @@ impl App {
             cards: Vec::new(),
             popups: Vec::new(),
             dragging: false,
+            mouse_held: None,
             divider_hover: None,
             divider_since: None,
             divider_lit: false,
@@ -469,6 +489,7 @@ impl App {
             root_info: Vec::new(),
             root_files: Default::default(),
             welcome_hits: Vec::new(),
+            pointer_at: None,
             ws_job: None,
             ws_job_wait: crate::app_workspace::JOB_WAIT,
             place_jobs: Default::default(),
@@ -1948,18 +1969,48 @@ impl App {
 
     /// `handle_mouse` with an injectable clock (double click timing).
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        match ev.kind {
+            MouseEventKind::Down(b) | MouseEventKind::Drag(b) => self.mouse_held = Some(b),
+            MouseEventKind::Up(_) | MouseEventKind::Moved => self.mouse_held = None,
+            _ => {}
+        }
         if ev.column == crate::divider::OFF_WINDOW && ev.row == crate::divider::OFF_WINDOW {
+            self.pointer_at = None;
             self.clear_divider_hover();
             return;
         }
+        self.pointer_at = Some(crate::divider::PointerAt::from(&ev));
         self.event_time = Some(now);
+        // A motion draws a frame only when something drawn changed with it.
+        let motion = (ev.kind == MouseEventKind::Moved).then(|| (self.dirty, self.hover_key()));
         crate::changes::before_input(self);
         self.route_mouse(ev);
         crate::changes::after_input(self);
         self.update_divider_hover(&ev);
+        if let Some((dirty, hover)) = motion {
+            // The same link keeps what the last frame knew about it (its target was seen).
+            if let (Some(before), Some(now)) = (&self.links.before, &self.links.hover)
+                && before.same(now)
+            {
+                self.links.hover = self.links.before.take();
+            }
+            self.dirty = dirty || self.hover_key() != hover;
+        }
         self.event_time = None;
         self.sync_place();
         self.sync_explorer_watches();
+    }
+
+    /// Everything a mouse motion can change on screen.
+    fn hover_key(&self) -> HoverKey {
+        HoverKey {
+            menu: self.explorer.menu.as_ref().map(|m| m.selected),
+            link: self.links.hover.as_ref().map(|h| h.key()),
+            marks: self.terminal.mark_hovers(),
+            divider: self.divider_hover,
+            focus: self.focus,
+            notices: self.notices.len(),
+        }
     }
 
     fn route_mouse(&mut self, ev: MouseEvent) {
@@ -2121,17 +2172,7 @@ impl App {
                     // The welcome screen: a recent file row opens it; a recent workspace line opens it; the
                     // Add workspace button runs its command.
                     use crate::ui::welcome::WelcomeHit;
-                    let hit = self
-                        .welcome_hits
-                        .iter()
-                        .find(|(r, _)| {
-                            ev.column >= r.x
-                                && ev.column < r.x + r.width
-                                && ev.row >= r.y
-                                && ev.row < r.y + r.height
-                        })
-                        .map(|(_, h)| h.clone());
-                    match hit {
+                    match self.welcome_hit(ev.column, ev.row) {
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
                         Some(WelcomeHit::ConnectSsh) => commands::welcome_ws::connect_ssh(self),
                         Some(WelcomeHit::Ssh(id)) => commands::welcome_ws::open_ssh(self, id),
@@ -2192,6 +2233,18 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// What the last drawn welcome screen has at the cell.
+    pub(crate) fn welcome_hit(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<crate::ui::welcome::WelcomeHit> {
+        self.welcome_hits
+            .iter()
+            .find(|(r, _)| r.contains((column, row).into()))
+            .map(|(_, h)| h.clone())
     }
 
     /// Char offset under a screen cell of the editor area.
