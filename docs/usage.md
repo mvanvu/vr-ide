@@ -70,6 +70,9 @@ On the welcome screen, `up` and `down` move through the workspace and host lines
 The welcome screen lists your recent workspaces, one per line. The open one is marked `●`.
 A folder that is gone is dimmed and marked `(missing)`.
 
+- A workspace of several folders shows the first folder and how many more there are, such as `api +4`. The status line shows it the same way.
+- Adding or removing a folder updates the workspace's own line.
+- A line is left out when a newer line has all its folders and none of them is missing.
 - Click a line to open that workspace.
 - Opening another workspace asks before it closes terminals or drops unsaved files. Cancel leaves everything as it was.
 - Adding a folder that is already open only shows a notice.

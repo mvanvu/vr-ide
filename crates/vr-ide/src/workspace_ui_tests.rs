@@ -1509,3 +1509,370 @@ fn an_empty_explorer_shows_only_the_no_folder_hint() {
     assert!(!s.contains("WORKSPACES"), "{s}");
     assert!(!s.contains("shift+f1"), "{s}");
 }
+
+// ---- the tidy recent-workspaces list ----------------------------------------------
+
+/// The welcome with the folders `names` under one temp dir, the first `open` of them open and
+/// the recent list holding `sets` (indexes into `names`; `names.len()` stands for their parent).
+fn recent_app(
+    names: &[&str],
+    open: usize,
+    sets: &[&[usize]],
+) -> (tempfile::TempDir, Vec<PathBuf>, PathBuf, App) {
+    let spec: Vec<(&str, &[(&str, &str)])> = names.iter().map(|n| (*n, &[][..])).collect();
+    let (d, mut roots) = folders(&spec);
+    let mut app = ws_app(&roots[..open]);
+    roots.push(d.path().canonicalize().unwrap());
+    let file = d.path().join("state/recent.toml");
+    let list = RecentWorkspaces {
+        entries: sets
+            .iter()
+            .map(|s| RecentWorkspace {
+                file: None,
+                roots: s.iter().map(|&i| roots[i].clone()).collect(),
+            })
+            .collect(),
+    };
+    list.save(&file).unwrap();
+    app.recent_workspaces = list;
+    app.recent_workspaces_file = Some(file.clone());
+    app.tick(Instant::now());
+    (d, roots, file, app)
+}
+
+fn settle_list(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.tick(Instant::now());
+        if !app.ws_sync.checking() {
+            return;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn shown(app: &App) -> Vec<(String, String)> {
+    app.ws_list
+        .entries
+        .iter()
+        .map(|e| (e.name.clone(), e.detail.clone()))
+        .collect()
+}
+
+fn stored(file: &Path) -> Vec<Vec<PathBuf>> {
+    RecentWorkspaces::load(file)
+        .0
+        .entries
+        .into_iter()
+        .map(|e| e.roots)
+        .collect()
+}
+
+const HISTORY: [&[usize]; 8] = [
+    &[0, 1, 2, 3, 4],
+    &[0, 1, 2, 3],
+    &[0, 1],
+    &[1],
+    &[0],
+    &[5],
+    &[7],
+    &[6],
+];
+const NAMES: [&str; 7] = [
+    "alpha-web",
+    "bravo-api",
+    "charlie-admin",
+    "delta-mobile",
+    "echo-worker",
+    "foxtrot",
+    "golf",
+];
+
+/// Entries whose folders all sit in another shown entry are left out, the open one is named
+/// by its first folder and the count of the others, and the label counts what is shown.
+#[test]
+fn the_list_shows_one_short_line_per_workspace_and_hides_its_smaller_versions() {
+    let (d, _roots, file, mut app) = recent_app(&NAMES, 5, &HISTORY);
+    let gone = d.path().join("tmp-one");
+    app.recent_workspaces.entries.push(RecentWorkspace {
+        file: None,
+        roots: vec![gone],
+    });
+    settle_list(&mut app);
+    let names: Vec<String> = shown(&app).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names,
+        [
+            "alpha-web +4",
+            "foxtrot",
+            d.path()
+                .canonicalize()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "golf",
+            "tmp-one"
+        ]
+    );
+    for (w, h) in [(120, 40), (80, 24), (40, 30)] {
+        let s = screen(&mut app, w, h);
+        let lines: Vec<&str> = s.lines().collect();
+        let at = lines.iter().position(|l| l.contains("WORKSPACES")).unwrap();
+        assert!(lines[at + 1].contains("● alpha-web +4"), "{s}");
+        assert!(lines[at + 2].contains("foxtrot"), "{s}");
+        assert!(!lines[at..].iter().take(6).any(|l| l.contains(", ")), "{s}");
+    }
+    let s = screen(&mut app, 100, 40);
+    assert!(!s.contains("more"), "{s}");
+    assert_eq!(stored(&file).len(), HISTORY.len(), "nothing is erased");
+}
+
+/// The open workspace is shown even when a larger entry holds all of its folders.
+#[test]
+fn the_open_workspace_is_listed_even_when_a_larger_entry_holds_it() {
+    let (_d, _r, _f, mut app) = recent_app(&["a", "b"], 1, &[&[0, 1], &[0]]);
+    settle_list(&mut app);
+    let names: Vec<_> = app
+        .ws_list
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.current))
+        .collect();
+    assert_eq!(names, [("a +1", false), ("a", true)]);
+}
+
+/// Lines that would read the same name the folder that tells them apart.
+#[test]
+fn workspaces_with_the_same_first_folder_and_count_are_told_apart() {
+    let (_d, _r, _f, mut app) = recent_app(&["z", "a", "b", "c"], 1, &[&[1, 2], &[1, 3]]);
+    settle_list(&mut app);
+    let v = shown(&app);
+    assert_eq!(v[0].0, "a +1");
+    assert_eq!(v[1].0, "a +1");
+    assert!(v[0].1.ends_with("/b") && v[1].1.ends_with("/c"), "{v:?}");
+    assert!(v[0].1.starts_with("2 folders"), "{v:?}");
+}
+
+/// A name wider than the pane ends in `…` on its one line.
+#[test]
+fn a_long_workspace_name_is_cut_with_an_ellipsis() {
+    let long = "a-rather-long-folder-name-that-does-not-fit-the-pane";
+    let (_d, _r, _f, mut app) = recent_app(&["z", long, "b"], 1, &[&[1, 2]]);
+    settle_list(&mut app);
+    let s = screen(&mut app, 40, 30);
+    let line = s.lines().find(|l| l.contains("a-rather")).unwrap();
+    assert!(line.contains('…'), "{s}");
+    assert!(!s.contains("fit-the-pane"), "{s}");
+}
+
+/// Adding and removing folders keeps the open workspace at one entry, keeps what another
+/// window wrote and leaves other entries alone.
+#[test]
+fn adding_or_removing_a_folder_updates_the_open_entry_in_place() {
+    let (_d, r, file, mut app) = recent_app(&["a", "b", "c", "other"], 1, &[&[0], &[1, 2]]);
+    // Another window records its workspace meanwhile.
+    let mut theirs = RecentWorkspaces::load(&file).0;
+    theirs.push(RecentWorkspace {
+        file: None,
+        roots: vec![r[3].clone()],
+    });
+    theirs.save(&file).unwrap();
+    app.add_root(&r[1]).unwrap();
+    assert_eq!(
+        stored(&file),
+        [
+            vec![r[0].clone(), r[1].clone()],
+            vec![r[3].clone()],
+            vec![r[1].clone(), r[2].clone()]
+        ]
+    );
+    let id = app.add_root_checked(&r[2]).unwrap().unwrap();
+    assert_eq!(
+        stored(&file),
+        [
+            vec![r[0].clone(), r[1].clone(), r[2].clone()],
+            vec![r[3].clone()],
+            vec![r[1].clone(), r[2].clone()]
+        ]
+    );
+    app.remove_root(id).unwrap();
+    assert_eq!(
+        stored(&file),
+        [
+            vec![r[0].clone(), r[1].clone()],
+            vec![r[3].clone()],
+            vec![r[1].clone(), r[2].clone()]
+        ]
+    );
+}
+
+/// Folders added from a recent entry update the one entry too.
+#[test]
+fn folders_added_from_a_recent_entry_update_the_open_entry() {
+    let (_d, r, file, mut app) = recent_app(&["a", "b"], 1, &[&[0]]);
+    app.add_recent_workspace(&RecentWorkspace {
+        file: None,
+        roots: vec![r[1].clone()],
+    })
+    .unwrap();
+    wait_roots(&mut app, &r[..2]);
+    assert_eq!(stored(&file), [vec![r[0].clone(), r[1].clone()]]);
+}
+
+/// Opening another workspace adds its own entry.
+#[test]
+fn opening_another_workspace_adds_an_entry() {
+    let (_d, r, file, mut app) = recent_app(&["a", "b"], 1, &[&[0]]);
+    crate::commands::welcome_ws::open_entry(
+        &mut app,
+        &RecentWorkspace {
+            file: None,
+            roots: vec![r[1].clone()],
+        },
+    )
+    .unwrap();
+    wait_roots(&mut app, &r[1..2]);
+    assert_eq!(stored(&file), [vec![r[1].clone()], vec![r[0].clone()]]);
+}
+
+/// A workspace with a file keeps its entry as it was when folders change.
+#[test]
+fn a_workspace_with_a_file_keeps_its_entry_when_folders_change() {
+    let (d, r, file, mut app) = recent_app(&["a", "b"], 1, &[&[1]]);
+    let ws_file = d.path().join("team.vr-workspace");
+    std::fs::write(&ws_file, app.workspace.to_toml(&ws_file)).unwrap();
+    crate::commands::welcome_ws::open_entry(
+        &mut app,
+        &RecentWorkspace {
+            file: Some(ws_file.clone()),
+            roots: r[..1].to_vec(),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.workspace.file().is_none() {
+        app.drain_ws_job();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before = stored(&file);
+    app.add_root(&r[1]).unwrap();
+    assert_eq!(stored(&file), before);
+}
+
+/// The keyboard walks exactly the lines shown, and Enter opens the selected one.
+#[test]
+fn enter_opens_the_shown_line_past_the_hidden_entries() {
+    let (_d, r, _f, mut app) = recent_app(&["a", "b", "c"], 2, &[&[0, 1], &[1], &[2]]);
+    settle_list(&mut app);
+    draw(&mut app, 100, 30);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    assert_eq!(app.welcome_sel, Some(1));
+    key(&mut app, KeyCode::Enter);
+    wait_roots(&mut app, &r[2..3]);
+}
+
+// ---- the short workspace name on the status line and in notices --------------------
+
+#[test]
+fn the_status_line_names_several_folders_by_the_first_and_a_count() {
+    let (_d, _r, _f, mut app) = recent_app(&["a", "b", "c"], 3, &[&[0, 1, 2]]);
+    let s = screen(&mut app, 80, 24);
+    let status = s.lines().last().unwrap();
+    assert!(status.starts_with(" a +2"), "{s}");
+    assert!(!status.contains(", "), "{s}");
+}
+
+#[test]
+fn a_notice_naming_several_folders_uses_the_short_name() {
+    let (_d, r, _f, mut app) = recent_app(&["a", "b"], 2, &[&[0, 1]]);
+    let entry = app.ws_list.entries[0].entry.clone();
+    crate::commands::welcome_ws::open(&mut app, &entry);
+    assert!(notices(&app).contains("a +1"), "{}", notices(&app));
+    app.notices.clear();
+    crate::commands::welcome_ws::open_entry(
+        &mut app,
+        &RecentWorkspace {
+            file: None,
+            roots: r[..2].to_vec(),
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while notices(&app).is_empty() {
+        app.drain_ws_job();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(notices(&app).contains("a +1"), "{}", notices(&app));
+}
+
+// ---- which entries hold which --------------------------------------------------------------
+
+fn entry_of(roots: &[&PathBuf]) -> RecentWorkspace {
+    RecentWorkspace {
+        file: None,
+        roots: roots.iter().map(|&r| r.clone()).collect(),
+    }
+}
+
+fn shown_names(app: &App) -> Vec<String> {
+    shown(app).into_iter().map(|(n, _)| n).collect()
+}
+
+/// A smaller workspace used more recently than a larger one keeps its line.
+#[test]
+fn a_newer_smaller_workspace_stays_listed_above_a_larger_one() {
+    let (_d, _r, _f, mut app) = recent_app(&["x", "a", "b", "c"], 1, &[&[0], &[1], &[1, 2, 3]]);
+    settle_list(&mut app);
+    assert_eq!(shown_names(&app), ["x", "a", "a +2"]);
+}
+
+/// An entry with a gone folder hides nothing; the line that comes back when the check answers
+/// does not move the keyboard selection to another entry.
+#[test]
+fn an_entry_with_a_missing_folder_does_not_hide_a_usable_one() {
+    let (d, r, _f, mut app) = recent_app(&["x", "a", "b", "c"], 1, &[&[0]]);
+    settle_list(&mut app);
+    let gone = d.path().join("gone");
+    app.recent_workspaces.entries = vec![
+        entry_of(&[&r[0]]),
+        entry_of(&[&r[1], &r[2], &gone]),
+        entry_of(&[&r[1], &r[2]]),
+        entry_of(&[&r[3]]),
+    ];
+    app.tick(Instant::now());
+    assert_eq!(shown_names(&app), ["x", "a +2", "c"]);
+    draw(&mut app, 100, 30);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Down);
+    }
+    assert_eq!(app.welcome_sel, Some(2));
+    settle_list(&mut app);
+    assert_eq!(shown_names(&app), ["x", "a +2", "a +1", "c"]);
+    assert_eq!(app.welcome_sel, Some(3));
+    draw(&mut app, 100, 30);
+    key(&mut app, KeyCode::Enter);
+    wait_roots(&mut app, &r[3..4]);
+}
+
+/// A folder written twice in the list file never makes both entries disappear.
+#[test]
+fn entries_of_the_same_folders_never_hide_each_other() {
+    let (_d, r, _f, mut app) = recent_app(&["x", "a", "b"], 1, &[&[0]]);
+    for pair in [
+        [vec![&r[1], &r[1], &r[2]], vec![&r[1], &r[2]]],
+        [vec![&r[1]], vec![&r[1], &r[1]]],
+    ] {
+        app.recent_workspaces.entries =
+            vec![entry_of(&[&r[0]]), entry_of(&pair[0]), entry_of(&pair[1])];
+        app.tick(Instant::now());
+        settle_list(&mut app);
+        assert_eq!(app.ws_list.entries.len(), 2, "{:?}", shown(&app));
+    }
+}
