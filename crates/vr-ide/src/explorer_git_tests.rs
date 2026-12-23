@@ -143,6 +143,7 @@ fn narrow_explorer_drops_the_badge_before_cutting_the_name() {
         f.write(n, "2\n");
     }
     let mut app = shown(&f);
+    crate::app_tests::keep_editor_shown(&mut app);
     let t = draw(&mut app, 40, 12);
     // 40 columns: a 16-cell explorer, 15 inside the separator; a file at depth 1 starts at 4.
     assert_eq!(app.explorer.area.width, 16);

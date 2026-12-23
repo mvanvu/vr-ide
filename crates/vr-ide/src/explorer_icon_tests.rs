@@ -70,6 +70,7 @@ fn put_cursor_on(app: &mut App, name: &str) {
 #[test]
 fn the_selected_row_is_accent_with_the_focus_and_grey_without() {
     let (_d, _root, mut app) = shop();
+    crate::app_tests::keep_editor_shown(&mut app);
     let th = Theme::default();
     put_cursor_on(&mut app, "Cargo.lock");
     let t = draw(&mut app, 80, 24);

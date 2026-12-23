@@ -88,8 +88,17 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     // T19: a panel on the right takes the editor's full height and the find box sits over the
     // editor beside it; at the bottom (D275) the fields come first, then the panel, then the
     // list from what is left.
-    let right =
-        app.terminal.visible && crate::commands::terminal::right_in(app, layout.editor.width);
+    app.find.column_rows = Some(layout.editor.height);
+    let hidden = area.height >= 3
+        && app.nothing_for_editor()
+        && (app.terminal.visible || layout.explorer.width > 0);
+    let right = !hidden
+        && app.terminal.visible
+        && crate::commands::terminal::right_in(app, layout.editor.width);
+    if hidden {
+        layout::hide_editor(&mut layout, area.width, app.terminal.visible);
+        app.terminal.resizing = false;
+    }
     if right {
         layout::place_terminal_right(
             &mut layout,
@@ -97,9 +106,8 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
             app.terminal.width_cols,
         );
     }
-    app.find.column_rows = Some(layout.editor.height);
     layout::place_find_box(&mut layout, find_bar::field_rows(app));
-    if app.terminal.visible && !right {
+    if app.terminal.visible && !right && !hidden {
         layout::place_terminal(&mut layout, area.height, app.terminal.height_percent);
     }
     let list_rows = find_bar::list_rows(
@@ -110,12 +118,14 @@ fn draw_layers(frame: &mut Frame, app: &mut App, theme: &Theme) {
     layout::grow_find_box(&mut layout, list_rows);
     app.layout = layout;
     app.cards = layout::cards(&layout);
+    app.leave_hidden_editor();
     if app.changes.shown {
         changes_view::render(frame.buffer_mut(), layout.explorer, app, theme);
     } else {
         explorer::render(frame.buffer_mut(), layout.explorer, app, theme);
     }
-    explorer_surface(frame.buffer_mut(), layout.explorer, theme);
+    let gap = !(hidden && layout.terminal.width == 0);
+    explorer_surface(frame.buffer_mut(), layout.explorer, gap, theme);
     // The tab bar belongs to the editor part: with a panel on the right it ends at the gap.
     let strip_field = tabs::render(frame.buffer_mut(), layout.tabs_strip(), app, theme);
     find_bar::render(frame, layout.find_bar, app, theme);
@@ -158,22 +168,25 @@ fn picker_rect(p: &crate::folder_picker::FolderPicker) -> Option<ratatui::layout
     (!popup.is_empty()).then_some(popup)
 }
 
-/// The explorer is a panel a step darker than the editor (the sidebar surface of the theme): its
-/// cells that took the editor's background take the panel's; selected and tinted rows keep theirs.
-/// Its last column is the gap to the editor part: blanked here (the explorer draws its edge there)
-/// and left the window's background.
-fn explorer_surface(buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, theme: &Theme) {
+/// The explorer is a panel a step darker than the editor: cells that took the editor's background
+/// take the panel's. With `gap` its last column is left the window's background.
+fn explorer_surface(
+    buf: &mut ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    gap: bool,
+    theme: &Theme,
+) {
     let (Some(editor), panel) = (theme.text.bg, theme.panel_bg) else {
         return;
     };
-    let gap = (area.width > 1).then(|| area.x + area.width - 1);
+    let last = (area.width > 1).then(|| area.x + area.width - 1);
     for y in area.y..area.y + area.height {
-        if let Some(x) = gap {
+        if let Some(x) = last {
             let cell = &mut buf[(x, y)];
             cell.reset();
             cell.set_style(theme.text);
         }
-        for x in area.x..area.x + area.width - u16::from(gap.is_some()) {
+        for x in area.x..area.x + area.width - u16::from(gap && last.is_some()) {
             let cell = &mut buf[(x, y)];
             if cell.bg == editor {
                 cell.bg = panel;

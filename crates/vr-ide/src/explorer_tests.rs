@@ -2513,6 +2513,7 @@ fn offline_connection_row_and_state_line_show_at_both_sizes_and_read_in_light() 
         let id = app.places.test_add("alice@build-01");
         explorer::sync_places(app);
         show_ssh(app);
+        crate::app_tests::keep_editor_shown(app);
         let want = format!(
             "{} · {}",
             app.t("ssh_conn.row_offline"),
@@ -3014,6 +3015,7 @@ mod ssh_rows {
             ],
             None,
         );
+        crate::app_tests::keep_editor_shown(&mut app);
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let buf = term.backend().buffer().clone();
@@ -3468,6 +3470,7 @@ mod ssh_rows {
         let mut t = two_places("bob@devbox", "devbox");
         let (app, ssh, server) = (&mut t.app, t.ssh, t.local.clone());
         show_ssh(app);
+        crate::app_tests::keep_editor_shown(app);
         let src = server.join("src");
         let denied = t.server.join("src");
         fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
@@ -3718,6 +3721,7 @@ mod ssh_snapshots {
             for (lang, tag) in [(Lang::En, "en"), (Lang::Vi, "vi")] {
                 for (w, h) in SIZES {
                     let (_d, mut app) = project();
+                    crate::app_tests::keep_editor_shown(&mut app);
                     app.settings.language = lang;
                     app.explorer.roots.clear();
                     show(&mut app, conns.clone(), None);
