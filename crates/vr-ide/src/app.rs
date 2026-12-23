@@ -1758,7 +1758,7 @@ impl App {
         let l = &self.layout;
         // A full-screen frame lays out only a terminal and the status row: the frame after it
         // lays out the IDE again, with an editor area.
-        let full_frame = l.status.height > 0 && l.tabs.height == 0;
+        let full_frame = l.status.height > 0 && l.tabs.height == 0 && !l.editor_hidden;
         match focus {
             // The palette draws over the window; `terminal::handle_key` keeps the keys off a
             // panel that is hidden or covered.
@@ -1768,6 +1768,8 @@ impl App {
                 area.height >= 3 && crate::ui::layout::explorer_width(area.width) > 0
             }
             // Only the terminal panel takes all of the editor area's rows.
+            // Content opened since a frame that hid it is drawn by the next one.
+            Focus::Editor if l.editor_hidden => !self.nothing_for_editor(),
             Focus::Editor => full_frame || !l.editor.is_empty() || !self.terminal.visible,
             // The find box's fields leave the editor column at least one row.
             Focus::FindBar | Focus::Search => {
@@ -1776,8 +1778,28 @@ impl App {
                 } else {
                     0
                 };
-                full_frame || l.find_bar.height + l.editor.height + below >= 2
+                full_frame || l.editor_hidden || l.find_bar.height + l.editor.height + below >= 2
             }
+        }
+    }
+
+    /// No tab, no find box and no welcome: the editor part has nothing to show.
+    pub(crate) fn nothing_for_editor(&self) -> bool {
+        self.docs.is_empty()
+            && self.terminal.editor.is_empty()
+            && crate::ui::find_bar::field_rows(self) == 0
+            && !crate::ui::welcome::visible(self)
+    }
+
+    /// A frame that hid the editor part moves the keys off it, to the panel, else the side
+    /// column; they go back once it is drawn again.
+    pub(crate) fn leave_hidden_editor(&mut self) {
+        if self.layout.editor_hidden
+            && self.focus == Focus::Editor
+            && let Some(to) = self.stand_in()
+        {
+            self.unseen_focus = Some((Focus::Editor, to));
+            self.focus = to;
         }
     }
 
@@ -1787,6 +1809,7 @@ impl App {
     fn input_to_drawn_part(&mut self, key: Option<&KeyEvent>) -> bool {
         self.restore_unseen_focus();
         if self.part_drawn(self.focus) {
+            self.settle_in_stand_in();
             return true;
         }
         // Run here, the key meets nothing that reads keys for the editor area it has no cells in.
@@ -1801,6 +1824,16 @@ impl App {
         self.unseen_focus = Some((was, to));
         self.focus = to;
         true
+    }
+
+    /// Input that reaches the part standing in for a hidden editor part makes it keep the keys.
+    fn settle_in_stand_in(&mut self) {
+        if self.layout.editor_hidden
+            && !self.modal_open()
+            && self.unseen_focus == Some((Focus::Editor, self.focus))
+        {
+            self.unseen_focus = None;
+        }
     }
 
     /// The find box command `key` is the editor's chord for, while a file editor has the keys
@@ -2110,6 +2143,7 @@ impl App {
             return;
         }
         if matches!(ev.kind, MouseEventKind::Down(_))
+            && !l.editor_hidden
             && matches!(
                 self.focus,
                 Focus::Explorer | Focus::Changes | Focus::Search | Focus::FindBar | Focus::Terminal

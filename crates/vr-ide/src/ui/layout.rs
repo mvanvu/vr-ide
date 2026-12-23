@@ -22,6 +22,8 @@ pub struct AppLayout {
     pub terminal_top: Rect,
     pub notice: Rect,
     pub status: Rect,
+    /// Nothing to show in the editor part: it takes no cells ([`hide_editor`]).
+    pub editor_hidden: bool,
 }
 
 impl AppLayout {
@@ -33,6 +35,12 @@ impl AppLayout {
             width: self.tabs.width.min(self.editor.width),
             ..self.tabs
         }
+    }
+
+    /// The cells the panel takes over a hidden editor part: its column from the first row.
+    pub fn filled_terminal(&self) -> Rect {
+        let height = self.notice.y - self.tabs.y;
+        Rect::new(self.editor.x, self.tabs.y, self.editor.width, height)
     }
 }
 
@@ -87,7 +95,22 @@ pub fn compute(area: Rect, notice_rows: u16, side: Side) -> AppLayout {
         terminal_top: Rect::default(),
         notice,
         status,
+        editor_hidden: false,
     }
+}
+
+/// The editor part takes no cells; the panel (`panel`: shown) fills its column, else the side
+/// column fills the screen. `tabs` and `editor` keep the column's width for the split maths.
+pub fn hide_editor(layout: &mut AppLayout, screen_width: u16, panel: bool) {
+    layout.editor_hidden = true;
+    if panel {
+        layout.terminal = layout.filled_terminal();
+    } else {
+        layout.explorer.width = screen_width;
+    }
+    layout.tabs.height = 0;
+    layout.editor.y = layout.tabs.y;
+    layout.editor.height = 0;
 }
 
 /// Takes the find box's field rows from the top of the editor, before the terminal panel
@@ -198,11 +221,13 @@ pub fn cards(layout: &AppLayout) -> Vec<CardRect> {
     let mut out = Vec::new();
     let ex = layout.explorer;
     if ex.width > 1 && ex.height > 0 {
-        let rect = Rect::new(ex.x, ex.y, ex.width - 1, ex.height);
+        // Alone on the screen it has no gap to leave.
+        let gap = !(layout.editor_hidden && layout.terminal.width == 0);
+        let rect = Rect::new(ex.x, ex.y, ex.width - u16::from(gap), ex.height);
         out.push(CardRect {
             rect,
             left: false,
-            right: true,
+            right: gap,
             top: false,
             bottom: false,
         });

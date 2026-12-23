@@ -130,6 +130,7 @@ fn workspaces_section_snapshots() {
                     app.focus = Focus::Explorer;
                 } else {
                     no_folder(&mut app);
+                    crate::app_tests::keep_editor_shown(&mut app);
                 }
                 show_sections(&mut app);
                 app.explorer.cursor = 0;

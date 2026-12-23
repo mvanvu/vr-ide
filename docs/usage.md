@@ -20,6 +20,8 @@ The **project root** is the folder the explorer shows. Search and Go to File wor
 With no file open and the Explorer and Changes hidden, a welcome screen shows your project, the keys to start with, your recent workspaces and files and a resource monitor.
 It stays with the terminal panel, but hides when the find box is open next to it.
 
+When the welcome screen is hidden and no file is open, the empty editor goes away too. The terminal fills its space. With no terminal, the Explorer or Changes list fills the window. Opening a file brings the editor back.
+
 ## Starting without a folder
 
 `vr-ide --session` with no saved session starts with no folder.

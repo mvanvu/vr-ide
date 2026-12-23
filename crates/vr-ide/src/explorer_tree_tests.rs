@@ -588,6 +588,7 @@ fn indent_guides_mark_each_level_and_the_active_folder_is_brighter() {
 #[test]
 fn indent_guides_fit_a_narrow_explorer_and_skip_section_rows() {
     let (_d, root, mut app) = shop();
+    crate::app_tests::keep_editor_shown(&mut app);
     open_src(&mut app, &root);
     app.explorer.set_ssh(Some(SshView {
         store_refused: None,

@@ -1515,7 +1515,7 @@ fn held_in_full_screen(app: &mut App) -> bool {
 
 fn step_size(app: &mut App, up: bool) {
     use crate::ui::layout::{EDITOR_MIN_ROWS, TERMINAL_MIN_ROWS, right_cols};
-    if held_in_full_screen(app) {
+    if held_in_full_screen(app) || app.layout.editor_hidden {
         return;
     }
     let right = right_now(app);
@@ -1655,7 +1655,8 @@ fn focus_editor(app: &mut App, _: CmdArgs) -> CmdResult {
 /// The last frame left the editor no rows (a window too short for both editor and panel).
 /// Before the first frame nothing is known and the editor counts as shown.
 pub fn editor_covered(app: &App) -> bool {
-    app.layout.status.height > 0 && app.layout.editor.height == 0
+    let l = &app.layout;
+    l.status.height > 0 && l.editor.height == 0 && !l.editor_hidden
 }
 
 /// Shows the panel with the keys on it, starting a terminal when there is none.
@@ -1695,6 +1696,7 @@ pub(crate) fn reveal(app: &mut App) {
 fn covered(app: &App) -> bool {
     let l = &app.layout;
     l.status.height > 0
+        && !l.editor_hidden
         && (l.terminal.width == 0 || l.terminal.height == 0)
         && (l.editor.width == 0 || l.editor.height == 0)
 }
@@ -2129,7 +2131,9 @@ fn spawn_size(app: &App) -> (u16, u16) {
     let mut l = app.layout;
     let screen = l.status.y + l.status.height;
     if screen > 0 {
-        if right_in(app, l.editor.width) {
+        if l.editor_hidden {
+            l.terminal = l.filled_terminal();
+        } else if right_in(app, l.editor.width) {
             crate::ui::layout::place_terminal_right(
                 &mut l,
                 app.terminal.width_percent,
@@ -3215,6 +3219,10 @@ pub fn close_asking(app: &mut App, id: TermId) {
 /// minimums of panel and editor so the share always matches what is drawn.
 fn resize_to(app: &mut App, column: u16, row: u16) {
     let area = app.layout.terminal;
+    // A panel that fills the column has no edge.
+    if app.layout.editor_hidden {
+        return;
+    }
     if app.layout.terminal_sep.width > 0 {
         let editor_column = app.layout.tabs.width;
         if editor_column == 0 {

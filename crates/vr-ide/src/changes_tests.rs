@@ -1314,6 +1314,7 @@ fn list_rows_follow_the_explorer_selection_and_status_colours() {
     f.write("a.txt", "changed\n");
     f.write("u.txt", "new\n");
     let mut app = review_app(&f);
+    crate::app_tests::keep_editor_shown(&mut app);
     let theme = crate::theme::Theme::default();
     select(&mut app, "a.txt");
     // (x, y) of the first cell of `name` in the side column.

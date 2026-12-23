@@ -1126,3 +1126,10 @@ fn super_chords_never_type_or_run_the_plain_key() {
     app.handle_key(key(KeyCode::Char('q'), sup));
     assert_eq!(app.palette.as_ref().unwrap().input.text(), "");
 }
+
+/// A tab in the editor area, so a view test keeps the editor part and the side column its
+/// normal width without opening a file.
+pub(crate) fn keep_editor_shown(app: &mut App) {
+    let tab = crate::terminal_tests::fake_tab("sh", vr_term::TermStatus::Running);
+    app.terminal.editor.push(tab);
+}
