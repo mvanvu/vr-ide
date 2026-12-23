@@ -172,6 +172,7 @@ If an open file changes on disk:
 - After a program exits: `Enter` restarts, `ctrl+w` closes.
 - `shift+pageup` / `shift+pagedown` and the wheel scroll back (`scrollback`, 10 000 lines).
 - Drag to select. The selection is copied when you let go, also for middle-click paste.
+- The bottom row then says `Copied to clipboard` for a moment.
 - Double click selects a word, triple click a line. The selection stays put while output scrolls.
 - `ctrl+shift+c` copies, `ctrl+shift+v` pastes.
 - In programs that use the mouse, a drag goes to the program. Hold `shift` to select instead.

@@ -142,22 +142,25 @@ fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     } else {
         0
     };
-    let (name, count_w) = match ssh {
-        Some(conn) => ssh_left(app, conn, &target, room - hint_w, count_w),
-        None => {
+    // The copied message takes the title's place; the count, then the hint, give way to it.
+    let copied = app.terminal.copied_until.map(|_| app.t("terminal.copied"));
+    let need = copied.map_or(0, |c| Span::raw(c).width() + 1);
+    let hint_w = if need + hint_w <= room { hint_w } else { 0 };
+    let (name, count_w) = match (copied, ssh) {
+        (Some(text), _) => {
+            let fits = need + hint_w + count_w <= room;
+            (format!(" {text}"), if fits { count_w } else { 0 })
+        }
+        (None, Some(conn)) => ssh_left(app, conn, &target, room - hint_w, count_w),
+        (None, None) => {
             let left = room - hint_w - count_w;
             let name = super::status_bar::shorten_left(&target, left.saturating_sub(1));
             (format!(" {name}"), count_w)
         }
     };
+    let style = copied.map_or(theme.status, |_| theme.status.patch(theme.info));
     let right_w = hint_w + count_w;
-    buf.set_stringn(
-        area.x + used as u16,
-        area.y,
-        &name,
-        room - right_w,
-        theme.status,
-    );
+    buf.set_stringn(area.x + used as u16, area.y, &name, room - right_w, style);
     if count_w > 0 {
         buf.set_stringn(
             area.x + (width - right_w) as u16,
