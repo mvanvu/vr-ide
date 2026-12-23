@@ -106,6 +106,15 @@ impl RecentWorkspaces {
         self.entries.truncate(RECENT_WORKSPACES_MAX);
     }
 
+    /// [`RecentWorkspaces::push`] for a workspace whose folders changed: `old`, its entry
+    /// before the change, gives way to `entry`. A file entry is keyed by its file and stays.
+    pub fn replace(&mut self, old: &RecentWorkspace, entry: RecentWorkspace) {
+        if old.file.is_none() && !old.roots.is_empty() {
+            self.entries.retain(|e| !e.same(old));
+        }
+        self.push(entry);
+    }
+
     /// Writes the list to `path` atomically (folder created when missing).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let body = toml::to_string(&FileFormat {
@@ -152,6 +161,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A changed folder set takes the old entry's place; other entries and file entries stay.
+    #[test]
+    fn replace_swaps_only_the_old_folder_entry() {
+        let mut list = RecentWorkspaces::default();
+        list.push(ws(&["/x"]));
+        list.push(ws(&["/a"]));
+        list.replace(&ws(&["/a"]), ws(&["/a", "/b"]));
+        assert_eq!(list.entries, [ws(&["/a", "/b"]), ws(&["/x"])]);
+        list.replace(&ws(&[]), ws(&["/c"]));
+        assert_eq!(list.entries.len(), 3);
+        let file = RecentWorkspace {
+            file: Some(PathBuf::from("/w")),
+            roots: vec![PathBuf::from("/c")],
+        };
+        list.push(file.clone());
+        list.replace(&file, ws(&["/d"]));
+        assert!(list.entries.contains(&file));
+    }
 
     fn ws(roots: &[&str]) -> RecentWorkspace {
         RecentWorkspace {

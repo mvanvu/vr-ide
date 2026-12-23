@@ -195,7 +195,7 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         let root = if app.workspace.is_empty() {
             app.t("welcome.no_folder").to_string()
         } else {
-            app.workspace.label()
+            app.workspace.short_label()
         };
         let branch = git.as_ref().map(|g| (g.full.as_str(), g.short.as_str()));
         let root = workspace_line(&root, branch, width);
