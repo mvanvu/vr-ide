@@ -74,3 +74,7 @@
 | FIX5-SC | BASE-32 | qc (prepare run) | ROW |
 | FIX5-SAVE | BASE-42 | developer (self) | closed by CI run 51181481521 (green) |
 | FIX5-CI1 | COST-8, USER-31 | qc (self) | two scratch files outside the repository, removed |
+| WSL | BASE-19 | developer | — |
+| WSL | AC-10 | qc | 1 |
+| COPY | BASE-1, BASE-6 | qc | 1 |
+| INT6 | BASE-19 | developer (self) | — |
