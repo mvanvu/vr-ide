@@ -169,15 +169,16 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
-    /// Writes `s` at column `x` (relative to the pane) of row `row`; returns the next x.
+    /// Writes `s` at column `x` (relative to the pane) of row `row`, ending in `…` when it
+    /// does not fit; returns the next x.
     fn put(&mut self, x: u16, row: u16, s: &str, style: Style) -> u16 {
         let y = self.top + row;
         if y >= self.bottom || x >= self.width {
             return x;
         }
-        let (nx, _) = self
-            .buf
-            .set_stringn(self.left + x, y, s, usize::from(self.width - x), style);
+        let room = usize::from(self.width - x);
+        let s = crate::ui::tabs::truncate(s, room);
+        let (nx, _) = self.buf.set_stringn(self.left + x, y, &s, room, style);
         nx - self.left
     }
 
@@ -659,6 +660,8 @@ struct Meter {
     /// Fill colour when it is not the one of the used share (the disk follows its free space).
     fill: Option<Style>,
     value: Vec<(String, Style)>,
+    /// The value without its less important part, for a pane too narrow for `value`.
+    short: Option<Vec<(String, Style)>>,
 }
 
 fn value_width(value: &[(String, Style)]) -> u16 {
@@ -682,10 +685,24 @@ fn mem_value(
     }
 }
 
-/// `free 12.3 GiB`: the number in the level colour of the free space, the rest dim.
-fn disk_value(lang: Lang, d: Option<&DiskUsage>, p: &Palette) -> Vec<(String, Style)> {
+/// The used size alone, with its unit: `12.3 GiB`.
+fn used_value(used: Option<u64>, number: Style, p: &Palette) -> Option<Vec<(String, Style)>> {
+    used.map(|u| {
+        vec![
+            (format!("{:.1}", gib(u)), number),
+            (" GiB".to_string(), p.dim),
+        ]
+    })
+}
+
+/// A row's value and its shorter form.
+type Value = (Vec<(String, Style)>, Option<Vec<(String, Style)>>);
+
+/// `free 12.3 GiB`: the number in the level colour of the free space, the rest dim; the
+/// short form is the size alone.
+fn disk_value(lang: Lang, d: Option<&DiskUsage>, p: &Palette) -> Value {
     let Some(d) = d else {
-        return vec![("—".to_string(), p.dim)];
+        return (vec![("—".to_string(), p.dim)], None);
     };
     let tib = d.total >= 1 << 40;
     let number = size_text(d.free, tib);
@@ -695,14 +712,17 @@ fn disk_value(lang: Lang, d: Option<&DiskUsage>, p: &Palette) -> Vec<(String, St
         DiskLevel::Warning => p.warn,
         DiskLevel::Error => p.crit,
     };
-    match text.find(&number) {
+    let unit = if tib { " TiB" } else { " GiB" };
+    let short = vec![(number.clone(), style), (unit.to_string(), p.dim)];
+    let full = match text.find(&number) {
         Some(i) => vec![
             (text[..i].to_string(), p.dim),
             (number.clone(), style),
             (text[i + number.len()..].to_string(), p.dim),
         ],
         None => vec![(text, p.dim)],
-    }
+    };
+    (full, Some(short))
 }
 
 fn meters(app: &App, p: &Palette) -> Vec<Meter> {
@@ -729,27 +749,33 @@ fn meters(app: &App, p: &Palette) -> Vec<Meter> {
                 ],
                 None => vec![("—".to_string(), p.dim)],
             },
+            short: None,
         },
         {
             let pct = mem_pct(ru, rt);
+            let number = pct.map_or(p.dim, |v| p.number(v));
             Meter {
                 label: "RAM",
                 meter: Some(pct),
                 fill: None,
-                value: mem_value(ru, rt, widths, pct.map_or(p.dim, |v| p.number(v)), p),
+                value: mem_value(ru, rt, widths, number, p),
+                short: used_value(ru, number, p),
             }
         },
     ];
     if has_swap {
         let pct = mem_pct(su, st);
+        let number = pct.map_or(p.dim, |v| p.number(v));
         rows.push(Meter {
             label: "Swap",
             meter: Some(pct),
             fill: None,
-            value: mem_value(su, st, widths, pct.map_or(p.dim, |v| p.number(v)), p),
+            value: mem_value(su, st, widths, number, p),
+            short: used_value(su, number, p),
         });
     }
     let d = r.disk.as_ref();
+    let (value, short) = disk_value(app.lang(), d, p);
     rows.push(Meter {
         label: "Disk",
         meter: Some(d.and_then(|d| d.used_pct())),
@@ -758,13 +784,15 @@ fn meters(app: &App, p: &Palette) -> Vec<Meter> {
             DiskLevel::Warning => p.warn,
             DiskLevel::Error => p.crit,
         })),
-        value: disk_value(app.lang(), d, p),
+        value,
+        short,
     });
     rows.push(Meter {
         label: "Up",
         meter: None,
         fill: None,
         value: vec![(uptime_text(r.uptime), p.text)],
+        short: None,
     });
     rows
 }
@@ -811,7 +839,21 @@ fn monitor_block(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
         pen.put(0, row + 1, app.t("welcome.monitor_linux_only"), p.dim);
         return;
     }
-    let rows = meters(app, p);
+    // A value too wide for the pane drops its less important part, then ends in `…`.
+    let room = pen.width.saturating_sub(LABEL_W);
+    let mut rows = meters(app, p);
+    for m in &mut rows {
+        if value_width(&m.value) > room
+            && let Some(short) = m.short.take()
+        {
+            m.value = short;
+        }
+        if value_width(&m.value) > room {
+            let text: String = m.value.iter().map(|(s, _)| s.as_str()).collect();
+            let style = m.value.first().map_or(p.dim, |v| v.1);
+            m.value = vec![(crate::ui::tabs::truncate(&text, usize::from(room)), style)];
+        }
+    }
     let val_w = rows
         .iter()
         .map(|m| value_width(&m.value))

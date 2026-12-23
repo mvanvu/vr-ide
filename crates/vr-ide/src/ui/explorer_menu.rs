@@ -49,14 +49,9 @@ pub fn render(buf: &mut Buffer, screen: Rect, app: &mut App, theme: &Theme) -> O
         // The key is right-aligned with a space of margin; a box cut by a tiny screen keeps
         // the label.
         let key_x = end.saturating_sub(key_w + 1);
-        buf.set_stringn(
-            x0 + 1,
-            y,
-            item.label,
-            usize::from(inner_w.saturating_sub(1)),
-            base,
-        );
-        let label_end = x0 + 1 + Span::raw(item.label).width() as u16;
+        let label = crate::ui::tabs::truncate(item.label, usize::from(inner_w.saturating_sub(1)));
+        buf.set_string(x0 + 1, y, &label, base);
+        let label_end = x0 + 1 + Span::raw(label.as_str()).width() as u16;
         if key_w > 0 && key_x > label_end {
             buf.set_string(key_x, y, &item.key, base.patch(theme.dim));
         }

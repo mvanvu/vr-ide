@@ -1037,3 +1037,156 @@ fn a_space_then_another_key_is_not_a_pair() {
     key(&mut app, KeyCode::Char(' '));
     assert!(app.palette.is_none());
 }
+
+/// Every right-click menu, built in one language: the labels of each menu in a fixed order.
+fn walk_menus(lang: crate::i18n::Lang) -> Vec<Vec<&'static str>> {
+    use crate::commands::explorer_menu::{open, open_ssh, open_terminal};
+    use crate::commands::explorer_ssh::{SshConn, SshView};
+    use crate::ssh_conn::model::{Busy, ConnId, ConnState, Fail};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let roots = [base.join("api"), base.join("web")];
+    fs::create_dir_all(roots[0].join("src")).unwrap();
+    fs::create_dir_all(&roots[1]).unwrap();
+    fs::write(roots[0].join("src/a.rs"), "\n").unwrap();
+    fs::write(roots[0].join("logo.svg"), "<svg/>\n").unwrap();
+    let (ws, _) = crate::workspace::Workspace::from_paths(&roots).unwrap();
+    let mut app = App::with_workspace(
+        ws,
+        vr_config::Keymap::load(None).0,
+        vr_config::Settings::default(),
+        Box::new(crate::clipboard::MemoryClipboard::new()),
+    );
+    app.settings.language = lang;
+    app.run_command("explorer.focus", crate::commands::registry::CmdArgs::None);
+
+    let states = [
+        ConnState::Idle,
+        ConnState::Busy(Busy::Connecting),
+        ConnState::Connected {
+            place: app.explorer.place,
+        },
+        ConnState::Failed {
+            fail: Fail::Offline,
+            details: None,
+        },
+    ];
+    let conns: Vec<SshConn> = states
+        .into_iter()
+        .enumerate()
+        .map(|(n, state)| SshConn {
+            id: ConnId([n as u8; 16]),
+            name: format!("host{n}"),
+            user: None,
+            host: "host.example".into(),
+            // The failed connection keeps its place, so it also offers Disconnect.
+            place: matches!(state, ConnState::Failed { .. }).then_some(app.explorer.place),
+            state,
+        })
+        .collect();
+    let ids: Vec<ConnId> = conns.iter().map(|c| c.id).collect();
+    app.explorer.set_ssh(Some(SshView {
+        store_refused: None,
+        conns,
+    }));
+    explorer::ensure_loaded(&mut app);
+    draw(&mut app, 80, 30);
+
+    let mut menus = Vec::new();
+    let mut take = |app: &mut App| {
+        if let Some(m) = app.explorer.menu.take() {
+            menus.push(m.items.iter().map(|i| i.label).collect::<Vec<_>>());
+        }
+    };
+    // Each row of the explorer: WORKSPACES and SSH headers, roots, a folder, files, hosts.
+    let src = roots[0].join("src");
+    for path in [None, Some(src.clone()), Some(roots[0].join("logo.svg"))] {
+        for i in 0..app.explorer.rows.len() {
+            if path
+                .as_ref()
+                .is_some_and(|p| app.explorer.rows[i].path != *p)
+            {
+                continue;
+            }
+            app.explorer.cursor = i;
+            open(&mut app, 2, 2);
+            take(&mut app);
+        }
+    }
+    for id in ids {
+        open_ssh(&mut app, id, false, 2, 2);
+        take(&mut app);
+    }
+    app.terminal.tabs.push(crate::terminal_tests::fake_tab(
+        "sh",
+        vr_term::TermStatus::Running,
+    ));
+    let id = app.terminal.tabs[0].id();
+    open_terminal(&mut app, id, 2, 2);
+    take(&mut app);
+    menus
+}
+
+/// D55: no context menu shows an entry that has no translation.
+#[test]
+fn every_context_menu_entry_is_translated_in_vietnamese() {
+    let en = walk_menus(crate::i18n::Lang::En);
+    let vi = walk_menus(crate::i18n::Lang::Vi);
+    assert_eq!(en.len(), vi.len());
+    for (e, v) in en.iter().zip(&vi) {
+        assert_eq!(e.len(), v.len(), "{e:?} / {v:?}");
+        for (e, v) in e.iter().zip(v) {
+            assert_ne!(e, v, "no Vietnamese text for the menu entry {e:?}");
+        }
+    }
+    // The walk reaches every entry the menus can show, with the English texts unchanged.
+    let mut seen: Vec<&str> = en.concat();
+    seen.sort_unstable();
+    seen.dedup();
+    let mut all = [
+        "New…",
+        "Rename…",
+        "Copy",
+        "Cut",
+        "Paste",
+        "Delete",
+        "Search in Folder",
+        "Replace in Folder",
+        "Open as Text",
+        "Add Folder to Workspace…",
+        "Remove Folder from Workspace",
+        "Add Workspace…",
+        "Add Connection…",
+        "Connect",
+        "Stop Connecting",
+        "Disconnect",
+        "Retry",
+        "New Terminal",
+        "Edit…",
+        "Details…",
+        "Remove…",
+        "Rename",
+        "Close",
+    ];
+    all.sort_unstable();
+    assert_eq!(seen, all);
+}
+
+/// A label wider than the screen ends in `…` instead of being cut mid-word.
+#[test]
+fn a_menu_narrower_than_its_label_cuts_it_with_an_ellipsis() {
+    let (_d, mut app) = project();
+    app.settings.language = crate::i18n::Lang::Vi;
+    right_click_row(&mut app, "src");
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 24)).unwrap();
+    // The terminal tab menu stays open whatever the width; its box is clipped to the screen.
+    app.explorer.menu.as_mut().unwrap().items[0].label = "Thêm thư mục vào không gian làm việc…";
+    t.draw(|f| {
+        let area = f.area();
+        crate::ui::explorer_menu::render(f.buffer_mut(), area, &mut app, &Default::default());
+    })
+    .unwrap();
+    let screen = format!("{}", t.backend());
+    assert!(screen.contains("Thêm thư mục vào…"), "{screen}");
+}

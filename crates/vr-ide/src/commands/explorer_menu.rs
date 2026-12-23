@@ -15,29 +15,6 @@ use super::registry::CmdArgs;
 use crate::app::App;
 use crate::ssh_conn::model::{ConnId, SshAction, TermId};
 
-/// Label and command of each item, in menu order.
-const ITEMS: [(&str, &str); 6] = [
-    ("New…", "explorer.new"),
-    ("Rename…", "explorer.rename"),
-    ("Copy", "explorer.copy"),
-    ("Cut", "explorer.cut"),
-    ("Paste", "explorer.paste"),
-    ("Delete", "explorer.delete"),
-];
-
-/// Items of a folder or root row (D328), after the common ones.
-const FOLDER_ITEMS: [(&str, &str); 2] = [
-    ("Search in Folder", "explorer.search_folder"),
-    ("Replace in Folder", "explorer.replace_folder"),
-];
-
-/// The extra item of a root row of a workspace with several roots (W-2): takes that root out of
-/// the workspace; files on disk are never touched.
-pub const REMOVE_ROOT: &str = "Remove Folder from Workspace";
-
-/// The item of a root row that adds one more root through the folder picker.
-pub const ADD_ROOT: &str = "Add Folder to Workspace…";
-
 /// Cells between the longest label and the key column.
 const KEY_GAP: u16 = 3;
 
@@ -210,7 +187,15 @@ pub fn open(app: &mut App, column: u16, row: u16) {
     // offers it. Only the window's own roots: a section's folders are its place's.
     let own_root = here && ex.current().is_some_and(|r| r.depth == 0);
     let remove_root = own_root && ex.is_multi();
-    let mut items: Vec<Item> = ITEMS
+    let common = [
+        (app.t("explorer.menu_new"), "explorer.new"),
+        (app.t("explorer.menu_rename"), "explorer.rename"),
+        (app.t("explorer.menu_copy"), "explorer.copy"),
+        (app.t("explorer.menu_cut"), "explorer.cut"),
+        (app.t("explorer.menu_paste"), "explorer.paste"),
+        (app.t("explorer.menu_delete"), "explorer.delete"),
+    ];
+    let mut items: Vec<Item> = common
         .iter()
         .map(|&(label, command)| Item {
             label,
@@ -227,7 +212,18 @@ pub fn open(app: &mut App, column: u16, row: u16) {
         .collect();
     // D328: a root or a folder (not a file) can be searched / replaced in.
     if super::explorer::folder_under_cursor(app).is_some() {
-        for (label, command) in FOLDER_ITEMS {
+        // Items of a folder or root row (D328), after the common ones.
+        let folder = [
+            (
+                app.t("explorer.menu_search_folder"),
+                "explorer.search_folder",
+            ),
+            (
+                app.t("explorer.menu_replace_folder"),
+                "explorer.replace_folder",
+            ),
+        ];
+        for (label, command) in folder {
             items.push(Item {
                 label,
                 action: MenuAction::Command(command),
@@ -248,8 +244,17 @@ pub fn open(app: &mut App, column: u16, row: u16) {
         });
     }
     let root_items = [
-        (ADD_ROOT, MenuAction::AddRoot, own_root),
-        (REMOVE_ROOT, MenuAction::RemoveRoot, remove_root),
+        (
+            app.t("explorer.menu_add_folder"),
+            MenuAction::AddRoot,
+            own_root,
+        ),
+        // A root row of a workspace with several roots (W-2): files on disk are never touched.
+        (
+            app.t("explorer.menu_remove_folder"),
+            MenuAction::RemoveRoot,
+            remove_root,
+        ),
     ];
     for (label, a, shown) in root_items {
         if shown {
