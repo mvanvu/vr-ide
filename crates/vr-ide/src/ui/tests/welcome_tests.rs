@@ -991,3 +991,44 @@ fn the_keyboard_walks_hosts_that_are_all_connected() {
     key_press(&mut app, crossterm::event::KeyCode::Enter);
     assert!(app.explorer.take_ssh_requests().is_empty());
 }
+
+/// A narrow pane shows each value whole with its unit, or without its less important part,
+/// and cuts a text only with `…`.
+#[test]
+fn narrow_rows_keep_their_units_or_end_in_an_ellipsis() {
+    let mut app = welcome_app();
+    app.settings.language = crate::i18n::Lang::Vi;
+    let rows = lines(&mut app, 26, 40);
+    let screen = rows.join("\n");
+    for whole in [
+        "37%",
+        "9.4 / 15.5 GiB",
+        "0.3 /  2.0 GiB",
+        "345.8 GiB",
+        "3d 4h",
+    ] {
+        assert!(screen.contains(whole), "{whole}:\n{screen}");
+    }
+    assert!(!screen.contains("còn trống"), "{screen}");
+    let tip = rows.iter().find(|r| r.contains("Mẹo")).expect("tip row");
+    let tips = [
+        app.t("welcome.tip_find"),
+        app.t("welcome.tip_line"),
+        app.t("welcome.tip_reveal"),
+        app.t("welcome.tip_full_screen"),
+        app.t("welcome.tip_comment"),
+        app.t("welcome.tip_blame"),
+    ];
+    let whole = tips.iter().any(|t| tip.contains(t));
+    assert!(whole || tip.trim_end().ends_with('…'), "{tip:?}");
+
+    // Narrower still: the memory rows keep the used size.
+    let screen = lines(&mut app, 20, 40).join("\n");
+    for whole in ["37%", "9.4 GiB", "0.3 GiB", "345.8 GiB", "3d 4h"] {
+        assert!(screen.contains(whole), "{whole}:\n{screen}");
+    }
+    // No room for any form: the value ends in `…`.
+    let rows = lines(&mut app, 13, 40);
+    let disk = rows.iter().find(|r| r.contains("Disk")).expect("disk row");
+    assert!(disk.trim_end().ends_with('…'), "{disk:?}");
+}
