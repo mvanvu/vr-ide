@@ -2947,6 +2947,28 @@ mod sampler_bookkeeping {
             1,
             "a fork that still runs the helper's program"
         );
+
+        let seen = Mutex::new(Vec::new());
+        record_helper(&seen, &helper, &helper.cmd, 1);
+        record_helper(&seen, &other, b"vr-server\0--other\0", helper.proc.pid);
+        assert_eq!(
+            never(&seen),
+            1,
+            "it ran another command line than its parent"
+        );
+    }
+
+    /// Bytes read from another process that has the sample's pid are not kept for the sample.
+    #[test]
+    fn bytes_of_another_process_with_the_pid_are_not_kept() {
+        let _g = serial();
+        let seen = Mutex::new(Vec::new());
+        let mut kid = Kid::start("30", &[("LEAK", CANARY_PW)]);
+        kid.proc.start += 1;
+        record_helper(&seen, &kid, &kid.cmd, 1);
+        let all = seen.lock().unwrap();
+        assert!(all[0].passed, "its environment was read");
+        assert!(all[0].crossed.is_empty());
     }
 
     /// A canary or an askpass variable in a helper's environment is reported, also when the
