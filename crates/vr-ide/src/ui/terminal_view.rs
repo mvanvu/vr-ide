@@ -817,8 +817,16 @@ pub fn duration_text(lang: crate::i18n::Lang, took: std::time::Duration) -> Stri
 /// Status bar while the terminal has the focus: the TERM badge, its title, and which terminal of
 /// how many at what size.
 pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
-    let width = usize::from(area.width);
     let p = &app.terminal;
+    let copied = p.copied_until.map(|_| app.t("terminal.copied"));
+    // A remote window's link segment sits left of `area`: it gives way when the message would be cut.
+    let area = match copied {
+        Some(c) if usize::from(area.width) < width_of(" TERM ") + width_of(c) + 1 => {
+            app.layout.status
+        }
+        _ => area,
+    };
+    let width = usize::from(area.width);
     // The terminal with the keys: the panel's active tab, or the SSH tab shown in the editor area.
     let slot = term::focus_slot(app);
     let Some(tab) = slot.and_then(|s| p.tab(s)) else {
@@ -857,20 +865,26 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     };
     let room = width - bw;
     let x = area.x + bw as u16;
+    // The copied message takes the title's place and is never cut for the right side.
+    let need = |title_min: usize| copied.map_or(title_min, |c| width_of(c) + 1);
     // Which terminal of how many always shows (the size first gives way); the title is cut
     // keeping its end, the directory of `user@host: dir`.
     let right = rights
         .iter()
-        .find(|(r, title_min)| width_of(r) + title_min <= room)
-        .or_else(|| rights.iter().find(|(r, _)| width_of(r) <= room))
+        .find(|(r, title_min)| width_of(r) + need(*title_min) <= room)
+        .or_else(|| {
+            let fits = |(r, _): &&(String, usize)| copied.is_none() && width_of(r) <= room;
+            rights.iter().find(fits)
+        })
         .map(|(r, _)| r);
     let rw = right.map_or(0, |r| width_of(r));
-    let title = format!("{label}{state}");
+    let title = copied.map_or_else(|| format!("{label}{state}"), str::to_string);
+    let style = copied.map_or(theme.status, |_| theme.status.patch(theme.info));
     let left = format!(
         " {}",
         crate::ui::status_bar::shorten_left(&title, (room - rw).saturating_sub(1))
     );
-    buf.set_stringn(x, area.y, &left, room - rw, theme.status);
+    buf.set_stringn(x, area.y, &left, room - rw, style);
     if let Some(right) = right {
         buf.set_stringn(
             area.x + (width - rw) as u16,

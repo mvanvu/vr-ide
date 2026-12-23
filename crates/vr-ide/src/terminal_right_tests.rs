@@ -123,6 +123,7 @@ fn a_narrow_editor_column_falls_back_to_the_bottom() {
     assert_eq!(app.layout.terminal.height, 4);
     // Explorer shown: 80 columns leave a 60-column editor column, 78 leave 59.
     app.explorer.visible = true;
+    crate::app_tests::keep_editor_shown(&mut app);
     draw(&mut app, 80, 24);
     assert_eq!(app.layout.terminal.y, 0, "{:?}", app.layout);
     assert_eq!(

@@ -213,6 +213,11 @@ fn entries(app: &App) -> usize {
     app.docs.len() + app.terminal.editor.len()
 }
 
+/// No tab at all: the bar shows the date and time.
+pub(crate) fn is_empty(app: &App) -> bool {
+    entries(app) == 0
+}
+
 /// The place tag of strip entry `i` (terminals have none).
 fn tag_of(tags: &[Option<String>], i: usize) -> Option<&str> {
     tags.get(i).and_then(Option::as_deref)
@@ -312,12 +317,13 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Option<
         return None;
     }
     buf.set_style(area, theme.tab_bar);
-    if entries(app) == 0 {
-        // The folders of the active place (no tab: its own place has nothing to say); the old
-        // remote window's LOCAL focus has no folders of its own here and keeps the window's.
-        let ws = crate::place_jobs::workspace_of(app, app.active_place()).unwrap_or(&app.workspace);
-        let root = format!(" {}", ws.label());
-        buf.set_stringn(area.x, area.y, root, usize::from(area.width), theme.dim);
+    if is_empty(app) {
+        let (main, lunar) = crate::clock::line(app, usize::from(area.width.saturating_sub(1)));
+        let main = format!(" {main}");
+        let text = Style::default().fg(theme.text.fg.unwrap_or_default());
+        let (x, _) = buf.set_stringn(area.x, area.y, main, usize::from(area.width), text);
+        let rest = usize::from((area.x + area.width).saturating_sub(x));
+        buf.set_stringn(x, area.y, lunar, rest, theme.dim);
         return None;
     }
     let tags = place_tags(app);

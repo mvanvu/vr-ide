@@ -240,7 +240,7 @@ fn changed_title(last: Option<&str>, app: &App) -> Option<String> {
     (last != Some(now.as_str())).then_some(now)
 }
 
-/// Sets the window title when the workspace changed it.
+/// Sets the window title when its text changed.
 fn set_title(frontend: &mut impl Frontend, last: &mut Option<String>, app: &App) {
     let Some(title) = changed_title(last.as_deref(), app) else {
         return;
@@ -293,6 +293,8 @@ pub struct StepOutcome {
 #[derive(Debug, Default)]
 pub struct StepState {
     title: Option<String>,
+    /// The clock minute the title was last looked at for.
+    minute: i64,
     cursor: Option<CursorShape>,
     pointer: Option<Pointer>,
     /// `None`: not given yet.
@@ -354,7 +356,8 @@ where
         }
     }
     background_pass(app, now);
-    if app.dirty {
+    let drawn = app.dirty;
+    if drawn {
         draw_frame(terminal, app, &recovery::GLOBAL, ui::render)?;
         set_cursor_shape(frontend, &mut state.cursor, cursor_style(app));
         let ime = terminal
@@ -365,7 +368,11 @@ where
             frontend.set_ime_area(ime);
             state.ime = Some(ime);
         }
-        // A workspace switch, or roots added or removed, redraw: the title follows them.
+    }
+    // A new minute changes the title even when nothing on screen does; a redraw retries a
+    // title write that failed.
+    if drawn || state.minute != app.clock.stamp() {
+        state.minute = app.clock.stamp();
         set_title(frontend, &mut state.title, app);
     }
     // Also without a redraw: a pointer motion alone can change the shape.
@@ -577,24 +584,39 @@ mod tests {
         assert!(out.status.success(), "{:?}", out.status);
     }
 
-    /// The window title is written again only when the workspace label changed (after a
-    /// switch), never with the control characters a folder name may hold.
+    /// The window title is written again only when the clock shows another minute.
     #[test]
-    fn the_window_title_follows_a_workspace_switch() {
+    fn the_window_title_follows_the_clock() {
         let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
         let mut last = Some(app.title());
         assert_eq!(changed_title(last.as_deref(), &app), None, "unchanged");
-        let other = tempfile::tempdir().unwrap();
-        let odd = other.path().join("x\u{1b}]0;evil\u{7}y");
-        std::fs::create_dir(&odd).unwrap();
-        app.open_workspace(crate::workspace::Workspace::single(odd));
-        let t = changed_title(last.as_deref(), &app).expect("written after the switch");
+        next_minute(&mut app);
+        let t = changed_title(last.as_deref(), &app).expect("written after the minute");
         assert!(t.starts_with("vr-ide — "), "{t}");
-        assert!(t.ends_with("x?]0;evil?y"), "{t:?}");
-        assert!(!t.chars().any(char::is_control), "{t:?}");
         last = Some(t);
         assert_eq!(changed_title(last.as_deref(), &app), None, "written once");
         assert_eq!(changed_title(None, &app).as_deref(), last.as_deref());
+    }
+
+    fn next_minute(app: &mut App) {
+        app.clock.wall = app.clock.wall.map(|t| t + 60);
+        app.clock.refresh();
+    }
+
+    #[test]
+    fn a_new_minute_writes_the_title_without_a_redraw() {
+        let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
+        let (mut t, mut f, mut s) = (
+            test_terminal(),
+            FakeFrontend::default(),
+            StepState::default(),
+        );
+        step(&mut t, &mut f, &mut s, &mut app, [], Instant::now()).unwrap();
+        app.clock.wall = app.clock.wall.map(|t| t + 60);
+        step(&mut t, &mut f, &mut s, &mut app, [], Instant::now()).unwrap();
+        assert_eq!(f.titles.len(), 2);
+        assert!(f.titles[1].contains("10:13"), "{:?}", f.titles);
+        assert!(!app.dirty);
     }
 
     #[test]
@@ -767,11 +789,8 @@ mod tests {
             Some(&Some(Rect::new(cursor.x + 1, cursor.y, 1, 1)))
         );
 
-        // A workspace switch changes the title; the first write fails and is retried.
-        let other = tempfile::tempdir().unwrap();
-        app.open_workspace(crate::workspace::Workspace::single(
-            other.path().to_path_buf(),
-        ));
+        // A new minute changes the title; the first write fails and is retried.
+        next_minute(&mut app);
         f.fail_title = true;
         app.dirty = true;
         step(&mut t, &mut f, &mut s, &mut app, [], Instant::now()).unwrap();

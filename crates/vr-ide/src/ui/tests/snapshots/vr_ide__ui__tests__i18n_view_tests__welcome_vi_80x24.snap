@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/tests/i18n_view_tests.rs
 expression: t.backend()
 ---
-" /home/user/DEV/shop                                                            "
+" Thứ Tư, 23/12/2026  10:12  15/11 ÂL                                            "
 "                                                                                "
 "    vr-ide v0.0.0-test                                                          "
 "    /home/user/DEV/shop                                     main · 1,284 tệp    "

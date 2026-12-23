@@ -249,9 +249,10 @@ impl App {
     ) -> Result<RootId, WorkspaceError> {
         // The roots may have changed since the check ran off the UI thread, so the stored
         // ones are asked again (add_checked) before anything is added.
+        let before = self.workspace.recent_entry();
         let id = checked.and_then(|canon| self.workspace.add_checked(canon))?;
         self.roots_changed();
-        self.remember_first_folder();
+        self.remember_folder_change(&before);
         if let Some(r) = self.workspace.get(id) {
             let msg = self.tf("ws.added", &[("name", &r.name)]);
             self.info(msg);
@@ -377,6 +378,7 @@ impl App {
             self.remember_workspace();
             return Ok(());
         }
+        let before = self.workspace.recent_entry();
         let mut added = Vec::new();
         for path in ws.local_paths() {
             // A folder that is gone is not worth a root in a live window: refused like the
@@ -396,6 +398,7 @@ impl App {
             return Ok(());
         }
         self.roots_changed();
+        self.remember_folder_change(&before);
         // Names are read once every folder is in: adding one can disambiguate another's.
         let names: Vec<String> = added
             .iter()
@@ -416,7 +419,7 @@ impl App {
         // The same folders and no file to read again: switching would only close the tabs.
         // A workspace file is still reopened, which takes its current version.
         if ws.file().is_none() && ws.local_paths() == self.workspace.local_paths() {
-            let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
+            let msg = self.tf("ws.already_open", &[("label", &ws.short_label())]);
             self.info(msg);
             return Ok(());
         }
@@ -464,25 +467,20 @@ impl App {
     /// Adds the folder `path` as the last root: go to file, project search and the folder
     /// watches include it at once. Nested or repeated folders are refused.
     pub fn add_root(&mut self, path: &Path) -> Result<RootId, WorkspaceError> {
+        let before = self.workspace.recent_entry();
         let id = self.workspace.add(path)?;
         self.roots_changed();
-        self.remember_first_folder();
+        self.remember_folder_change(&before);
         Ok(id)
-    }
-
-    /// The first folder of a window that had none (AC-3): that workspace goes in front of the
-    /// recent list, as an opened one does.
-    fn remember_first_folder(&mut self) {
-        if self.workspace.len() == 1 {
-            self.remember_workspace();
-        }
     }
 
     /// Removes a root from the workspace. Nothing on disk is touched and nothing is closed:
     /// tabs on its files keep working (shown with their full path). The last root stays.
     pub fn remove_root(&mut self, id: RootId) -> Result<Root, WorkspaceError> {
+        let before = self.workspace.recent_entry();
         let root = self.workspace.remove(id)?;
         self.roots_changed();
+        self.remember_folder_change(&before);
         Ok(root)
     }
 
@@ -604,6 +602,19 @@ impl App {
     /// Puts the current workspace in front of the recent list and writes the list. The file
     /// is read again first, so workspaces another vr-ide recorded meanwhile are kept.
     pub fn remember_workspace(&mut self) {
+        self.write_recent(None);
+    }
+
+    /// Records a change of the open workspace's folders, `before` being its entry until now:
+    /// that entry is updated rather than joined by another. A workspace with a file is keyed
+    /// by it and is only recorded when it gets its first folder.
+    fn remember_folder_change(&mut self, before: &vr_config::RecentWorkspace) {
+        if before.file.is_none() || before.roots.is_empty() {
+            self.write_recent(Some(before));
+        }
+    }
+
+    fn write_recent(&mut self, replaces: Option<&vr_config::RecentWorkspace>) {
         // No folder: nothing to come back to.
         if self.workspace.is_empty() {
             return;
@@ -624,12 +635,16 @@ impl App {
             return;
         }
         let entry = self.workspace.recent_entry();
+        let put = |list: &mut vr_config::RecentWorkspaces| match replaces {
+            Some(old) => list.replace(old, entry),
+            None => list.push(entry),
+        };
         let Some(file) = self.recent_workspaces_file.clone() else {
-            self.recent_workspaces.push(entry);
+            put(&mut self.recent_workspaces);
             return;
         };
         let (mut list, _) = vr_config::RecentWorkspaces::load(&file);
-        list.push(entry);
+        put(&mut list);
         if let Err(e) = list.save(&file) {
             self.warn(self.tf(
                 "ws.recent_write",
@@ -666,7 +681,10 @@ impl App {
 
     fn switch_workspace(&mut self, ws: Workspace) {
         // The notice that the workspace asked for was already open ends with the switch.
-        let already = self.tf("ws.already_open", &[("label", &self.workspace.label())]);
+        let already = self.tf(
+            "ws.already_open",
+            &[("label", &self.workspace.short_label())],
+        );
         self.notices.retain(|n| n.text != already);
         self.close_sessions();
         for i in (0..self.docs.len()).rev() {

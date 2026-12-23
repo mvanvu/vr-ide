@@ -107,7 +107,6 @@ fn session_without_a_saved_one_starts_without_a_folder() {
     let app = launch_plain(&t.state);
     assert!(app.workspace.is_empty(), "{:?}", app.workspace.paths());
     assert!(app.explorer.roots.is_empty());
-    assert_eq!(app.title(), "vr-ide");
     assert!(app.docs.is_empty());
     assert!(app.terminal.tabs.is_empty());
     assert!(app.notices.is_empty(), "{:?}", texts(&app));

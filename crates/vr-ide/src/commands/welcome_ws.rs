@@ -1,10 +1,10 @@
-//! The recent workspaces the welcome screen lists: one entry per item of the recent-workspaces
-//! list, the open one marked, each opened by a click. The entries are looked up on disk off the
-//! UI thread, so a missing folder is marked without a frame waiting for it. Code decides every
-//! action (USER-13); the list is shown only in a window whose own folders are this disk's
-//! (SEC-R8).
+//! The recent workspaces the welcome screen lists: the recent-workspaces list without the older,
+//! smaller versions of a listed entry, the open one marked, each opened by a click. The entries
+//! are looked up on disk off the UI thread, so a missing folder is marked without a frame waiting
+//! for it. Code decides every action (USER-13); the list is shown only in a window whose own
+//! folders are this disk's (SEC-R8).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use vr_config::RecentWorkspace;
@@ -13,15 +13,17 @@ use crate::app::App;
 use crate::commands::explorer_ssh::{SshRequest, plan};
 use crate::ssh_conn::model::{ConnId, ConnState, SshAction};
 use crate::ssh_conn::store::DEFAULT_PORT;
+use crate::workspace::Workspace;
 
 /// One recent workspace as its welcome row shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsEntry {
     pub entry: RecentWorkspace,
-    /// The workspace file's stem, else the folder names.
+    /// The workspace file's stem, else the folder name; several folders: the first one's name
+    /// and `+n` for the others.
     pub name: String,
     /// The workspace file or the folder, `~` for the home folder; for several folders their
-    /// count.
+    /// count, then the folders that tell it apart from a line that would read the same.
     pub detail: String,
     /// It is the open workspace.
     pub current: bool,
@@ -62,10 +64,62 @@ fn describe(app: &App, e: &RecentWorkspace, home: Option<&Path>) -> (String, Str
         }
         (None, [one]) => (base_name(one), tilde(one, home)),
         (None, many) => {
-            let names: Vec<String> = many.iter().map(|p| base_name(p)).collect();
-            let n = many.len();
-            (names.join(", "), app.tf("welcome.folders", &[("n", &n)]))
+            let first = many.first().map(|p| base_name(p)).unwrap_or_default();
+            let name = Workspace::folders_label(&first, many.len());
+            (name, app.tf("welcome.folders", &[("n", &many.len())]))
         }
+    }
+}
+
+/// Whether the list leaves `e` out: it has no file, is not the open workspace and all its
+/// folders are in a newer entry that has none missing.
+fn superseded(
+    e: &RecentWorkspace,
+    newer: &[RecentWorkspace],
+    open: Option<&RecentWorkspace>,
+    missing: &[RecentWorkspace],
+) -> bool {
+    e.file.is_none()
+        && !open.is_some_and(|o| o.same(e))
+        && newer
+            .iter()
+            .any(|o| !missing.contains(o) && e.roots.iter().all(|r| o.roots.contains(r)))
+}
+
+/// Gives lines of several folders that read the same a detail naming, for each, folders the
+/// others do not all have (the rarest first).
+fn tell_apart(entries: &mut [WsEntry], home: Option<&Path>) {
+    let mut marks: Vec<(usize, String)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if e.entry.file.is_some() || e.entry.roots.len() < 2 {
+            continue;
+        }
+        let mut others: Vec<&[PathBuf]> = entries
+            .iter()
+            .enumerate()
+            .filter(|(j, o)| {
+                *j != i && o.entry.file.is_none() && o.name == e.name && o.detail == e.detail
+            })
+            .map(|(_, o)| o.entry.roots.as_slice())
+            .collect();
+        let mut roots: Vec<&PathBuf> = e.entry.roots.iter().collect();
+        roots.sort_by_key(|r| others.iter().filter(|o| o.contains(r)).count());
+        let mut mark = String::new();
+        for r in roots {
+            let before = others.len();
+            others.retain(|o| o.contains(r));
+            if others.len() < before {
+                mark.push_str(" · ");
+                mark.push_str(&tilde(r, home));
+            }
+            if others.is_empty() {
+                break;
+            }
+        }
+        marks.push((i, mark));
+    }
+    for (i, mark) in marks {
+        entries[i].detail.push_str(&mark);
     }
 }
 
@@ -78,11 +132,12 @@ pub fn view(app: &App) -> WsView {
     let home = crate::session::home_dir();
     let open = open_entry_of(app);
     let missing = &app.ws_sync.missing;
-    let entries = app
-        .recent_workspaces
-        .entries
+    let all = &app.recent_workspaces.entries;
+    let mut entries: Vec<WsEntry> = all
         .iter()
-        .map(|e| {
+        .enumerate()
+        .filter(|&(i, e)| !superseded(e, &all[..i], open.as_ref(), missing))
+        .map(|(_, e)| {
             let (name, detail) = describe(app, e, home.as_deref());
             WsEntry {
                 entry: e.clone(),
@@ -93,6 +148,7 @@ pub fn view(app: &App) -> WsView {
             }
         })
         .collect();
+    tell_apart(&mut entries, home.as_deref());
     WsView { entries }
 }
 
@@ -222,9 +278,24 @@ pub fn sync(app: &mut App) {
     });
     let v = view(app);
     if app.ws_list != v {
-        app.ws_list = v;
+        show(app, v);
         app.dirty = true;
     }
+}
+
+/// Takes `v` as the shown list. The keyboard selection stays on its workspace or host line
+/// when lines above it come or go.
+fn show(app: &mut App, v: WsView) {
+    if let Some(sel) = app.welcome_sel {
+        let old = &app.ws_list.entries;
+        app.welcome_sel = match old.get(sel) {
+            Some(e) => (v.entries.iter())
+                .position(|n| n.entry.same(&e.entry))
+                .or(Some(sel)),
+            None => Some(sel - old.len() + v.entries.len()),
+        };
+    }
+    app.ws_list = v;
 }
 
 /// A click on a recent workspace's line: opens `entry` in place of the open workspace
@@ -242,7 +313,10 @@ pub fn open(app: &mut App, entry: &RecentWorkspace) {
         return;
     };
     if e.current {
-        app.info(app.tf("ws.already_open", &[("label", &app.workspace.label())]));
+        app.info(app.tf(
+            "ws.already_open",
+            &[("label", &app.workspace.short_label())],
+        ));
         return;
     }
     if e.missing {
@@ -297,7 +371,8 @@ fn finish_recheck(app: &mut App) -> bool {
     app.ws_sync.missing.retain(|m| m != &r.entry);
     // The restored folder ends the notice that it was missing.
     app.notices.retain(|n| n.text != gone);
-    app.ws_list = view(app);
+    let v = view(app);
+    show(app, v);
     open_checked(app, &r.entry);
     app.dirty = true;
     true

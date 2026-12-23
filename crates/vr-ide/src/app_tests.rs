@@ -457,13 +457,6 @@ fn find_and_search_commands_are_in_the_palette() {
 }
 
 #[test]
-fn title_shows_project_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _) = test_app(dir.path());
-    assert!(app.title().contains(&dir.path().display().to_string()));
-}
-
-#[test]
 fn legacy_terminal_notice_lists_only_unreachable_user_keys() {
     let dir = tempfile::tempdir().unwrap();
     // The window is the key reference (USER-5): a legacy terminal cannot send the default
@@ -1125,4 +1118,11 @@ fn super_chords_never_type_or_run_the_plain_key() {
     app.run_command("app.palette", CmdArgs::None);
     app.handle_key(key(KeyCode::Char('q'), sup));
     assert_eq!(app.palette.as_ref().unwrap().input.text(), "");
+}
+
+/// A tab in the editor area, so a view test keeps the editor part and the side column its
+/// normal width without opening a file.
+pub(crate) fn keep_editor_shown(app: &mut App) {
+    let tab = crate::terminal_tests::fake_tab("sh", vr_term::TermStatus::Running);
+    app.terminal.editor.push(tab);
 }

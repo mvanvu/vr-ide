@@ -116,6 +116,11 @@ impl Zone {
         Zone::default()
     }
 
+    /// The zone of the system now (`TZ`, else `/etc/localtime`).
+    pub(crate) fn current() -> Zone {
+        load_zone(std::env::var("TZ").ok().as_deref(), Path::new("/"))
+    }
+
     /// The zone vr-ide runs in (`TZ`, else `/etc/localtime`), read once; UTC under test.
     pub fn local() -> &'static Zone {
         static LOCAL: std::sync::OnceLock<Zone> = std::sync::OnceLock::new();
@@ -123,7 +128,7 @@ impl Zone {
             if cfg!(test) {
                 return Zone::utc();
             }
-            load_zone(std::env::var("TZ").ok().as_deref(), Path::new("/"))
+            Zone::current()
         })
     }
 

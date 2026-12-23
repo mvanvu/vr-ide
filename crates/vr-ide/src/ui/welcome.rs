@@ -490,14 +490,17 @@ struct Line<'a> {
     selected: bool,
 }
 
-/// One list line: `●` (accent) or two blanks, the name, an optional dim mark, then the detail dim
-/// and cut from the left when narrow. The selected line takes the button colours across the
-/// pane. Returns the column where the text ends.
+/// One list line: `●` (accent) or two blanks, the name cut with `…`, an optional dim mark, the
+/// detail dim and cut from the left; button colours when selected. Returns where the text ends.
 fn list_line(pen: &mut Pen, r: u16, l: &Line, p: &Palette) -> u16 {
     if l.open {
         pen.put(0, r, "●", p.accent);
     }
-    let name = crate::ui::safe_text::sanitize(l.name);
+    let mark_room = l.mark.map_or(0, |m| text_width(m) + 1);
+    let name = crate::ui::tabs::truncate(
+        &crate::ui::safe_text::sanitize(l.name),
+        usize::from(pen.width.saturating_sub(2 + mark_room)),
+    );
     let mut x = pen.put(2, r, &name, l.name_style);
     if let Some(m) = l.mark {
         x = pen.put(x + 1, r, m, p.dim);

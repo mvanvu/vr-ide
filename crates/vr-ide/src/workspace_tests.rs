@@ -158,7 +158,7 @@ fn go_to_file_lists_every_root_by_name_and_opens_from_the_second() {
         app.active_root().unwrap().local_path(),
         Some(roots[1].as_path())
     );
-    assert_eq!(app.title(), "vr-ide — api, web");
+    assert_eq!(app.workspace.label(), "api, web");
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn add_and_remove_root_update_index_search_and_watches_live() {
         "the shown search reran"
     );
     assert!(app.explorer.watched.contains(&roots[1]));
-    assert_eq!(app.title(), "vr-ide — a, b");
+    assert_eq!(app.workspace.label(), "a, b");
 
     // A tab from the root survives its removal and keeps working.
     let two = roots[1].join("two.txt");

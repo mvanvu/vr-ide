@@ -507,7 +507,21 @@ impl Workspace {
         }
     }
 
-    /// What the window is called: the root's path (one root), the workspace file's name, or
+    /// How a workspace of several folders is named where one short line is wanted: its first
+    /// folder and the count of the others.
+    pub fn folders_label(first: &str, count: usize) -> String {
+        format!("{first} +{}", count.saturating_sub(1))
+    }
+
+    /// [`Workspace::label`] with several folders named by [`Workspace::folders_label`].
+    pub fn short_label(&self) -> String {
+        match (self.file.is_none() && self.is_multi(), self.roots.first()) {
+            (true, Some(first)) => Self::folders_label(&first.name, self.roots.len()),
+            _ => self.label(),
+        }
+    }
+
+    /// The full name of the workspace: the root's path (one root), the workspace file's name, or
     /// the root names; empty without a folder.
     pub fn label(&self) -> String {
         if let Some(stem) = self.file.as_deref().and_then(Path::file_stem) {

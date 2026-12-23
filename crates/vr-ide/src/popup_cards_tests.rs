@@ -29,6 +29,7 @@ fn project() -> (tempfile::TempDir, App) {
     let (mut app, _) = test_app(dir.path());
     app.explorer.visible = true;
     crate::commands::explorer::ensure_loaded(&mut app);
+    crate::app_tests::keep_editor_shown(&mut app);
     draw(&mut app);
     (dir, app)
 }

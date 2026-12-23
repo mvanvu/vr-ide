@@ -4621,6 +4621,13 @@ fn focus_cycle(app: &mut App, _: CmdArgs) -> CmdResult {
         {
             Focus::Terminal
         }
+        // A hidden editor part is not a stop of the cycle.
+        _ if app.layout.editor_hidden && app.nothing_for_editor() && app.changes.shown => {
+            Focus::Changes
+        }
+        _ if app.layout.editor_hidden && app.nothing_for_editor() && app.explorer.visible => {
+            Focus::Explorer
+        }
         _ => {
             super::search::focus_editor(app);
             return Ok(());

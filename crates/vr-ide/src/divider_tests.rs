@@ -450,6 +450,9 @@ fn a_click_on_any_drawn_close_mark_closes_that_tab_with_the_explorer_open() {
         for _ in 0..30 {
             let t = draw(&mut app, 120, 30);
             let strip = app.layout.tabs_strip();
+            if strip.is_empty() {
+                break;
+            }
             assert!(strip.x > 0, "the explorer shifts the tab strip");
             let buf = t.backend().buffer();
             let sym = |c: u16| buf[(c, strip.y)].symbol().to_string();

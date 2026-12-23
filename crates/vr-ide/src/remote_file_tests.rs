@@ -1470,17 +1470,12 @@ fn remote_file_link_prompt_in_vietnamese_at_80x24() {
     t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let screen = format!("{}", t.backend()).replace(info(&app).host.as_str(), "<host>");
     let mut lines: Vec<String> = screen.lines().map(str::to_string).collect();
-    // Row 1 names the workspace folder under the temp folder; the temp path's length depends
-    // on the machine and may run past the 80 columns, so the row is checked to begin with the
-    // path's visible part and then replaced by a fixed text.
-    let shown_path = fx.local.to_str().unwrap();
-    let visible: String = shown_path.chars().take(40).collect();
+    // Without a tab the first row is the date and time, never a folder.
     assert!(
-        lines[0].starts_with(&format!("\" {visible}")),
+        lines[0].starts_with("\" Thứ Tư, 23/12/2026  10:12"),
         "{}",
         lines[0]
     );
-    lines[0] = format!("\" <tmp>/ws{}\"", " ".repeat(61));
     // The terminal body below the tab bar is this machine's shell output (a login hint, a
     // prompt): blank it so the frame holds only what the app draws.
     let bar = lines.iter().position(|l| l.contains(" >_ ")).unwrap();
