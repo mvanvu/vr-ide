@@ -302,6 +302,8 @@ pub struct App {
     pub syntax: crate::syntax::Syntax,
     /// Resource monitor of the welcome screen; samples only while that screen is shown.
     pub monitor: crate::monitor::Monitor,
+    /// The date and time of the first row and the title.
+    pub clock: crate::clock::Clock,
     /// Files opened this session, newest first (at most [`RECENT_MAX`]).
     pub recent: Vec<PathBuf>,
     /// Recently opened files of every vr-ide (`/recent`), newest first, and the state file
@@ -478,6 +480,7 @@ impl App {
             composing: false,
             syntax: crate::syntax::Syntax::new(crate::syntax::builtin_registry()),
             monitor: Default::default(),
+            clock: Default::default(),
             recent: Vec::new(),
             recent_files: Default::default(),
             recent_files_file: None,
@@ -563,24 +566,10 @@ impl App {
         (app, warnings)
     }
 
-    /// Terminal title (AC-1).
+    /// Window and terminal title: the date and time.
     pub fn title(&self) -> String {
-        // A folder name may hold control characters; written raw they would end the title
-        // sequence and reach the outer terminal as commands.
-        let label: String = self
-            .workspace
-            .label()
-            .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .collect();
-        // The window is LOCAL's: its title names LOCAL's folders only; an SSH place is named
-        // by its explorer section and its tabs, never by the title (no server text there).
-        if label.is_empty() {
-            // No folder (AC-1): the name alone.
-            "vr-ide".to_string()
-        } else {
-            format!("vr-ide — {label}")
-        }
+        let (main, lunar) = crate::clock::line(self, usize::MAX);
+        format!("vr-ide — {main}{lunar}")
     }
 
     /// The first root: the explorer's tree (one root: the project root); `None` without a
@@ -1370,6 +1359,14 @@ impl App {
     /// Drops expired info notices and runs a find rescan whose typing pause is over.
     pub fn tick(&mut self, now: Instant) {
         self.restore_unseen_focus();
+        // The row redraws only while it shows; the loop gives the title its new text either way.
+        if self.clock.due()
+            && self.clock.refresh()
+            && self.layout.tabs.height > 0
+            && crate::ui::tabs::is_empty(self)
+        {
+            self.dirty = true;
+        }
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
         crate::ssh_conn::tick(self, now);

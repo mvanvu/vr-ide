@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/mod.rs
 expression: t.backend()
 ---
-" /home/user/DEV/shop                                                            "
+" Thứ Tư, 23/12/2026  10:12  15/11 ÂL                                            "
 "    ┌ Bảng lệnh ───────────────────────────────────────────────────────────┐    "
 "    │>                                                                     │    "
 "    │ Bật/tắt chú thích blame  editor.toggle_blame                shift+f2 │    "

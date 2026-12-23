@@ -457,13 +457,6 @@ fn find_and_search_commands_are_in_the_palette() {
 }
 
 #[test]
-fn title_shows_project_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _) = test_app(dir.path());
-    assert!(app.title().contains(&dir.path().display().to_string()));
-}
-
-#[test]
 fn legacy_terminal_notice_lists_only_unreachable_user_keys() {
     let dir = tempfile::tempdir().unwrap();
     // The window is the key reference (USER-5): a legacy terminal cannot send the default

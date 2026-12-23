@@ -98,7 +98,6 @@ fn folder(base: &Path, name: &str) -> PathBuf {
 #[test]
 fn an_empty_window_draws_the_welcome_screen_and_an_empty_explorer() {
     let mut app = empty_app();
-    assert_eq!(app.title(), "vr-ide");
     for (w, h) in SIZES {
         let s = screen(&mut app, w, h);
         assert!(s.contains("Add workspace"), "{w}x{h}:\n{s}");

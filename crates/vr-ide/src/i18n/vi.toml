@@ -898,3 +898,14 @@ no_state = "Không khởi động lại được: vr-ide không có thư mục t
 replace_running = "Không khởi động lại được khi việc thay thế trong dự án đang ghi tệp"
 newer_installed = "Đã cài một bản vr-ide mới hơn ({path}): IDE: Khởi động lại (/reload) để dùng bản đó, phiên làm việc được giữ nguyên"
 
+
+[clock]
+mon = "Thứ Hai"
+tue = "Thứ Ba"
+wed = "Thứ Tư"
+thu = "Thứ Năm"
+fri = "Thứ Sáu"
+sat = "Thứ Bảy"
+sun = "Chủ Nhật"
+lunar = "{date} ÂL"
+leap = "{date} nhuận ÂL"
